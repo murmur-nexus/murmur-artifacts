@@ -847,13 +847,42 @@ fn stamp_streaming_flags(body: &mut Value) {
     }
 }
 
-/// A Messages API `stop_reason: "refusal"`, on either path. It carries no `driver: ` prefix: the
-/// provider declined the turn, and the driver read that correctly.
+/// The start of the error a Messages API `stop_reason: "refusal"` reports, on either path; the
+/// whole text is `refusal_message`'s. It carries no `driver: ` prefix: the provider declined the
+/// turn, and the driver read that correctly.
 const REFUSED: &str = "Anthropic response refused";
+/// The category a refusal reads when `stop_details` names none.
+const REFUSAL_NO_CATEGORY: &str = "none given";
+/// The explanation a refusal reads when `stop_details` gives none.
+const REFUSAL_NO_EXPLANATION: &str = "the provider gave no explanation";
 const NO_STOP_REASON: &str = "driver: Anthropic response has no stop_reason";
 const STREAM_NO_STOP_REASON: &str = "driver: Anthropic stream ended with no stop_reason";
 /// A body that holds lines but not one SSE `event:` line, such as a Chat Completions stream.
 const NOT_AN_EVENT_STREAM: &str = "driver: response is not an Anthropic event stream";
+
+/// `stop_details.<key>` as one line: every run of whitespace or control characters becomes one
+/// space, and the ends are trimmed. `None` when it is absent, not a string, or empty after that.
+fn refusal_detail(stop_details: Option<&Value>, key: &str) -> Option<String> {
+    let text = stop_details?.get(key)?.as_str()?;
+    let line = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!line.is_empty()).then_some(line)
+}
+
+/// `Anthropic response refused (stop_reason: refusal, category: <category>): <explanation>`,
+/// the error a refused turn reports. Only `category` and `explanation` are read from
+/// `stop_details`; its other fields (a fallback credit token, a recommended model) and the
+/// refused turn's content never reach it.
+fn refusal_message(stop_details: Option<&Value>) -> String {
+    let category =
+        refusal_detail(stop_details, "category").unwrap_or_else(|| REFUSAL_NO_CATEGORY.to_string());
+    let explanation = refusal_detail(stop_details, "explanation")
+        .unwrap_or_else(|| REFUSAL_NO_EXPLANATION.to_string());
+    format!("{REFUSED} (stop_reason: refusal, category: {category}): {explanation}")
+}
 
 fn malformed_response(detail: std::fmt::Arguments<'_>) -> String {
     format!("driver: malformed Anthropic response: {detail}")
@@ -964,7 +993,9 @@ fn translate_anthropic_response(
         .and_then(Value::as_str)
         .ok_or_else(|| NO_STOP_REASON.to_string())?;
     if anthropic_stop == "refusal" {
-        return Err(Failure::plain(REFUSED));
+        return Err(Failure::plain(refusal_message(
+            response.get("stop_details"),
+        )));
     }
     let stop_reason = map_anthropic_stop_reason(anthropic_stop)?;
 
@@ -1117,6 +1148,8 @@ struct AnthropicSseState {
     /// The request's computer plan, which the stream's computer calls are mapped through.
     computer: Option<ComputerPlan>,
     stop_reason: Option<String>,
+    /// The `stop_details` of the `message_delta` that set `stop_reason`.
+    stop_details: Option<Value>,
     usage: UsageTokens,
     current_event: String,
     current_data: String,
@@ -1141,6 +1174,7 @@ impl AnthropicSseState {
             blocks: Vec::new(),
             computer,
             stop_reason: None,
+            stop_details: None,
             usage: UsageTokens::default(),
             current_event: String::new(),
             current_data: String::new(),
@@ -1404,6 +1438,11 @@ fn dispatch_anthropic_sse_event(
             if let Some(reason) = val.pointer("/delta/stop_reason").and_then(Value::as_str) {
                 if !reason.is_empty() {
                     state.stop_reason = Some(reason.to_string());
+                    state.stop_details = val
+                        .pointer("/delta/stop_details")
+                        .filter(|details| !details.is_null())
+                        .or_else(|| val.get("stop_details"))
+                        .cloned();
                 }
             }
             // Cumulative counts for the completion so far; the last one dispatched wins.
@@ -1496,7 +1535,7 @@ fn assemble_anthropic_streaming_response(state: AnthropicSseState) -> Result<Val
         .as_deref()
         .ok_or_else(|| Failure::transient(STREAM_NO_STOP_REASON))?;
     if anthropic_stop == "refusal" {
-        return Err(Failure::plain(REFUSED));
+        return Err(Failure::plain(refusal_message(state.stop_details.as_ref())));
     }
     let stop_reason = map_anthropic_stop_reason(anthropic_stop)?;
     let stopped_at_cap = anthropic_stop == "max_tokens";
@@ -2252,7 +2291,34 @@ mod tests {
 
     // ── Malformed, provider-error and refused responses ──────────────────────
 
-    const REFUSED: &str = "Anthropic response refused";
+    /// A refusal whose `stop_details` gives neither a category nor an explanation.
+    const REFUSED_NO_DETAILS: &str = "Anthropic response refused (stop_reason: refusal, category: none given): the provider gave no explanation";
+
+    /// The error a refusal with this category and explanation reports.
+    fn refused(category: &str, explanation: &str) -> String {
+        format!("Anthropic response refused (stop_reason: refusal, category: {category}): {explanation}")
+    }
+
+    /// The failure a buffered refusal with these `stop_details` reports, asserted plain.
+    fn buffered_refusal(stop_details: Value) -> String {
+        let body = json!({
+            "stop_reason": "refusal",
+            "content": [{"type": "text", "text": "no"}],
+            "stop_details": stop_details,
+        });
+        plain_message(translate_anthropic_response_to_murmur(&body).unwrap_err())
+    }
+
+    /// A refused stream whose last event before `message_stop` is this `message_delta`.
+    fn refused_stream(message_delta: &str) -> String {
+        sse(&[
+            ("content_block_start", TEXT_START_0),
+            ("content_block_delta", &text_delta(0, "I can")),
+            ("message_delta", message_delta),
+            ("message_stop", MESSAGE_STOP),
+        ])
+    }
+
     const NOT_AN_EVENT_STREAM: &str = "driver: response is not an Anthropic event stream";
 
     /// Build an SSE body from `(event, data)` pairs, each closed by the blank line that
@@ -2504,11 +2570,108 @@ mod tests {
     fn buffered_refusal_is_a_refusal() {
         let body = json!({"stop_reason": "refusal", "content": [{"type": "text", "text": "no"}]});
         let result = translate_anthropic_response_to_murmur(&body);
-        assert_eq!(result, Err(Failure::plain(REFUSED)));
+        assert_eq!(result, Err(Failure::plain(REFUSED_NO_DETAILS)));
         assert_eq!(
             rendered(result),
-            json!({"stop_reason": "error", "error": REFUSED})
+            json!({"stop_reason": "error", "error": REFUSED_NO_DETAILS})
         );
+    }
+
+    #[test]
+    fn buffered_refusal_reports_the_category_and_explanation() {
+        let body = json!({
+            "stop_reason": "refusal",
+            "content": [{"type": "text", "text": "no"}],
+            "stop_details": {
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "This request asks for working exploit code.",
+            },
+        });
+        let failure = translate_anthropic_response_to_murmur(&body).unwrap_err();
+        assert_eq!(failure.retry, None);
+        assert_eq!(
+            failure,
+            Failure::plain(refused(
+                "cyber",
+                "This request asks for working exploit code."
+            ))
+        );
+    }
+
+    #[test]
+    fn buffered_refusal_with_a_null_explanation_says_none_was_given() {
+        assert_eq!(
+            buffered_refusal(json!({"type": "refusal", "category": "bio", "explanation": null})),
+            refused("bio", "the provider gave no explanation")
+        );
+    }
+
+    #[test]
+    fn buffered_refusal_with_null_stop_details_uses_both_fallbacks() {
+        let message = buffered_refusal(Value::Null);
+        assert_eq!(message, REFUSED_NO_DETAILS);
+        assert!(!message.contains("null"), "{message}");
+    }
+
+    #[test]
+    fn refusal_details_are_normalised_to_one_line() {
+        let message = buffered_refusal(json!({
+            "type": "refusal",
+            "category": " \n\t ",
+            "explanation": "  Asks for\nworking\texploit\u{0007}code.\r\n  Done.  ",
+        }));
+        assert_eq!(
+            message,
+            refused("none given", "Asks for working exploit code. Done.")
+        );
+        for forbidden in ["\n", "\r", "\t", "  "] {
+            assert!(!message.contains(forbidden), "{forbidden:?} in {message:?}");
+        }
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+
+        for stop_details in [
+            json!({"type": "refusal", "category": 7, "explanation": "Declined."}),
+            json!("cyber"),
+        ] {
+            let expected = if stop_details.is_object() {
+                refused("none given", "Declined.")
+            } else {
+                REFUSED_NO_DETAILS.to_string()
+            };
+            assert_eq!(
+                buffered_refusal(stop_details.clone()),
+                expected,
+                "{stop_details}"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_never_echoes_stop_details_fallback_fields_or_content() {
+        let body = json!({
+            "stop_reason": "refusal",
+            "content": [{"type": "text", "text": "REFUSED_CONTENT_MARKER"}],
+            "stop_details": {
+                "type": "refusal",
+                "category": "cyber",
+                "explanation": "Declined.",
+                "fallback_credit_token": "fct_secret_token_1",
+                "fallback_has_prefill_claim": true,
+                "recommended_model": "claude-fallback-model-x",
+            },
+        });
+        let message = plain_message(translate_anthropic_response_to_murmur(&body).unwrap_err());
+        assert_eq!(message, refused("cyber", "Declined."));
+        for needle in [
+            "fct_",
+            "fct_secret_token_1",
+            "claude-fallback-model-x",
+            "prefill",
+            "REFUSED_CONTENT_MARKER",
+        ] {
+            assert!(!message.contains(needle), "{needle} in {message}");
+        }
     }
 
     #[test]
@@ -2578,7 +2741,48 @@ mod tests {
             ),
             ("message_stop", MESSAGE_STOP),
         ]);
-        assert_eq!(parse_stream(&body).unwrap_err(), REFUSED);
+        assert_eq!(parse_stream(&body).unwrap_err(), REFUSED_NO_DETAILS);
+    }
+
+    #[test]
+    fn stream_refusal_reports_the_delta_stop_details() {
+        let body = refused_stream(
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"Streamed explanation.","fallback_credit_token":"fct_stream_secret"}},"usage":{"output_tokens":3}}"#,
+        );
+        let message = parse_stream(&body).unwrap_err();
+        assert_eq!(message, refused("cyber", "Streamed explanation."));
+        assert!(!message.contains("fct_stream_secret"), "{message}");
+    }
+
+    #[test]
+    fn stream_refusal_falls_back_to_the_event_stop_details() {
+        let body = refused_stream(
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":null},"stop_details":{"type":"refusal","category":"bio","explanation":"Event-level explanation."}}"#,
+        );
+        assert_eq!(
+            parse_stream(&body).unwrap_err(),
+            refused("bio", "Event-level explanation.")
+        );
+    }
+
+    #[test]
+    fn stream_refusal_keeps_its_details_past_a_later_usage_only_delta() {
+        let body = sse(&[
+            ("content_block_start", TEXT_START_0),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"Declined."}}}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{},"usage":{"output_tokens":4}}"#,
+            ),
+            ("message_stop", MESSAGE_STOP),
+        ]);
+        assert_eq!(
+            parse_stream(&body).unwrap_err(),
+            refused("cyber", "Declined.")
+        );
     }
 
     #[test]
@@ -4614,7 +4818,10 @@ mod tests {
                 r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
             ),
         ]);
-        assert_eq!(stream_result(&refused), Err(Failure::plain(REFUSED)));
+        assert_eq!(
+            stream_result(&refused),
+            Err(Failure::plain(REFUSED_NO_DETAILS))
+        );
 
         let unknown_stop = sse(&[(
             "message_delta",

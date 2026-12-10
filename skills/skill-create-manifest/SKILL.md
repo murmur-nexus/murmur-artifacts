@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of the artifacts Murmur publishes with what each entry needs. Use when creating or editing a murmur.yaml, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.19.0"
+  version: "0.20.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -135,7 +135,7 @@ artifacts:
     runtime: tool
 
   - name: murmur/driver-anthropic
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: driver
 
   - name: murmur/hook-debug
@@ -146,7 +146,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.19.0"
+    version: "0.20.0"
     runtime: skill
 ```
 
@@ -393,7 +393,7 @@ so the driver never sees it.
 ```yaml
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -541,7 +541,7 @@ artifacts:
     version: "0.6.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -587,7 +587,7 @@ artifacts:
     version: "0.6.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -635,7 +635,7 @@ artifacts:
     version: "0.6.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
