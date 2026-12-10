@@ -569,7 +569,7 @@ survives, the response carries no `usage` key at all.
 | `stop_sequence` | `end_turn` |
 | `tool_use` | `tool_call` |
 | `max_tokens` | `max_tokens` |
-| `refusal` | `error`, with `Anthropic response refused` |
+| `refusal` | `error`, with `Anthropic response refused (stop_reason: refusal, category: <category>): <explanation>` |
 | `model_context_window_exceeded` | refused: `driver: unsupported Anthropic stop_reason 'model_context_window_exceeded'` |
 
 murmur has no stop reason for a reply cut at the context window. Its
@@ -593,11 +593,26 @@ cause `driver_error`. The message says which of three kinds of failure it was:
 |---|---|---|
 | Translation failure: the response cannot be read as a finished Messages API turn | starts with `driver: ` | `driver: malformed Anthropic stream: tool_use block 1 has no id` |
 | Provider error | starts with `HTTP <status>: `, or with `Anthropic error: <type>: <message>` for an error object in a 2xx JSON body or an SSE `event: error` | `Anthropic error: overloaded_error: Overloaded` |
-| Refusal | exactly `Anthropic response refused` | `stop_reason: "refusal"` |
+| Refusal | `Anthropic response refused (stop_reason: refusal, category: <category>): <explanation>` | `Anthropic response refused (stop_reason: refusal, category: cyber): This request asks for working exploit code.` |
 
 In `Anthropic error: <type>: <message>`, a part the error object does not carry
 as a string reads `unknown`. Reading a stream stops at its `event: error`, so no
 later text is shown.
+
+A refusal reads the response's `stop_details`:
+
+| Part | Read from | When it is absent, `null`, not a string, or empty |
+|---|---|---|
+| `<category>` | `stop_details.category` | `none given` |
+| `<explanation>` | `stop_details.explanation` | `the provider gave no explanation` |
+
+Each run of whitespace or control characters in either part becomes one space,
+and both ends are trimmed, so the message is always one line. No other field of
+`stop_details` is read: a fallback credit token or a recommended model never
+reaches the message, and neither does the refused turn's content. On a stream,
+`stop_details` comes from the `message_delta` that set the stop reason: its
+`delta.stop_details`, or the event's own `stop_details` when that is absent or
+`null`.
 
 A failed task status and a `task_failed` trace line with cause `driver_error`
 need a murmur runtime released after v0.4.0. On v0.4.0 and earlier the runtime
@@ -629,7 +644,14 @@ A block start must carry its block `type`, and a `tool_use` start its `id` and
 `name`; a delta its `type`, for a block that started, of the matching kind,
 with a string payload. Streamed tool input must parse to a JSON object.
 
-No message includes any part of the response body or of a tool call's input.
+No message includes a tool call's input. From the response, a message quotes
+only:
+
+- the provider's error text
+- a refusal's `stop_details.category` and `stop_details.explanation`
+- the name of an unsupported `stop_reason`, of a tool call, or of a stream
+  delta type
+
 Text already streamed through `murmur:stream/events` before a failure has been
 shown and is not withdrawn; it is just not recorded as a finished reply.
 
@@ -689,7 +711,7 @@ Every other failure carries no `transient` key:
 | Any other status, `408`, a rate-limit `429`, `500`, `529` and the rest of `5xx` included, and a connection that breaks before the response head | murmur, from what its gateway saw |
 | A read that fails while reading a body of status `400` or more | murmur, from the status |
 | `event: error` or a JSON error body of any other `error.type`, such as `invalid_request_error`, or with no readable type, also when the stream then ends | not retried |
-| `Anthropic response refused`, an unsupported `stop_reason` such as `model_context_window_exceeded`, a malformed stream or body, and `driver: response is not an Anthropic event stream` | not retried |
+| `Anthropic response refused (stop_reason: refusal, …)`, an unsupported `stop_reason` such as `model_context_window_exceeded`, a malformed stream or body, and `driver: response is not an Anthropic event stream` | not retried |
 | A request the driver refuses before sending it | not retried |
 
 An `event: error` takes precedence over the stream ending: a plain error event

@@ -186,7 +186,7 @@ name: desktop-form
 version: 0.1.0
 artifacts:
   - name: murmur/driver-anthropic
-    version: 0.22.0
+    version: 0.23.0
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com

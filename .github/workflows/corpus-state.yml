@@ -104,6 +104,13 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
+      # A capsule with a tool or driver needs a delegated cgroup v2 scope, or mur refuses it with
+      # E-RUN-012. A runner step sits in a system unit that delegates none, and mur asks no
+      # user manager for a scope from there. murmur's script starts a user manager that
+      # delegates the controllers; the tests below then run in a scope of it.
+      - name: Prepare cgroup delegation for mur
+        run: murmur/.github/scripts/prepare-contained-runner.sh
+
       - name: Run the corpus state tests
         working-directory: murmur-artifacts
         env:
@@ -112,7 +119,8 @@ jobs:
           set -o pipefail
           # `--ignored` is what makes these four run at all: drop it and cargo filters them
           # out, the job goes green, and nothing ran.
-          cargo test -p tool-corpus --test mur_run_state -- --ignored --nocapture 2>&1 \
+          systemd-run --user --scope --quiet --collect -p Delegate=yes -p TasksMax=infinity -- \
+            cargo test -p tool-corpus --test mur_run_state -- --ignored --nocapture 2>&1 \
             | tee corpus-state.log
           if ! grep -q '4 passed; 0 failed' corpus-state.log; then
             echo "::error::the corpus state suite did not report 4 passed; 0 failed"
