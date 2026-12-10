@@ -644,9 +644,14 @@ A block start must carry its block `type`, and a `tool_use` start its `id` and
 `name`; a delta its `type`, for a block that started, of the matching kind,
 with a string payload. Streamed tool input must parse to a JSON object.
 
-No message includes any part of the response body or of a tool call's input,
-apart from the provider's error text and a refusal's `stop_details.category`
-and `stop_details.explanation`.
+No message includes a tool call's input. From the response, a message quotes
+only:
+
+- the provider's error text
+- a refusal's `stop_details.category` and `stop_details.explanation`
+- the name of an unsupported `stop_reason`, of a tool call, or of a stream
+  delta type
+
 Text already streamed through `murmur:stream/events` before a failure has been
 shown and is not withdrawn; it is just not recorded as a finished reply.
 
