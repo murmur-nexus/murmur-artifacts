@@ -138,8 +138,8 @@ models and 128,000 on `grok-build-0.1`.
 
 This driver refuses every model its `models:` block does not list, and its
 `murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
-the key refuses a capsule naming any other model at launch with `E-RUN-068`,
-before any task; what follows is what happens on a `mur` that does not.
+the key (a murmur release after v0.14.0) refuses a capsule naming any other
+model at launch with `E-RUN-068`, before any task; what follows is what happens on a `mur` that does not.
 
 Each is refused on the first inference call with the message in
 [Model scope](#model-scope). None has a `models:` entry, so on a murmur that

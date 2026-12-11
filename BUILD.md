@@ -161,9 +161,10 @@ agrees with the driver's README and with any `SUPPORTED_MODELS` or `MODEL_ROUTES
 Then bump the driver's minor version.
 
 A driver whose code refuses every id outside its table declares top-level
-`serves_only_listed_models: true` in its `murmur.yaml`, so a `mur` that reads the key refuses a
-capsule on any other model at launch with `E-RUN-068`, and its manifest test asserts the key; a
-driver that passes unlisted ids through (`driver-anthropic`, `driver-vllm`) does not declare it.
+`serves_only_listed_models: true` in its `murmur.yaml`, so a `mur` that reads the key (a murmur
+release after v0.14.0) refuses a capsule on any other model at launch with `E-RUN-068`, and its
+manifest test asserts the key; a driver that passes unlisted ids through (`driver-anthropic`,
+`driver-vllm`) does not declare it.
 
 An HTTP driver tells murmur whether a failed call may be made again through the reserved
 `transient` key of its `tool-result.metadata`. murmur classifies a status and a connection failure

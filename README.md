@@ -86,10 +86,20 @@ their `murmur.yaml`, and `max_input_tokens` for a model whose provider documents
 below the window. Of the eight providers, only OpenAI documents one. A murmur release after v0.7.0
 takes a capsule's `inference.max_tokens` and `context.max_tokens` from that table when the capsule
 leaves them unset, and compacts against the input budget,
-`min(max_input_tokens, context_window − output cap)`. A model a driver does not list still needs
-`inference.max_tokens`, or the launch is refused with `E-RUN-052`, and needs `context.max_tokens`
-for compaction to run; `driver-baseten`, `driver-deepseek`, `driver-huggingface`, `driver-moonshotai`,
-`driver-openai`, `driver-xai` and `driver-zai` then refuse it on the first inference call. `driver-vllm` declares no `models:`: it passes any model id through to the server
+`min(max_input_tokens, context_window − output cap)`.
+
+`driver-baseten`, `driver-deepseek`, `driver-huggingface`, `driver-moonshotai`, `driver-openai`,
+`driver-xai` and `driver-zai` serve only the models they list, and declare
+`serves_only_listed_models: true`. What a capsule naming any other model gets depends on its `mur`:
+
+| `mur` | A model one of these seven does not list |
+|---|---|
+| a murmur release after v0.14.0 | the launch is refused with `E-RUN-068` |
+| v0.14.0 and earlier | a release after v0.7.0 refuses the launch with `E-RUN-052` if the capsule leaves `inference.max_tokens` unset; otherwise the driver refuses the first inference call |
+
+`driver-anthropic` accepts a model it does not list: the capsule sets `inference.max_tokens`, or
+the launch is refused with `E-RUN-052`, and sets `context.max_tokens` for compaction to run.
+`driver-vllm` declares no `models:`: it passes any model id through to the server
 unchanged, so its capsules set `inference.max_tokens` and `context.max_tokens` themselves (its
 README, "Model scope"). Each other driver's README lists its models, the numbers and their sources,
 and the models it accepts without declaring or refuses:

@@ -68,8 +68,8 @@ unsupported model costs no HTTP call.
 
 This driver refuses every model its `models:` block does not list, and its
 `murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
-the key refuses a capsule naming any other model at launch with `E-RUN-068`,
-before any task; on a `mur` that does not, the check above is what refuses it.
+the key (a murmur release after v0.14.0) refuses a capsule naming any other
+model at launch with `E-RUN-068`, before any task; on a `mur` that does not, the check above is what refuses it.
 
 | Model | `max_output_tokens` | `context_window` | `max_input_tokens` |
 |---|---|---|---|

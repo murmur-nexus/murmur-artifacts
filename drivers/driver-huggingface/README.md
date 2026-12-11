@@ -98,8 +98,8 @@ match. Three kinds of id are refused, each with its own message under
 
 This driver refuses every model its `models:` block does not list, and its
 `murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
-the key refuses a capsule naming any other model at launch with `E-RUN-068`,
-before any task; the outcomes below are those of a `mur` that does not.
+the key (a murmur release after v0.14.0) refuses a capsule naming any other
+model at launch with `E-RUN-068`, before any task; the outcomes below are those of a `mur` that does not.
 
 Which message a capsule sees depends on `inference.max_tokens`:
 
