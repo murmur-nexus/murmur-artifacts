@@ -2852,6 +2852,8 @@ mod tests {
         #[derive(serde::Deserialize)]
         struct Manifest {
             models: BTreeMap<String, Limits>,
+            #[serde(default)]
+            serves_only_listed_models: Option<bool>,
         }
         #[derive(Debug, PartialEq, serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -2863,9 +2865,14 @@ mod tests {
         }
 
         // Parsed with the crate murmur parses the bundled manifest with.
-        let models = serde_norway::from_str::<Manifest>(include_str!("../murmur.yaml"))
-            .expect("murmur.yaml's models: block must parse")
-            .models;
+        let manifest = serde_norway::from_str::<Manifest>(include_str!("../murmur.yaml"))
+            .expect("murmur.yaml's models: block must parse");
+        assert_eq!(
+            manifest.serves_only_listed_models,
+            Some(true),
+            "drivers/driver-moonshotai/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside SUPPORTED_MODELS; drop the key in the same change if that check ever loosens"
+        );
+        let models = manifest.models;
         assert!(!models.is_empty(), "murmur.yaml's models: block is empty");
         for (id, limits) in &models {
             assert!(

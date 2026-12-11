@@ -31,7 +31,7 @@ first.
 ```yaml
 artifacts:
   - name: murmur/driver-huggingface
-    version: "0.2.0"
+    version: "0.3.0"
     runtime: driver
     gateway:
       endpoint: https://router.huggingface.co/v1
@@ -95,6 +95,11 @@ match. Three kinds of id are refused, each with its own message under
 | a bare name, such as `openai/gpt-oss-120b` | it names no backend, so the router picks one. Context size, tool support and reasoning differ per backend, and a backend the router picks can change between runs |
 | a name with a router policy, `:fastest`, `:cheapest` or `:preferred` | the policy picks the backend by throughput, price or the account's preference order at the time of the call, so two runs of one capsule can reach two backends |
 | any other id, `openai/gpt-oss-120b:cerebras` included | the driver has no limits or reasoning facts for it |
+
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key (a murmur release after v0.14.0) refuses a capsule naming any other
+model at launch with `E-RUN-068`, before any task; the outcomes below are those of a `mur` that does not.
 
 Which message a capsule sees depends on `inference.max_tokens`:
 

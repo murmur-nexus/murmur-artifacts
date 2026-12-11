@@ -75,6 +75,11 @@ A capsule value always wins: the runtime never clamps or raises
 
 ## Models this driver refuses
 
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key (a murmur release after v0.14.0) refuses a capsule naming any other
+model at launch with `E-RUN-068`, before any task; the outcomes below are those of a `mur` that does not.
+
 The driver refuses every id outside `SUPPORTED_MODELS`: the retired and
 unlisted ids in [Model scope](#model-scope), and any other id. None of them
 has a `models:` entry. A murmur release after v0.7.0 checks for one at launch,
