@@ -36,6 +36,11 @@ differs. Models before the 4.6 generation have both a dated ID and a dateless
 alias, and both are declared; from 4.6 on, the dateless ID is the snapshot and
 there is no dated one. Each id is matched exactly.
 
+The driver also serves a Claude model id this table does not list. Its
+`murmur.yaml` declares `serves_only_listed_models: false`, so `mur` launches a
+capsule naming such a model; that capsule sets `inference.max_tokens` and
+`context.max_tokens` itself.
+
 The numbers are the synchronous Messages API limits, which need no beta header.
 
 | Model | max_output_tokens | context_window | max_input_tokens | Source |

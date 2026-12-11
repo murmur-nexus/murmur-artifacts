@@ -97,8 +97,9 @@ leaves them unset, and compacts against the input budget,
 | a murmur release after v0.14.0 | the launch is refused with `E-RUN-068` |
 | v0.14.0 and earlier | a release after v0.7.0 refuses the launch with `E-RUN-052` if the capsule leaves `inference.max_tokens` unset; otherwise the driver refuses the first inference call |
 
-`driver-anthropic` accepts a model it does not list: the capsule sets `inference.max_tokens`, or
-the launch is refused with `E-RUN-052`, and sets `context.max_tokens` for compaction to run.
+`driver-anthropic` accepts a model it does not list, and declares
+`serves_only_listed_models: false`: the capsule sets `inference.max_tokens`, or the launch is
+refused with `E-RUN-052`, and sets `context.max_tokens` for compaction to run.
 `driver-vllm` declares no `models:`: it passes any model id through to the server
 unchanged, so its capsules set `inference.max_tokens` and `context.max_tokens` themselves (its
 README, "Model scope"). Each other driver's README lists its models, the numbers and their sources,

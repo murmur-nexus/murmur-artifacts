@@ -66,7 +66,8 @@ wasi-sdk (see Prerequisites): rusqlite's bundled SQLite and tree-sitter with its
 
 `libs/` holds shared crates compiled into the artifacts that use them; they have no `murmur.yaml`
 and are never published. `libs/` also holds `murmur-fake-computer`, a test component the drivers'
-computer-tool suites pack and nothing publishes. `./scripts/classify-crates.sh` classifies every
+computer-tool suites pack and nothing publishes, and `libs/murmur-driver-model-scope`, a test-only
+crate nothing depends on. `./scripts/classify-crates.sh` classifies every
 workspace member from its own manifest, and is what excludes internal `[[bin]]` crates from the wasm
 build.
 
@@ -160,11 +161,14 @@ agrees with the driver's README and with any `SUPPORTED_MODELS` or `MODEL_ROUTES
 
 Then bump the driver's minor version.
 
-A driver whose code refuses every id outside its table declares top-level
-`serves_only_listed_models: true` in its `murmur.yaml`, so a `mur` that reads the key (a murmur
-release after v0.14.0) refuses a capsule on any other model at launch with `E-RUN-068`, and its
-manifest test asserts the key; a driver that passes unlisted ids through (`driver-anthropic`,
-`driver-vllm`) does not declare it.
+A driver with a `models:` block declares top-level `serves_only_listed_models` in its
+`murmur.yaml`: `true` when its code refuses every id outside the table, so a `mur` that reads the key
+(a murmur release after v0.14.0) refuses a capsule on any other model at launch with `E-RUN-068`,
+and `false` when it serves any id.
+Its `declared_model_scope_matches_the_code` unit test builds a request through the driver's request
+path for every listed model and for one it does not list, and fails when the outcome disagrees with
+the value. `libs/murmur-driver-model-scope`'s test fails for a driver that lists models and declares
+nothing or lacks that unit test, and for one that declares the key without listing models.
 
 An HTTP driver tells murmur whether a failed call may be made again through the reserved
 `transient` key of its `tool-result.metadata`. murmur classifies a status and a connection failure

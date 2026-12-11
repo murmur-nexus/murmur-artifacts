@@ -22,10 +22,12 @@
 #                    into wasm artifacts, or is a test component, so it must
 #                    cross-compile.
 #                    Catches: murmur-{driver-computer,driver-env,driver-image,
-#                    driver-stream,fake-computer,file-tools,hook-transcript,
-#                    host-roots,process-host,process-test-host,test-parse,time,
-#                    wasi-http}. murmur-process-test-host is a dev-dependency
-#                    only; it compiles to an empty lib for wasm32.
+#                    driver-model-scope,driver-stream,fake-computer,file-tools,
+#                    hook-transcript,host-roots,process-host,process-test-host,
+#                    test-parse,time,wasi-http}. murmur-process-test-host is a
+#                    dev-dependency only; it compiles to an empty lib for wasm32.
+#                    murmur-driver-model-scope holds only a test and is an empty
+#                    lib; nothing depends on it.
 #                    murmur-fake-computer is a test component the drivers'
 #                    computer-tool suites pack; nothing publishes it.
 #
