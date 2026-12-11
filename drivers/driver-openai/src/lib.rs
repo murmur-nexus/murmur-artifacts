@@ -5255,6 +5255,64 @@ mod tests {
     }
 
     #[test]
+    fn declared_model_scope_matches_the_code() {
+        // murmur reads `serves_only_listed_models` to decide whether a capsule naming a model
+        // outside `models:` is refused at launch. route() refuses every id outside MODEL_ROUTES
+        // before build_request_body builds a body.
+        // Every listed id is built first, so a refusal of the unlisted id is about the model and
+        // not about the fixture.
+        use std::collections::BTreeMap;
+
+        #[derive(serde::Deserialize)]
+        struct Scope {
+            models: BTreeMap<String, serde_norway::Value>,
+            #[serde(default)]
+            serves_only_listed_models: Option<bool>,
+        }
+
+        const MANIFEST: &str = "drivers/driver-openai/murmur.yaml";
+        const UNLISTED: &str = "gpt-5";
+
+        let scope = serde_norway::from_str::<Scope>(include_str!("../murmur.yaml"))
+            .expect("murmur.yaml's models: block must parse");
+        let Some(serves_only_listed) = scope.serves_only_listed_models else {
+            panic!(
+                "{MANIFEST} lists models: but declares nothing; write serves_only_listed_models: \
+                 true if the driver refuses every other model, false if it serves any"
+            );
+        };
+        let build = |model: &str| {
+            super::build_request_body(request(model), &DriverConfig::default(), false).map(|_| ())
+        };
+
+        for model in scope.models.keys() {
+            if let Err(err) = build(model) {
+                panic!("{MANIFEST} lists '{model}', but the request path refuses it: {err}");
+            }
+        }
+
+        assert!(
+            !scope.models.contains_key(UNLISTED),
+            "{MANIFEST} lists '{UNLISTED}'; pick an id it does not list"
+        );
+        match (serves_only_listed, build(UNLISTED)) {
+            (true, Err(err)) => assert!(
+                err.contains(&format!("'{UNLISTED}'")),
+                "the refusal of '{UNLISTED}' must name it: {err}"
+            ),
+            (true, Ok(())) => panic!(
+                "{MANIFEST} declares serves_only_listed_models: true but builds a request for \
+                 unlisted '{UNLISTED}'"
+            ),
+            (false, Ok(())) => {}
+            (false, Err(err)) => panic!(
+                "{MANIFEST} declares serves_only_listed_models: false but refuses '{UNLISTED}': \
+                 {err}"
+            ),
+        }
+    }
+
+    #[test]
     fn manifest_models_cover_every_accepted_model() {
         use std::collections::BTreeMap;
 

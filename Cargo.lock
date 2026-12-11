@@ -639,6 +639,7 @@ dependencies = [
  "murmur-wasi-http",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2",
  "tempfile",
  "wasip2",
@@ -771,6 +772,7 @@ dependencies = [
  "murmur-wasi-http",
  "serde",
  "serde_json",
+ "serde_norway",
  "tempfile",
  "wasip2",
  "wit-bindgen 0.59.0",
@@ -1961,6 +1963,13 @@ dependencies = [
  "sha2",
  "wasmtime",
  "wasmtime-wasi",
+]
+
+[[package]]
+name = "murmur-driver-model-scope"
+version = "0.0.0"
+dependencies = [
+ "serde_norway",
 ]
 
 [[package]]

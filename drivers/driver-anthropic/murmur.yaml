@@ -38,6 +38,9 @@ upstream_auth:
   header: x-api-key
   value: "{key}"
 
+# This driver serves any Claude model id, listed or not; its models: block only declares the limits of the models it lists.
+serves_only_listed_models: false
+
 # The limits of each model this driver serves, from the provider's documentation; README.md cites each number.
 # `vision` is whether the model reads images; README.md's "Images" table cites each one.
 models:

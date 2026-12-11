@@ -426,6 +426,18 @@ fn stamp_streaming_flags(body: &mut Value) {
     }
 }
 
+/// The body `run_inner` posts for `request`: the model is checked against `SUPPORTED_MODELS`
+/// before anything is translated, so an unlisted model is refused without a request.
+fn build_provider_request(
+    request: &MurmurRequest,
+    thinking: &ThinkingConfig,
+) -> Result<Value, String> {
+    validate_model(&request.model)?;
+    let mut provider_request = translate_murmur_request_to_deepseek(request, thinking)?;
+    stamp_streaming_flags(&mut provider_request);
+    Ok(provider_request)
+}
+
 // ── Response translation ──────────────────────────────────────────────────────
 
 fn translate_deepseek_response_to_murmur(response: &Value) -> Result<Value, Failure> {
@@ -867,10 +879,9 @@ fn error_payload(message: &str) -> Value {
 #[cfg(target_arch = "wasm32")]
 mod wasm_driver {
     use super::{
-        assemble_deepseek_streaming_response, error_payload, process_deepseek_sse_line,
-        stamp_streaming_flags, status_failure, translate_deepseek_response_to_murmur,
-        translate_murmur_request_to_deepseek, validate_model, Failure, MurmurRequest,
-        ThinkingConfig, ToolCallSignal, ToolCallState, UsageTokens,
+        assemble_deepseek_streaming_response, build_provider_request, error_payload,
+        process_deepseek_sse_line, status_failure, translate_deepseek_response_to_murmur, Failure,
+        MurmurRequest, ThinkingConfig, ToolCallSignal, ToolCallState, UsageTokens,
     };
     use murmur_wasi_http::{write_body, BodyWrite};
     use serde_json::Value;
@@ -961,13 +972,8 @@ mod wasm_driver {
         let murmur_request: MurmurRequest = serde_json::from_str(&raw)
             .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
-        // Model validation — pre-flight, no HTTP call made if rejected.
-        validate_model(&murmur_request.model)?;
-
-        let mut provider_request =
-            translate_murmur_request_to_deepseek(&murmur_request, &thinking)?;
-
-        stamp_streaming_flags(&mut provider_request);
+        // Model validation runs first, so no HTTP call is made for a refused model.
+        let provider_request = build_provider_request(&murmur_request, &thinking)?;
 
         let body = serde_json::to_vec(&provider_request)
             .map_err(|err| format!("driver: failed to encode request body: {err}"))?;
@@ -1895,6 +1901,72 @@ mod tests {
             include_str!("../murmur.yaml").contains(BLOCK),
             "drivers/driver-deepseek/murmur.yaml must contain verbatim:\n{BLOCK}"
         );
+    }
+
+    #[test]
+    fn declared_model_scope_matches_the_code() {
+        // murmur reads `serves_only_listed_models` to decide whether a capsule naming a model
+        // outside `models:` is refused at launch. build_provider_request starts with
+        // validate_model, which refuses every id outside SUPPORTED_MODELS before anything is
+        // translated.
+        // Every listed id is built first, so a refusal of the unlisted id is about the model and
+        // not about the fixture.
+        use std::collections::BTreeMap;
+
+        #[derive(serde::Deserialize)]
+        struct Scope {
+            models: BTreeMap<String, serde_norway::Value>,
+            #[serde(default)]
+            serves_only_listed_models: Option<bool>,
+        }
+
+        const MANIFEST: &str = "drivers/driver-deepseek/murmur.yaml";
+        const UNLISTED: &str = "deepseek-chat";
+
+        let scope = serde_norway::from_str::<Scope>(include_str!("../murmur.yaml"))
+            .expect("murmur.yaml's models: block must parse");
+        let Some(serves_only_listed) = scope.serves_only_listed_models else {
+            panic!(
+                "{MANIFEST} lists models: but declares nothing; write serves_only_listed_models: \
+                 true if the driver refuses every other model, false if it serves any"
+            );
+        };
+        let build = |model: &str| {
+            let request: MurmurRequest = serde_json::from_value(json!({
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+            }))
+            .expect("fixture must deserialize as a murmur request");
+            super::build_provider_request(&request, &ThinkingConfig::from_config(&HashMap::new()))
+                .map(|_| ())
+        };
+
+        for model in scope.models.keys() {
+            if let Err(err) = build(model) {
+                panic!("{MANIFEST} lists '{model}', but the request path refuses it: {err}");
+            }
+        }
+
+        assert!(
+            !scope.models.contains_key(UNLISTED),
+            "{MANIFEST} lists '{UNLISTED}'; pick an id it does not list"
+        );
+        match (serves_only_listed, build(UNLISTED)) {
+            (true, Err(err)) => assert!(
+                err.contains(&format!("'{UNLISTED}'")),
+                "the refusal of '{UNLISTED}' must name it: {err}"
+            ),
+            (true, Ok(())) => panic!(
+                "{MANIFEST} declares serves_only_listed_models: true but builds a request for \
+                 unlisted '{UNLISTED}'"
+            ),
+            (false, Ok(())) => {}
+            (false, Err(err)) => panic!(
+                "{MANIFEST} declares serves_only_listed_models: false but refuses '{UNLISTED}': \
+                 {err}"
+            ),
+        }
     }
 
     #[test]
