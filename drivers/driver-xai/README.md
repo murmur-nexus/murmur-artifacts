@@ -32,7 +32,7 @@ by a process driver. This driver is the API-key case.
 ```yaml
 artifacts:
   - name: murmur/driver-xai
-    version: "0.2.0"
+    version: "0.3.0"
     runtime: driver
     gateway:
       endpoint: https://api.x.ai/v1
@@ -135,6 +135,11 @@ models and 128,000 on `grok-build-0.1`.
 | `grok-code-fast-1`, `grok-code-fast`, `grok-code-fast-1-0825` | Aliases of `grok-build-0.1`. The driver matches exact ids, so a capsule names the model the table lists |
 | any id differing in case or whitespace, such as `Grok-4.7` or `grok-4.7 ` | Exact match only |
 | any non-xAI id, such as `gpt-5.6-luna` | Not an xAI model |
+
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key refuses a capsule naming any other model at launch with `E-RUN-068`,
+before any task; what follows is what happens on a `mur` that does not.
 
 Each is refused on the first inference call with the message in
 [Model scope](#model-scope). None has a `models:` entry, so on a murmur that

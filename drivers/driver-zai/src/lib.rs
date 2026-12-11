@@ -2772,6 +2772,12 @@ mod tests {
             include_str!("../murmur.yaml").contains(&block),
             "drivers/driver-zai/murmur.yaml must contain verbatim:\n{block}"
         );
+        assert!(
+            include_str!("../murmur.yaml")
+                .lines()
+                .any(|line| line == "serves_only_listed_models: true"),
+            "drivers/driver-zai/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside SUPPORTED_MODELS; drop the key in the same change if that check ever loosens"
+        );
     }
 
     #[test]

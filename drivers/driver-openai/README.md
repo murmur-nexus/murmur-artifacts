@@ -297,6 +297,11 @@ driver: model 'o3-pro' is not supported by driver-openai. Supported models: gpt-
 | audio, realtime, transcription, speech, image, embedding and moderation models, such as `gpt-audio-1.5` or `gpt-realtime-2.1` | they do not generate text on an endpoint this driver calls |
 | any other id, including an OpenAI-compatible provider's ids such as `llama3.1:8b` | not on OpenAI's all-models page. Z.ai's GLM models have their own driver, `driver-zai` |
 
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key refuses a capsule naming any other model at launch with `E-RUN-068`,
+before any task; the outcomes below are those of a `mur` that does not.
+
 None of these has a `models:` entry. A murmur release after v0.7.0 checks for
 one at launch, before the driver sees a request; on v0.7.0 and earlier every
 row launches and the driver refuses the first inference call:

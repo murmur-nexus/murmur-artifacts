@@ -3552,6 +3552,8 @@ mod tests {
     #[derive(serde::Deserialize)]
     struct Manifest {
         models: BTreeMap<String, ManifestLimits>,
+        #[serde(default)]
+        serves_only_listed_models: Option<bool>,
     }
 
     #[derive(serde::Deserialize, Debug)]
@@ -3566,9 +3568,14 @@ mod tests {
         // Parsed with the crate murmur parses the bundled manifest with. Only the two limits are
         // allowed: no entry declares an input ceiling or vision.
         let manifest = include_str!("../murmur.yaml");
-        let models = serde_norway::from_str::<Manifest>(manifest)
-            .expect("murmur.yaml's models: block must parse")
-            .models;
+        let parsed = serde_norway::from_str::<Manifest>(manifest)
+            .expect("murmur.yaml's models: block must parse");
+        assert_eq!(
+            parsed.serves_only_listed_models,
+            Some(true),
+            "drivers/driver-huggingface/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside SUPPORTED_MODELS; drop the key in the same change if that check ever loosens"
+        );
+        let models = parsed.models;
         assert_eq!(
             models.keys().map(String::as_str).collect::<Vec<_>>(),
             {

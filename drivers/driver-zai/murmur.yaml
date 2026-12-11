@@ -1,5 +1,5 @@
 name: driver-zai
-version: 0.10.0
+version: 0.11.0
 runtime: driver
 description: "Z.ai inference driver — glm-5.3 on the Chat Completions surface, with reasoning_effort, replay_reasoning and thinking config keys"
 requires_files:
@@ -9,6 +9,9 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+# This driver refuses every model its models: block does not list; a mur that reads this key refuses a capsule on any other model at launch (E-RUN-068).
+serves_only_listed_models: true
 
 # The limits of each model this driver serves; src/lib.rs's SUPPORTED_MODELS holds the same numbers.
 models:

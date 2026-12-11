@@ -28,7 +28,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-zai
-    version: "0.10.0"
+    version: "0.11.0"
     runtime: driver
     gateway:
       endpoint: https://api.z.ai/api/paas/v4
@@ -61,6 +61,11 @@ The Coding Plan base, `https://api.z.ai/api/coding/paas/v4`, works as
 no case folding and no prefix match, so `GLM-5.3`, `glm-5.3-flash` and `glm-5.2`
 are all refused. The check runs before a request body is built, so an
 unsupported model costs no HTTP call.
+
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key refuses a capsule naming any other model at launch with `E-RUN-068`,
+before any task; on a `mur` that does not, the check above is what refuses it.
 
 | Model | `max_output_tokens` | `context_window` | `max_input_tokens` |
 |---|---|---|---|

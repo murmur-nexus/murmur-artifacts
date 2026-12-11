@@ -1,5 +1,5 @@
 name: driver-huggingface
-version: 0.2.0
+version: 0.3.0
 runtime: driver
 description: "Hugging Face Inference Providers router driver — open models pinned to one backend each as <org>/<model>:<provider>, on the Chat Completions surface, with reasoning_effort and replay_reasoning config keys where the backend documents them"
 requires_files:
@@ -9,6 +9,9 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+# This driver refuses every model its models: block does not list; a mur that reads this key refuses a capsule on any other model at launch (E-RUN-068).
+serves_only_listed_models: true
 
 # The limits of each model this driver serves; src/lib.rs's SUPPORTED_MODELS holds the same numbers.
 models:

@@ -5,9 +5,9 @@
 //! parser, neither of which owns a WASI resource or sends a header. Only a launch shows what the
 //! guest puts on the wire through murmur's credential gateway — the body, the headers, the
 //! replayed reasoning — that murmur accepts a `:` in `inference.model` and in a `models:` key and
-//! takes its limits from there, and that a stream cut before `data: [DONE]` or carrying an `error`
-//! chunk ends the turn with the driver's error rather than trapping the guest while it releases
-//! the response body.
+//! takes its limits from there, that it refuses at launch a model `models:` does not list, and that
+//! a stream cut before `data: [DONE]` or carrying an `error` chunk ends the turn with the driver's
+//! error rather than trapping the guest while it releases the response body.
 //!
 //! Each test drives the real `mur` binary as a subprocess with `HOME` pointed at a scratch
 //! directory, against a loopback fake provider that records every request's method, path,
@@ -780,11 +780,11 @@ fn each_entry_launches_with_its_limits_taken_from_models() {
     }
 }
 
-/// (e) A router policy suffix: murmur launches on the capsule's own limits, and the driver
-/// refuses the model by name on the first inference call, before any request.
+/// (e) A router policy suffix names a model outside `models:`, so murmur refuses the launch with
+/// `E-RUN-068` and no request reaches the router.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
-fn a_router_policy_suffix_fails_the_task_before_any_request() {
+fn a_router_policy_suffix_is_refused_at_launch() {
     let staging = stage();
     let provider = Provider::start(Script::TextStop);
     staging.write_manifest(
@@ -801,15 +801,18 @@ fn a_router_policy_suffix_fails_the_task_before_any_request() {
 
     assert!(!output.status.success(), "the session must fail:\n{text}");
     assert_no_trap(&text);
-    assert!(
-        text.contains(
-            "driver: model 'openai/gpt-oss-120b:fastest' asks the router to choose the backend \
-             (':fastest'). driver-huggingface pins one backend per model so a capsule's runs \
-             stay repeatable. Supported models: openai/gpt-oss-120b:groq, \
-             Qwen/Qwen3.8-27B:cerebras."
-        ),
-        "the task must end with the suffix refusal:\n{text}"
-    );
+    let refusals: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("error[E-RUN-068]"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "one E-RUN-068 line:\n{text}");
+    let driver = format!("local/driver-huggingface@{}", staging.version);
+    for needle in ["inference.model", "'openai/gpt-oss-120b:fastest'", &driver] {
+        assert!(
+            refusals[0].contains(needle),
+            "the E-RUN-068 line must name {needle}:\n{text}"
+        );
+    }
     assert_eq!(
         provider.requests().len(),
         0,

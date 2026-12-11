@@ -30,7 +30,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-moonshotai
-    version: "0.19.0"
+    version: "0.20.0"
     runtime: driver
     gateway:
       endpoint: https://api.moonshot.ai/v1
@@ -139,6 +139,11 @@ A capsule value always wins: the runtime never clamps or raises
 `inference.max_tokens` or `context.max_tokens` to the table.
 
 ## Models this driver refuses
+
+This driver refuses every model its `models:` block does not list, and its
+`murmur.yaml` declares `serves_only_listed_models: true`, so a `mur` that reads
+the key refuses a capsule naming any other model at launch with `E-RUN-068`,
+before any task; the outcomes below are those of a `mur` that does not.
 
 The driver refuses every id outside `SUPPORTED_MODELS`: the deprecated models
 in [Model scope](#model-scope), and any other id. None of them has a `models:`
