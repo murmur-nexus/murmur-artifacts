@@ -52,6 +52,7 @@ members = [
   "tools/tool-request-input",
   "tools/tool-tavily",
   "tools/tool-huggingface",
+  "tools/tool-google-calendar",
   "tools/tool-transit-board-relay",
   "tools/tool-nexus-trigger",
   "tools/tool-browser",
