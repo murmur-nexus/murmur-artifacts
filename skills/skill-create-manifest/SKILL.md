@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of the artifacts Murmur publishes with what each entry needs. Use when creating or editing a murmur.yaml, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.21.0"
+  version: "0.22.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -146,7 +146,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.21.0"
+    version: "0.22.0"
     runtime: skill
 ```
 
@@ -721,6 +721,7 @@ name its `artifacts:` entry uses. For live discovery, use `mur search <keyword>`
 | `murmur/tool-find` | tool | Searches file contents for a regex: `pattern`, optional `dir`, `glob`, `recursive`, `context_lines`; stops at 200 matches with a `capped` note. Declares that it writes nothing. |
 | `murmur/tool-git` | tool | WASM component. Structured git interface: status, add, diff, commit, branch, checkout, fetch, pull, push, clone, worktree, and more. Runs each git command through `murmur:process`, so it needs a `mur` at WIT level 4 or higher, and on-shell hooks and `filesystem.read_only` judge every git command it runs. Needs `git` in `capabilities.shell.allow`; `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory. Prefer over granting `bash` for git work. |
 | `murmur/tool-github` | tool | Pushes a local commit range to one pinned GitHub repo so the remote branch lands on the identical SHA (a `git clone --depth 1` works), fetches a branch back, and opens, inspects, lists and merges pull requests. Needs `gateway: {endpoint: https://api.github.com, api_key: ${GITHUB_TOKEN}}` on its entry and a `config:` block with `config_version: 1` and `repo: owner/name`; the runtime attaches the token, and without the gateway every call returns `gateway_missing`. Merging needs `allow_merge: true` and `merge_methods` in `config:`. |
+| `murmur/tool-google-calendar` | tool | Read-only Google Calendar: `list_calendars`, `list_events` (single events in a time range, by start time), `get_event`. Needs `gateway: {endpoint: https://www.googleapis.com, api_key: ${GOOGLE_CALENDAR_TOKEN}}` on its entry and `GOOGLE_CALENDAR_TOKEN` in the capsule's top-level `control.secrets` (so an `inference:` block); a controller supplies the token with `mur control secret GOOGLE_CALENDAR_TOKEN`, and it expires in about an hour. Without the gateway every call returns `gateway_missing`. |
 | `murmur/tool-read` | tool | Reads a file: `path`, optional `start_line`/`end_line`; at most 2000 lines and 100 KB, with a `truncated` note naming the `start_line` that continues it. Shows a PNG, JPEG, GIF or WebP file to the model as an image. Declares that it writes nothing, so it reads under `filesystem.read_only`. |
 | `murmur/tool-registry-search` | tool | WASM component. Searches a Murmur artifact index for artifacts matching a keyword; each result is a full `<scope>/<name>` with every published version, newest first. It fetches the index over `wasi:http`, so every request and redirect is checked against `capabilities.network.allow`: the default index, on the latest murmur-artifacts release, needs `https://github.com` and `https://release-assets.githubusercontent.com` there, and a `capabilities.network.allow` on its entry narrows it further. An absolute `index` path opens only inside a host folder the session opened. |
 | `murmur/tool-report` | tool | States the session's own conclusion in `state/reports/<session_id>.json` (host: `~/.murmur/state/<store>/reports/<session_id>.json`, `<session_id>` = `MURMUR_SESSION_ID` verbatim; at most 64 files kept, never the caller's own or one written in the last 7 days): `progress` notes, then one terminal `report` whose outcome is `success`, `rejected`, `blocked` or `failed`. Needs `capabilities.state: {}` on its entry; an optional `config:` block closes the deliverable kinds and note stages. |

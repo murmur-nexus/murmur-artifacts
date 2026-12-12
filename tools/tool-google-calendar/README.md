@@ -1,0 +1,272 @@
+# tool-google-calendar
+
+Read-only Google Calendar access for Murmur capsules: the calendars a token sees, the single
+events of one calendar in a time range ordered by start time, and one event. The OAuth access
+token is supplied by a controller while the capsule runs and attached by the runtime, so the
+tool never holds, reads or refreshes it.
+
+**Credential:** required — an OAuth 2.0 access token in `GOOGLE_CALENDAR_TOKEN` for `https://www.googleapis.com` with the `calendar.readonly` scope, which a controller supplies with `mur control secret` and the credential gateway attaches (declared in `auth:` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
+```bash
+mur install -g murmur/tool-google-calendar@0.1.0
+```
+
+The agent sends one of three ops:
+
+| Op | Input | Reads |
+|---|---|---|
+| `list_calendars` | `{"op": "list_calendars", "max_results"?: n}` | The calendars the token sees |
+| `list_events` | `{"op": "list_events", "calendar_id"?, "time_min"?, "time_max"?, "query"?, "max_results"?}` | One calendar's single events in a range, by start time |
+| `get_event` | `{"op": "get_event", "calendar_id"?, "event_id"}` | One event |
+
+The agent gets back plain text, at most the operator's `max_output_bytes`. Descriptions and
+attendees are off unless the operator turns them on. The runtime fences the text as untrusted
+content; the tool passes it through unaltered.
+
+WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs a murmur runtime with
+per-entry credential gateways and the control surface's `control.secrets`.
+
+## Binding the token
+
+Bind the token's name on the tool's own entry as `gateway.api_key`, and list the same name under
+the capsule's top-level `control.secrets`:
+
+```yaml
+name: calendar-agent
+version: 0.1.0
+
+artifacts:
+  - name: murmur/driver-anthropic
+    version: "0.24.0"
+    runtime: driver
+    gateway:
+      endpoint: https://api.anthropic.com
+      api_key: ${ANTHROPIC_API_KEY}
+  - name: murmur/tool-google-calendar
+    version: 0.1.0
+    runtime: tool
+    gateway:
+      endpoint: https://www.googleapis.com
+      api_key: ${GOOGLE_CALENDAR_TOKEN}
+    capabilities:
+      network:
+        allow: []
+    config:
+      config_version: 1
+      max_results: { default: 10, max: 25 }
+      calendar_ids: [primary]
+      include_descriptions: false
+      include_attendees: false
+
+inference:
+  transport: http
+  model: claude-sonnet-5-5
+  driver:
+    artifact: murmur/driver-anthropic
+
+control:
+  secrets: [GOOGLE_CALENDAR_TOKEN]
+```
+
+`control:` is a top-level key of the capsule, not part of the tool's entry, and it needs an
+`inference:` block, so the capsule is an agent capsule.
+
+The capsule launches without a value. Once it runs, the controller supplies the token on
+standard input:
+
+```bash
+printf '%s\n' "$TOKEN" | mur control secret GOOGLE_CALENDAR_TOKEN
+```
+
+```text
+secret: GOOGLE_CALENDAR_TOKEN
+set:    yes (new)
+```
+
+A user cannot paste the token into the config: a Google access token expires in about an hour,
+and a name listed in `control.secrets` is never read from the config's `credentials:` or from the
+environment. The controller — Nexus, or any program that signs the user in with the
+`https://www.googleapis.com/auth/calendar.readonly` scope and refreshes the token — runs the same
+command with a fresh token before the old one expires.
+
+## Who holds the token
+
+The tool never holds, reads, refreshes or builds the token. Its bundled `murmur.yaml` declares how
+Google takes one:
+
+```yaml
+upstream_auth:
+  header: Authorization
+  value: "Bearer {key}"
+```
+
+and declares, for people and registries, which credential it needs and who supplies it:
+
+```yaml
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: controller
+      note: A controller such as Nexus signs in, refreshes and supplies the token.
+```
+
+The runtime gives the tool one address, `MURMUR_GATEWAY_ENDPOINT`, and that variable carries no
+token. The tool sends a plain-HTTP GET to that address. The runtime reads the token the controller
+supplied on every request, attaches exactly one `Authorization` header rendered from it, and
+forwards the request over TLS to `gateway.endpoint`. If Google answers `401`, the runtime re-reads
+the secret and resends once when its value has changed. The token never reaches the trace, disk,
+stderr or the tool's environment.
+
+## Limits
+
+1. A control secret cannot be passed on to a sub capsule (murmur issue 18), so the capsule that
+   holds this tool must be the one the controller supplies the token to.
+2. The tool never refreshes the token. When it expires, every call returns `upstream_unauthorized`
+   until the controller supplies a new one. Before the first supply, every call returns
+   `transport_error` with the runtime's message naming the credential that has not been injected,
+   and nothing is sent.
+
+## Network
+
+The tool's only egress is the credential gateway. The entry's `network.allow: []` gives it no
+direct egress, and it needs none.
+
+## Untrusted content
+
+Event titles, descriptions, locations and attendee names are written by other people, including
+anyone who can send the user an invitation. The runtime fences the tool's output as untrusted
+content, and the tool passes every string through byte for byte: nothing is escaped, stripped or
+sanitised. Descriptions and attendees, the fields most likely to carry long or hostile text, are
+off unless the operator turns them on.
+
+## Configuration
+
+The optional `config:` block on the entry. Without one, the defaults apply and the output says
+`[defaults in use — no config: block on this entry]`.
+
+| Key | Type | Default | Bounds |
+|---|---|---|---|
+| `config_version` | integer | — | Required when the block exists; must be `1` |
+| `max_results` | mapping `{default, max}` | `{default: 10, max: 25}` | Each `1..=250`, `default <= max`, no other sub-key |
+| `max_output_bytes` | integer | `16384` | `2048..=65536` |
+| `calendar_ids` | list of strings | `[]`, any calendar the token sees | At most 100, each trimmed, non-empty, no control character |
+| `include_descriptions` | bool | `false` | A non-bool is refused |
+| `include_attendees` | bool | `false` | A non-bool is refused |
+
+A credential-shaped top-level key (containing `key`, `token`, `secret`, `password`, `authoriz`,
+`bearer` or `credential`) is refused: the token belongs on the entry's `gateway:` and in
+`control.secrets`. Other unknown top-level keys are tolerated as annotations. Every refusal is
+`config_invalid` and names its key.
+
+`calendar_ids` is an allowlist matched exactly. `list_events` and `get_event` on a calendar it does
+not list return `calendar_not_allowed` before anything is sent; `primary`, the default
+`calendar_id`, must be listed to be read. `list_calendars` shows only listed calendars, and the
+user's primary calendar when `primary` is listed.
+
+## Input
+
+| Field | Ops | Required | Rule |
+|---|---|---|---|
+| `op` | all | yes | `list_calendars`, `list_events` or `get_event` |
+| `calendar_id` | `list_events`, `get_event` | no | Trimmed, non-empty, at most 512 characters, no control character; default `primary` |
+| `event_id` | `get_event` | yes | Trimmed, non-empty, at most 1024 characters, no control character |
+| `time_min` | `list_events` | no | RFC 3339 date-time with an offset; default now |
+| `time_max` | `list_events` | no | RFC 3339 date-time with an offset, after `time_min`; default no end |
+| `query` | `list_events` | no | Trimmed, non-empty, at most 400 characters |
+| `max_results` | `list_calendars`, `list_events` | no | Integer of at least 1; clamped to the operator's `max_results.max` |
+
+A date-time is `YYYY-MM-DDTHH:MM:SS`, an optional fraction of 1 to 9 digits, then `Z` or `±HH:MM`,
+such as `2026-12-12T09:00:00Z` or `2026-12-12T09:00:00+01:00`. A date alone is refused with the
+suggestion `<date>T00:00:00Z`. Times are sent to Google as written. A field the op does not take
+is refused, and naming an operator key (`max_output_bytes`, `calendar_ids`,
+`include_descriptions`, `include_attendees`, `config_version`) is refused with a message saying
+the operator sets it in `config:`. The input may also arrive as the same object JSON-encoded as a
+string.
+
+Each call sends exactly one GET:
+
+| Op | Request |
+|---|---|
+| `list_calendars` | `/calendar/v3/users/me/calendarList?maxResults=250` |
+| `list_events` | `/calendar/v3/calendars/{calendar_id}/events?singleEvents=true&orderBy=startTime&maxResults={n}&timeMin={t}[&timeMax={t}][&q={query}]` |
+| `get_event` | `/calendar/v3/calendars/{calendar_id}/events/{event_id}` |
+
+Every path segment and query value is percent-encoded.
+
+## Output
+
+`list_events`:
+
+```text
+Google Calendar: 2 events in primary, 2026-12-12T12:00:00.000Z (now) to 2026-12-19T00:00:00Z (requested 10, capped at 25)
+descriptions: off, attendees: off
+
+[1] Team sync
+when: 2026-12-14T09:00:00+01:00 → 2026-12-14T09:30:00+01:00
+where: Room 4
+id: abc123
+
+[2] Holiday
+when: 2026-12-25 → 2026-12-26 (all day)
+id: def456
+```
+
+The header names the calendar, the range (`(now)` when `time_min` defaulted, `open end` without
+`time_max`), the query when given, and the requested and capped counts. When Google has more
+events in the range than were returned, `[more events in this range than shown; narrow time_min
+and time_max to see the rest]` follows. An event block adds `status:` when the status is not
+`confirmed`; with `include_attendees` it adds `organizer:` and an `attendees:` list of
+`  - <name> <email> (<response>)[, organizer][, optional]`; with `include_descriptions` it adds
+`description:` and the description, verbatim, on the next line.
+
+`list_calendars` starts with `Google Calendar: <total> calendars, showing <k> (requested <r>,
+capped at <c>)`, then `[filtered by the operator's calendar_ids]` when the allowlist is set; each
+block holds the calendar's title, `id:`, `access:`, `time zone:`, `primary` for the primary
+calendar, and its description only with `include_descriptions`. `get_event` starts with `Google
+Calendar event <event_id> in <calendar_id>` and the flags line, then the event as block `[1]`.
+
+When the text would pass `max_output_bytes`, whole blocks are kept in order while they fit, at
+least one block is shown (cut with `…` when it alone is too long), and the text ends with
+`[truncated: <k> of <total> events shown within <budget> bytes]`. Nothing is written to disk: the
+full response would hold the descriptions and attendees the operator left off.
+
+## Errors
+
+A failure returns `{"ok": false, "error_kind": …, "message": …}`, plus `http_status` and Google's
+`reason` for an upstream failure and `retry_after` for a `429`.
+
+| `error_kind` | Status | When |
+|---|---|---|
+| `invalid_input` | failed | The input is refused, or `time_max` is not after `time_min` |
+| `calendar_not_allowed` | failed | The calendar is not in the operator's `calendar_ids` |
+| `not_found` | failed | Google answered `404` or `410` |
+| `config_invalid` | error | The `config:` block is refused |
+| `gateway_missing` | error | The entry binds no `gateway:` |
+| `upstream_unauthorized` | error | Google answered `401` — the token has probably expired and the controller must supply a fresh one — or `403` because the token lacks the `calendar.readonly` scope |
+| `rate_limited` | error | Google answered `429`, or `403` with `rateLimitExceeded`, `userRateLimitExceeded`, `quotaExceeded` or `dailyLimitExceeded` |
+| `upstream_rejected` | error | Google answered `400`, or any other `403` |
+| `upstream_error` | error | Google answered any other non-2xx status |
+| `transport_error` | error | The request failed, including the runtime's refusal of a call before the controller supplied the token |
+| `response_invalid` | error | A 2xx body that is not a JSON object, an `items` that is not a list, or an event without an `id` |
+
+Every check runs before the request, so a refused call sends nothing. Each call sends at most one
+request and never retries.
+
+## Development
+
+```bash
+cargo test -p tool-google-calendar
+cargo build -p tool-google-calendar --target wasm32-wasip2 --release
+./scripts/validate-component.sh target/wasm32-wasip2/release/tool_google_calendar.wasm
+MUR_BIN=/path/to/mur cargo test -p tool-google-calendar --test mur_run_gateway -- --ignored
+```
+
+The host tests run against a recording fake transport, and `tests/wasm_component.rs` runs the
+built component against a loopback fake Google; no test reaches Google. `mur_run_gateway` launches
+a real `mur` and pipes a random marker into `mur control secret` mid-session; it needs a `mur`
+with the control surface's secrets.

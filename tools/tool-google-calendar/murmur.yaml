@@ -1,0 +1,100 @@
+name: tool-google-calendar
+version: 0.1.0
+runtime: tool
+implementation: wasm
+description: |
+  Read Google Calendar — list calendars, list the events of one calendar in a time range, get one event — with an OAuth access token a controller supplies and the runtime attaches; the tool never holds, reads or refreshes it.
+
+  Input is {"op": ...} with one of three ops:
+    list_calendars  {"op": "list_calendars", "max_results"?: n}
+    list_events     {"op": "list_events", "calendar_id"?: id, "time_min"?: t, "time_max"?: t,
+                     "query"?: text, "max_results"?: n}
+    get_event       {"op": "get_event", "calendar_id"?: id, "event_id": id}
+  calendar_id defaults to primary. time_min and time_max are RFC 3339 date-times with an
+  offset, such as 2026-12-12T09:00:00Z or 2026-12-12T09:00:00+01:00; time_min defaults to
+  now. list_events returns single events (recurring events expanded) ordered by start time.
+  max_results can only lower the count within the operator's ceiling; every other lever
+  belongs to the operator.
+
+  Output is plain text: a header naming the calendar, the range and the counts; a line
+  saying whether descriptions and attendees are shown; then numbered blocks, one per event
+  or calendar. Descriptions and attendees are off unless the operator turns them on. The
+  text is at most the operator's max_output_bytes; when anything is cut, the result is
+  marked truncated and nothing is written to disk. The runtime fences the text as untrusted
+  content; the tool passes it through unaltered.
+
+  The operator binds the token on this tool's entry, never in config:, and lists its name
+  under the capsule's top-level control.secrets (which needs an inference: block):
+
+      artifacts:
+        - name: murmur/tool-google-calendar
+          runtime: tool
+          gateway:
+            endpoint: https://www.googleapis.com
+            api_key: ${GOOGLE_CALENDAR_TOKEN}
+          capabilities:
+            network:
+              allow: []
+      control:
+        secrets: [GOOGLE_CALENDAR_TOKEN]
+
+  A controller such as Nexus signs the user in with the
+  https://www.googleapis.com/auth/calendar.readonly scope, refreshes the token, and supplies
+  it to the running capsule with `mur control secret GOOGLE_CALENDAR_TOKEN`. A Google access
+  token expires in about an hour, so the controller supplies a fresh one before then. The
+  optional config: block (config_version: 1) sets max_results {default, max},
+  max_output_bytes, calendar_ids, include_descriptions and include_attendees; a
+  credential-shaped key in it is refused.
+
+  A failure returns {ok: false, error_kind, message, ...} where error_kind is one of
+  invalid_input, calendar_not_allowed, not_found, config_invalid, gateway_missing,
+  upstream_unauthorized, rate_limited, upstream_rejected, upstream_error, transport_error,
+  response_invalid. An expired token is upstream_unauthorized; a call before the controller
+  supplies the token is transport_error naming the credential.
+
+upstream_auth:
+  header: Authorization
+  value: "Bearer {key}"
+
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: controller
+      note: A controller such as Nexus signs in, refreshes and supplies the token.
+
+input_schema:
+  type: object
+  murmur-destinations: []
+  properties:
+    op:
+      type: string
+      enum: [list_calendars, list_events, get_event]
+      description: "What to read: list_calendars lists the calendars the token sees, list_events lists one calendar's events in a time range ordered by start time, get_event reads one event."
+    calendar_id:
+      type: string
+      description: "Optional for list_events and get_event. The calendar to read, as list_calendars shows its id; defaults to primary."
+    event_id:
+      type: string
+      description: "Required for get_event, which alone takes it. The event's id, as list_events shows it."
+    time_min:
+      type: string
+      description: "Optional for list_events. RFC 3339 date-time with an offset, such as 2026-12-12T09:00:00Z, at which the range starts; defaults to now."
+    time_max:
+      type: string
+      description: "Optional for list_events. RFC 3339 date-time with an offset, after time_min, at which the range ends; omitted, the range has no end."
+    query:
+      type: string
+      description: "Optional for list_events. Free text Google matches against event fields; at most 400 characters."
+    max_results:
+      type: integer
+      description: "Optional for list_calendars and list_events. How many you want; clamped to the operator's ceiling, defaulting to the operator's default."
+  required: [op]
+  additionalProperties: false
+
+requires_files:
+  - tool_google_calendar.wasm
