@@ -6,6 +6,8 @@ model's input, this entry's grant, the capsule's name and the session id to serv
 and hands serve's answer back unchanged. nexus checks the grant, runs the verb and records the
 change under the capsule's name.
 
+**Credential:** required — a key in `NEXUS_TRANSIT_TOOL_KEY` for the local `nexus transit serve`, whose port the operator sets in `gateway.endpoint`; the credential gateway attaches it (declared in `auth:` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
 The relay holds no verb list and no board logic, so a new verb needs a nexus release and no
 relay release. It holds no key either: the runtime attaches it.
 
@@ -22,7 +24,7 @@ interface.
 ```yaml
 artifacts:
   - name: murmur/tool-transit-board-relay
-    version: "0.3.0"
+    version: "0.4.0"
     runtime: tool
     gateway:
       endpoint: http://127.0.0.1:<port of nexus transit serve>

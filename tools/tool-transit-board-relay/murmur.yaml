@@ -1,5 +1,5 @@
 name: tool-transit-board-relay
-version: 0.3.0
+version: 0.4.0
 runtime: tool
 implementation: wasm
 description: |
@@ -22,6 +22,13 @@ description: |
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: NEXUS_TRANSIT_TOOL_KEY
+      note: "The endpoint is the local Nexus transit server (nexus transit serve), whose port changes, so the operator sets it in gateway.endpoint."
 
 input_schema:
   type: object

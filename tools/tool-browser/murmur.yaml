@@ -1,5 +1,5 @@
 name: tool-browser
-version: 0.7.0
+version: 0.8.0
 runtime: tool
 implementation: wasm
 description: |
@@ -10,6 +10,9 @@ description: |
   snapshot (ref for one part), console and network (new errors and failed requests since the last look), screenshot (PNG; full_page or ref), close.
   Read the text first; take a screenshot only to check layout.
   Needs chromium, chromium-browser, google-chrome or chrome in capabilities.shell.allow. Writes .tool-browser/<id>/ in the work folder.
+
+auth:
+  requirement: none
 
 requires_files:
   - tool_browser.wasm

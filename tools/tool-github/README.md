@@ -8,13 +8,15 @@ never holds, reads or builds that token. An owner the operator maps to an enviro
 is the one exception: see [One token per owner](#one-token-per-owner). The tool never spawns
 `git`: it reads `.git` from the workdir and talks to GitHub's API.
 
+**Credential:** required — a token in `GITHUB_TOKEN` for `https://api.github.com`, which the credential gateway attaches, or, for a repo owner the `owners` config block maps to an environment variable, the token in that variable (declared in `auth:` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
 WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs a murmur runtime that
 supports per-entry credential gateways: the first murmur release after v0.3.0 (murmur #191).
 
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.12.0
+mur install -g murmur/tool-github@0.13.0
 ```
 
 ## Binding the token
@@ -25,7 +27,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.12.0
+    version: 0.13.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -105,7 +107,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.12.0
+    version: 0.13.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com

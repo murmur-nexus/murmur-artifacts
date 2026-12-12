@@ -44,3 +44,6 @@ wasmtime-wasi-http = "46"
 tempfile = "3"
 sha1 = "0.10"
 tool-github = { path = ".", features = ["test-support"] }
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"

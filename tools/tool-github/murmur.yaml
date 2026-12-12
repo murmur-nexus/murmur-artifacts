@@ -1,5 +1,5 @@
 name: tool-github
-version: 0.12.0
+version: 0.13.0
 runtime: tool
 implementation: wasm
 description: |
@@ -150,6 +150,15 @@ description: |
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: GITHUB_TOKEN
+      endpoint: https://api.github.com
+    - kind: env_token
+      note: "The config owners block (owners: {owner: VARIABLE}) sends that owner's calls directly to api_url with the token in that environment variable, which capabilities.env.allow must list."
 
 input_schema:
   type: object

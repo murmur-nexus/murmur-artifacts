@@ -34,6 +34,9 @@ wasip2 = "1.0.4"
 [dev-dependencies]
 rusqlite.workspace = true
 serde_json.workspace = true
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"
 
 # wasmtime and wasmtime-wasi run the compiled wasm32-wasip2 component in tests/common, with a test
 # host for `murmur:process` `run` that spawns the real git. Host-only: they do not build for

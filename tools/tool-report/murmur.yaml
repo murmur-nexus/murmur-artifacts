@@ -1,5 +1,5 @@
 name: tool-report
-version: 0.10.0
+version: 0.11.0
 runtime: tool
 implementation: wasm
 description: |
@@ -79,6 +79,9 @@ description: |
   invalid_input, unknown_operation, unknown_outcome, inline_payload_refused,
   undeclared_kind, undeclared_stage, state_unavailable, session_unavailable, config_invalid,
   io_error.
+
+auth:
+  requirement: none
 
 input_schema:
   type: object

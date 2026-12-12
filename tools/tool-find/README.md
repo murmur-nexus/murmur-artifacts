@@ -2,6 +2,8 @@
 
 Searches the contents of files in the work folder for a regular expression, within fixed limits.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). The model calls it `tool-find`. Its file logic lives
 in the shared, unpublished `libs/murmur-file-tools` library, which

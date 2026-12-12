@@ -6,6 +6,8 @@
 structured JSON in place of raw `git` output. It is a WASM component (`wasm32-wasip2`, exporting
 `murmur:tool/run@0.2.0`), one zip for every platform.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
 Every git command it runs goes through `murmur:process` `run`: the program `git`, the
 operation's arguments, the work folder as its working directory, and no extra environment. So the
 capsule must list `git` in `capabilities.shell.allow` (see
@@ -15,7 +17,7 @@ the capsule's decision point exactly as it puts a shell `git` command: the
 operations outside its scope, `bash` in the shell allowlist serves as the escape hatch.
 
 ```bash
-mur install -g murmur/tool-git@0.9.0
+mur install -g murmur/tool-git@0.10.0
 ```
 
 The tool imports `murmur:process/process@0.2.0`, so it needs a `mur` whose `mur version` reports
@@ -237,7 +239,7 @@ version: 0.1.0
 
 artifacts:
   - name: murmur/tool-git
-    version: "0.9.0"
+    version: "0.10.0"
 
 capabilities:
   shell:
@@ -289,7 +291,7 @@ cargo build -p tool-git --target wasm32-wasip2 --release
 ```
 
 The component is `target/wasm32-wasip2/release/tool_git.wasm`; the zip is
-`dist/tool-git-0.9.0.mur.zip`.
+`dist/tool-git-0.10.0.mur.zip`.
 
 ## Tests
 

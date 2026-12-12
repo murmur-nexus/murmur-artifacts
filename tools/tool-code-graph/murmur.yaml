@@ -1,5 +1,5 @@
 name: tool-code-graph
-version: 0.10.0
+version: 0.11.0
 runtime: tool
 implementation: wasm
 description: |
@@ -55,6 +55,9 @@ description: |
   Each node's `confidence` (definite|possible|heuristic) is the weakest signal
   among the call edges used to reach it (method calls and ambiguous names are
   never definite at Level 1 — no type inference).
+
+auth:
+  requirement: none
 
 requires_files:
   - tool_code_graph.wasm

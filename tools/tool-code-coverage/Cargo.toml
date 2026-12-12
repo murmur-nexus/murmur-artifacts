@@ -42,3 +42,6 @@ wasmtime-wasi = "46"
 rusqlite.workspace = true
 # Parses the component's `data`, the recorded native fixture and its cases.
 serde_json.workspace = true
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"

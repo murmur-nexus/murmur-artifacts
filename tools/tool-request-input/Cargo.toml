@@ -10,3 +10,8 @@ crate-type = ["cdylib"]
 [dependencies]
 serde_json.workspace = true
 wit-bindgen.workspace = true
+
+[dev-dependencies]
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"

@@ -5,6 +5,8 @@ parses a raw test-runner output file — one the agent has **already captured** 
 call — into a structured list of failures. It never spawns a test process; it only reads a file.
 One `.mur.zip` serves every platform.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+
 ## Contract
 
 The call's arguments:
@@ -101,7 +103,7 @@ cargo build -p tool-test-report --target wasm32-wasip2 --release
 ./scripts/validate-component.sh target/wasm32-wasip2/release/tool_test_report.wasm
 cargo test -p tool-test-report                                     # behaviour, 0.5.0 parity, stable_id and host paths, against the component
 MUR_BIN=$(command -v mur) cargo test -p tool-test-report --test mur_run_stable_id -- --ignored
-./scripts/package-artifact.sh tools/tool-test-report release/      # → release/tool-test-report-0.8.0.mur.zip
+./scripts/package-artifact.sh tools/tool-test-report release/      # → release/tool-test-report-0.9.0.mur.zip
 ```
 
 `tests/fixtures/README.md` names the tool-test-report 0.5.0 build that recorded the frozen results the
