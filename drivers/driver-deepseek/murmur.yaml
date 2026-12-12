@@ -1,5 +1,5 @@
 name: driver-deepseek
-version: 0.21.0
+version: 0.22.0
 runtime: driver
 description: "DeepSeek inference driver — deepseek-flash and deepseek-v4-pro with thinking mode"
 requires_files:
@@ -9,6 +9,13 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+# Which credential an operator binds on this driver's gateway: entry; mur build checks it and the runtime never reads it.
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: DEEPSEEK_API_KEY
 
 # This driver refuses every model its models: block does not list; a mur that reads this key refuses a capsule on any other model at launch (E-RUN-068).
 serves_only_listed_models: true

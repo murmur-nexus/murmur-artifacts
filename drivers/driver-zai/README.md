@@ -14,6 +14,10 @@ runtime authenticates each call with the header declared under
 capsule author supplies the key as `gateway.api_key` on the driver's
 `artifacts:` entry.
 
+**Credential:** required — an API key in `ZAI_API_KEY` for
+`https://api.z.ai/api/paas/v4`, as `murmur.yaml`'s `auth:` block declares; the
+runtime never reads that block.
+
 The endpoint arrives in the `MURMUR_INFERENCE_ENDPOINT` environment variable.
 The runtime sets it to its own loopback gateway plus the path of the entry's
 `gateway.endpoint`, and readdresses each request to the real upstream. The
@@ -28,7 +32,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-zai
-    version: "0.11.0"
+    version: "0.12.0"
     runtime: driver
     gateway:
       endpoint: https://api.z.ai/api/paas/v4

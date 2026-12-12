@@ -15,6 +15,10 @@ runtime authenticates each call with the header declared under
 capsule author supplies the key as `gateway.api_key` on the driver's
 `artifacts:` entry.
 
+**Credential:** required — an API key in `XAI_API_KEY` for
+`https://api.x.ai/v1`, as `murmur.yaml`'s `auth:` block declares; the runtime
+never reads that block.
+
 The endpoint arrives in the `MURMUR_INFERENCE_ENDPOINT` environment variable.
 The runtime sets it to its own loopback gateway plus the path of the entry's
 `gateway.endpoint`, and readdresses each request to the real upstream. The
@@ -32,7 +36,7 @@ by a process driver. This driver is the API-key case.
 ```yaml
 artifacts:
   - name: murmur/driver-xai
-    version: "0.3.0"
+    version: "0.4.0"
     runtime: driver
     gateway:
       endpoint: https://api.x.ai/v1

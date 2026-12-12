@@ -135,7 +135,7 @@ artifacts:
     runtime: tool
 
   - name: murmur/driver-anthropic
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
 
   - name: murmur/hook-debug
@@ -393,7 +393,7 @@ so the driver never sees it.
 ```yaml
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -439,7 +439,7 @@ cannot.
 ```yaml
 artifacts:
   - name: murmur/driver-openai
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
     gateway:
       endpoint: https://api.openai.com/v1
@@ -541,7 +541,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -587,7 +587,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -635,7 +635,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com

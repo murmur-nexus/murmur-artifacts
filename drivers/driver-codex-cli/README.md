@@ -16,7 +16,11 @@ runs *a* process driver; it never learns it is running the Codex one.
 
 **The driver is granted nothing** — no network, no filesystem, no environment, no Murmur host
 import. It runs on an empty WASI context and is pure translation from a launch request to a launch
-plan. It holds no credential and declares no auth block: the harness authenticates itself.
+plan. It holds no credential and binds no gateway: the harness authenticates itself.
+
+**Credential:** none — `codex`'s own login is used and no Murmur credential is bound, as
+`murmur.yaml`'s `auth:` block declares with `requirement: none`; the capsule entry takes no
+`gateway:` block. The runtime never reads the `auth:` block.
 
 ## Which murmur this needs
 
@@ -29,7 +33,7 @@ later. An older `mur` refuses it at launch with `E-WIT-LEVEL-001`.
 ```yaml
 artifacts:
   - name: murmur/driver-codex-cli
-    version: "0.1.0"
+    version: "0.2.0"
     runtime: driver
 
 inference:

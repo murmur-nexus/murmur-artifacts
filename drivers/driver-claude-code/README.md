@@ -16,9 +16,13 @@ Claude one.
 
 **The driver is granted nothing** — no network, no filesystem, no environment, no Murmur host
 import. It runs on an empty WASI context and is pure translation from a launch request to a
-launch plan. It holds no credential and declares no auth block: the harness authenticates
+launch plan. It holds no credential and binds no gateway: the harness authenticates
 itself, which is the whole point of process transport. A turn spends a Claude subscription
 rather than an API key.
+
+**Credential:** none — `claude`'s own login is used and no Murmur credential is bound, as
+`murmur.yaml`'s `auth:` block declares with `requirement: none`; the capsule entry takes no
+`gateway:` block. The runtime never reads the `auth:` block.
 
 ## Which murmur this needs
 
@@ -61,7 +65,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-claude-code
     runtime: driver
-    version: "0.13.0"
+    version: "0.14.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables

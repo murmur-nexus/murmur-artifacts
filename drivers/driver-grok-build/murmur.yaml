@@ -1,5 +1,5 @@
 name: driver-grok-build
-version: 0.1.0
+version: 0.2.0
 runtime: driver
 description: |
   Process driver for Grok Build. It tells a `transport: process` capsule how to drive xAI's
@@ -54,3 +54,7 @@ description: |
   as its bytes.
 requires_files:
   - driver_grok_build.wasm
+
+# grok's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.
+auth:
+  requirement: none

@@ -17,9 +17,13 @@ running the Grok one.
 
 **The driver is granted nothing** — no network, no filesystem, no environment, no Murmur host
 import. It runs on an empty WASI context and is pure translation from a launch request to a launch
-plan and from `grok`'s stdout to events. It holds no credential and declares no auth block: the
+plan and from `grok`'s stdout to events. It holds no credential and binds no gateway: the
 harness authenticates itself, which is the whole point of process transport. A turn spends the
 SuperGrok subscription `grok` is logged into rather than an API key.
+
+**Credential:** none — `grok`'s own login is used and no Murmur credential is bound, as
+`murmur.yaml`'s `auth:` block declares with `requirement: none`; the capsule entry takes no
+`gateway:` block. The runtime never reads the `auth:` block.
 
 ## Which murmur this needs
 
@@ -56,7 +60,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-grok-build
     runtime: driver
-    version: "0.1.0"
+    version: "0.2.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables
