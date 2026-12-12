@@ -193,6 +193,11 @@ manifest comment-only tools tool-a <<'EOF'
 EOF
 expect "# auth: comment only" 1 "no top-level auth: block" comment-only
 
+# A UTF-8 byte order mark before the first key is not part of it.
+mkdir -p "$WORK/bom/tools/tool-a"
+printf '\xef\xbb\xbfauth:\n  requirement: none\n' > "$WORK/bom/tools/tool-a/murmur.yaml"
+expect "auth: on the first line behind a byte order mark" 0 "OK: 1 tool" bom
+
 # ---- retired names --------------------------------------------------------------------
 retired retired-skip <<'EOF'
 # Shipped once and renamed.
@@ -376,6 +381,24 @@ if [ "$got" -eq 1 ] \
     pair_ok=yes
 fi
 verdict "two failing (one breaking two rules), one good: 2 error lines, reasons joined" 1 "$pair_ok"
+
+# ---- streams and working directory --------------------------------------------------------
+streams_ok=no
+got=0
+out="$("$CHECK" --root "$WORK/missing" 2> "$WORK/stderr")" || got=$?
+if [ "$got" -eq 1 ] && [ -z "$out" ] && grep -q '^error: ' "$WORK/stderr"; then
+    got=0
+    out="$("$CHECK" --root "$WORK/all-good" 2> "$WORK/stderr")" || got=$?
+    if [ "$got" -eq 0 ] && [[ "$out" == OK:* ]] && [ ! -s "$WORK/stderr" ]; then streams_ok=yes; fi
+fi
+verdict "errors go to stderr only, OK to stdout only" 0 "$streams_ok"
+
+# A module in the caller's directory must not shadow the standard library's.
+mkdir -p "$WORK/shadow"
+echo 'raise SystemExit("shadow re.py was imported")' > "$WORK/shadow/re.py"
+cd "$WORK/shadow"
+expect "a re.py in the working directory is not imported" 0 "OK: 4 tool" all-good
+cd "$WORK"
 
 # ---- usage --------------------------------------------------------------------------------
 touch "$WORK/a-file"

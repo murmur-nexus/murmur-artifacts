@@ -4,9 +4,10 @@
 #
 # `mur build` lints this block (W-BLD-004, E-BLD-010, E-BLD-011) only when built from a
 # murmur commit later than v0.15.0, and the `mur` this repository builds from MURMUR_REV
-# predates that lint, so it packs a manifest with no `auth:` or a broken one. The
-# manifest_auth tests in each tool and driver crate pin the block of an artifact that
-# already exists; a new tool or driver has none. This check covers both gaps.
+# predates that lint, so it packs a manifest with no `auth:` or a broken one. Each tool
+# crate (tests/manifest_auth.rs) and driver crate (a unit test) pins the block of an
+# artifact that already exists; a new tool or driver has no such test. This check covers
+# both gaps.
 #
 # It reads tools/*/murmur.yaml and drivers/*/murmur.yaml, skipping any whose directory
 # name scripts/retired-artifacts.txt lists (one name per line, `#` starts a comment).
@@ -92,7 +93,8 @@ if [ ! -d "$root" ]; then
     exit 2
 fi
 
-exec python3 - "$root" <<'PY'
+# -I keeps the working directory off sys.path, so a `re.py` beside the caller is not run.
+exec python3 -I - "$root" <<'PY'
 import os
 import re
 import sys
@@ -321,7 +323,7 @@ for rel in paths:
     except OSError as e:
         reasons = ["cannot be read: %s" % e.strerror]
     else:
-        if text.startswith("﻿"):
+        if text.startswith("\ufeff"):
             text = text[1:]
         reasons = check(text.splitlines())
     if reasons:
