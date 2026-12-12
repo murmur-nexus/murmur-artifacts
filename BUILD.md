@@ -150,6 +150,7 @@ credential its capsule entry binds. The runtime never reads it.
 A unit test in each driver crate pins the block. `mur build` checks it (`W-BLD-004`, `E-BLD-010`,
 `E-BLD-011`) only when `mur` is built from a murmur commit later than v0.15.0; `MURMUR_REV` and
 older releases pack the file without checking it, so run a newer `mur build` after editing one.
+`./scripts/check-auth-declared.sh` fails when a tool's or driver's `murmur.yaml` has no top-level `auth:` block or a malformed `requirement`, `methods`, `kind` or `credential`, with any `mur` or none, and `./scripts/test-check-auth-declared.sh` tests it.
 
 An HTTP driver also declares a top-level `models:` block in its `murmur.yaml` — every one but
 `driver-vllm`, which serves whatever model the operator's server serves: one entry per
