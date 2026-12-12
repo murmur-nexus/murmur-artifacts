@@ -19,3 +19,6 @@ wit-bindgen.workspace = true
 tempfile = "3"
 wasmtime = "46"
 wasmtime-wasi = "46"
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"

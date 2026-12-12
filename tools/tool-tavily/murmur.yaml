@@ -1,5 +1,5 @@
 name: tool-tavily
-version: 0.11.0
+version: 0.12.0
 runtime: tool
 implementation: wasm
 description: |
@@ -42,6 +42,13 @@ description: |
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: TAVILY_API_KEY
+      endpoint: https://api.tavily.com
 
 input_schema:
   type: object

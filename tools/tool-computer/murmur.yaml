@@ -1,5 +1,5 @@
 name: tool-computer
-version: 0.4.0
+version: 0.5.0
 runtime: tool
 implementation: wasm
 description: |
@@ -9,6 +9,9 @@ description: |
   latest screenshot. Every action returns the cursor position and a fresh
   screenshot. Modifiers held during a click, drag or scroll go in
   `modifiers`, never in `text`.
+
+auth:
+  requirement: none
 
 requires_files:
   - tool_computer.wasm

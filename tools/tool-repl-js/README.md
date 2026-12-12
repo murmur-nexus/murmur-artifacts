@@ -7,6 +7,8 @@ context that lasts for the session. From that context a program lists the capsul
 one or several at once, runs an allowlisted program, and prints. Only what it prints, plus the value
 of its last expression, goes back to the model.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 It is a WASM component (`wasm32-wasip2`), one zip for every platform. It is built against murmur's
 `code-mode` world: it exports `murmur:tool/run@0.2.0` and imports `murmur:bus/bus@0.1.0` and
 `murmur:process/process@0.2.0`. QuickJS is compiled into the component from its C sources, through
@@ -17,7 +19,7 @@ It is a WASM component (`wasm32-wasip2`), one zip for every platform. It is buil
 ```yaml
 artifacts:
   - name: murmur/tool-repl-js
-    version: 0.1.0
+    version: 0.2.0
     runtime: tool
     config:
       output_limit_bytes: 16384   # optional; unset cuts nothing

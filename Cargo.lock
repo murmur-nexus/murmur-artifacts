@@ -2890,6 +2890,7 @@ dependencies = [
  "murmur-host-roots",
  "rusqlite",
  "serde_json",
+ "serde_norway",
  "sha2",
  "wasip2",
  "wasmtime",
@@ -2905,6 +2906,7 @@ dependencies = [
  "murmur-host-roots",
  "rusqlite",
  "serde_json",
+ "serde_norway",
  "sha2",
  "tree-sitter",
  "tree-sitter-python",
@@ -2940,6 +2942,7 @@ dependencies = [
  "murmur-time",
  "serde",
  "serde_json",
+ "serde_norway",
  "tempfile",
  "wasmtime",
  "wasmtime-wasi",
@@ -2951,6 +2954,7 @@ name = "tool-create"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "tempfile",
  "wasmtime",
  "wasmtime-wasi",
@@ -2962,6 +2966,7 @@ name = "tool-edit"
 version = "0.0.0"
 dependencies = [
  "murmur-file-tools",
+ "serde_norway",
  "wasip2",
  "wit-bindgen 0.59.0",
 ]
@@ -2971,6 +2976,7 @@ name = "tool-find"
 version = "0.0.0"
 dependencies = [
  "murmur-file-tools",
+ "serde_norway",
  "wasip2",
  "wit-bindgen 0.59.0",
 ]
@@ -2983,6 +2989,7 @@ dependencies = [
  "murmur-host-roots",
  "rusqlite",
  "serde_json",
+ "serde_norway",
  "wasip2",
  "wasmtime",
  "wasmtime-wasi",
@@ -3000,6 +3007,7 @@ dependencies = [
  "gix-zlib",
  "murmur-wasi-http",
  "serde_json",
+ "serde_norway",
  "sha1",
  "tempfile",
  "tool-github",
@@ -3015,6 +3023,7 @@ name = "tool-huggingface"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "sha2",
  "tempfile",
  "wasip2",
@@ -3043,6 +3052,7 @@ name = "tool-read"
 version = "0.0.0"
 dependencies = [
  "murmur-file-tools",
+ "serde_norway",
  "wasip2",
  "wit-bindgen 0.59.0",
 ]
@@ -3054,6 +3064,7 @@ dependencies = [
  "murmur-file-tools",
  "serde",
  "serde_json",
+ "serde_norway",
  "tempfile",
  "wasip2",
  "wasmtime",
@@ -3069,6 +3080,7 @@ dependencies = [
  "murmur-process-host",
  "rquickjs",
  "serde_json",
+ "serde_norway",
  "wit-bindgen 0.59.0",
 ]
 
@@ -3079,6 +3091,7 @@ dependencies = [
  "murmur-time",
  "serde",
  "serde_json",
+ "serde_norway",
  "wasmtime",
  "wasmtime-wasi",
  "wit-bindgen 0.59.0",
@@ -3089,6 +3102,7 @@ name = "tool-request-input"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "wit-bindgen 0.59.0",
 ]
 
@@ -3098,6 +3112,7 @@ version = "0.0.0"
 dependencies = [
  "murmur-wasi-http",
  "serde_json",
+ "serde_norway",
  "tempfile",
  "wasip2",
  "wasmtime",
@@ -3115,6 +3130,7 @@ dependencies = [
  "murmur-test-parse",
  "rusqlite",
  "serde_json",
+ "serde_norway",
  "wasip2",
  "wasmtime",
  "wasmtime-wasi",
@@ -3141,6 +3157,7 @@ name = "tool-write"
 version = "0.0.0"
 dependencies = [
  "murmur-file-tools",
+ "serde_norway",
  "wasip2",
  "wit-bindgen 0.59.0",
 ]

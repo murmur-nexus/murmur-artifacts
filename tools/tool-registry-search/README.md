@@ -3,6 +3,8 @@
 Searches a Murmur artifact index for artifacts matching a keyword, and lists every published
 version of each match under its full `<scope>/<name>`.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 It reads schema 1 indexes: the `artifacts-index.json` `mur index` writes, and MAP's listing at
 `https://map.murmur.nexus/facts.json`. An index in the earlier `schema_version` format is refused,
 with the `mur index` command its publisher regenerates it with.
@@ -105,7 +107,7 @@ capabilities:
       - "https://release-assets.githubusercontent.com"
 artifacts:
   - name: murmur/tool-registry-search
-    version: "0.9.0"
+    version: "0.10.0"
     runtime: tool
     capabilities:            # optional: this tool reaches only these two hosts
       network:

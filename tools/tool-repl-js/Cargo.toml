@@ -22,3 +22,6 @@ murmur-process-host = { path = "../../libs/murmur-process-host" }
 # A `[dev-dependencies]` entry never reaches the cdylib.
 [dev-dependencies]
 serde_json.workspace = true
+# serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
+# `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
+serde_norway = "0.9.42"

@@ -1,5 +1,5 @@
 name: tool-huggingface
-version: 0.1.0
+version: 0.2.0
 runtime: tool
 implementation: wasm
 description: |
@@ -55,6 +55,14 @@ description: |
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+auth:
+  requirement: optional
+  methods:
+    - kind: api_key
+      credential: HUGGINGFACE_ACCESS_TOKEN
+      endpoint: https://huggingface.co
+      note: "Public data works without a token through a gateway with keyless: true; a gated or private repo needs the token."
 
 input_schema:
   type: object

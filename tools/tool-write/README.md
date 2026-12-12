@@ -2,6 +2,8 @@
 
 Creates or replaces a file in the work folder, with any missing parent directories.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). The model calls it `tool-write`. Its file logic lives
 in the shared, unpublished `libs/murmur-file-tools` library, which

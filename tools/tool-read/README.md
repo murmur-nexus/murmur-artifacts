@@ -3,6 +3,8 @@
 Reads a file in the work folder or a host folder the session opened, within fixed line and size limits, or shows a
 PNG, JPEG, GIF or WebP file to the model as an image.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). The model calls it `tool-read`. Its file logic lives
 in the shared, unpublished `libs/murmur-file-tools` library, which

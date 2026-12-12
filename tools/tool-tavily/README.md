@@ -4,6 +4,8 @@ Web search for Murmur capsules through Tavily's `POST /search`. The operator con
 cost-bearing and size-bearing lever. The Tavily key is bound by the operator and attached by
 the runtime, so the tool never holds, reads or builds it.
 
+**Credential:** required — an API key in `TAVILY_API_KEY` for `https://api.tavily.com`, which the credential gateway attaches (declared in `auth:` in `murmur.yaml`).
+
 The agent sends `{"query": "...", "max_results"?: n}`, or a bare JSON string taken as the
 query. The query is at most 400 characters. `max_results` can only lower the result count
 within the operator's ceiling; every other search lever belongs to the operator.
@@ -30,7 +32,7 @@ Bind the key on the tool's own entry in the capsule manifest, as `gateway.api_ke
 ```yaml
 artifacts:
   - name: murmur/tool-tavily
-    version: 0.11.0
+    version: 0.12.0
     runtime: tool
     gateway:
       endpoint: https://api.tavily.com

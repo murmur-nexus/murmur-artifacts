@@ -1,5 +1,5 @@
 name: tool-code-coverage
-version: 0.8.0
+version: 0.9.0
 runtime: tool
 implementation: wasm
 description: |
@@ -39,6 +39,9 @@ description: |
   use the default rollback journal (tool-code-graph's default); a WAL-mode db
   cannot be opened.
   Every result has status (passed|failed|error), summary and data.
+
+auth:
+  requirement: none
 
 requires_files:
   - tool_code_coverage.wasm

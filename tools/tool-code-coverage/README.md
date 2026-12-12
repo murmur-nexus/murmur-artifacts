@@ -7,6 +7,8 @@ agent produced via its own `cargo llvm-cov --lcov` shell calls — this tool nev
 coverage itself. Suspicion scores are written onto the code-graph database's `symbols` table. One
 `.mur.zip` serves every platform.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 See [murmur.yaml](./murmur.yaml) for the full manifest.
 
 ## Contract
@@ -134,7 +136,7 @@ cargo build -p tool-code-coverage --target wasm32-wasip2 --release
 ./scripts/validate-component.sh target/wasm32-wasip2/release/tool_code_coverage.wasm
 cargo test -p tool-code-coverage                                     # behaviour, 0.5.0 parity, SQLite writes and host paths, against the component
 MUR_BIN=$(command -v mur) cargo test -p tool-code-coverage --test mur_run_localize -- --ignored
-./scripts/package-artifact.sh tools/tool-code-coverage release/      # → release/tool-code-coverage-0.8.0.mur.zip
+./scripts/package-artifact.sh tools/tool-code-coverage release/      # → release/tool-code-coverage-0.9.0.mur.zip
 ```
 
 `tests/fixtures/README.md` names the tool-code-coverage 0.5.0 build that recorded the frozen results the

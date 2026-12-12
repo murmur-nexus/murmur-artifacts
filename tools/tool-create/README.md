@@ -3,6 +3,8 @@
 Scaffolds a new tool or hook artifact directory with `murmur.yaml`, a stub
 implementation, and a README.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). Input arrives on the stdin envelope; the scaffold
 is written under `tools/<name>/` in the capsule workdir.

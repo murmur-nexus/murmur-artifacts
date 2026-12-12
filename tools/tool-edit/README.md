@@ -2,6 +2,8 @@
 
 Replaces text in a file in the work folder: one or more exact `{old, new}` replacements, all or nothing.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). The model calls it `tool-edit`. Its file logic lives
 in the shared, unpublished `libs/murmur-file-tools` library, which

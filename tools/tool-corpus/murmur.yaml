@@ -1,5 +1,5 @@
 name: tool-corpus
-version: 0.11.0
+version: 0.12.0
 runtime: tool
 implementation: wasm
 description: |
@@ -72,6 +72,9 @@ description: |
   invalid_input, unknown_operation, state_unavailable, config_missing, config_invalid,
   unknown_type, schema_violation, not_found, withdraw_target_not_found, already_withdrawn,
   io_error.
+
+auth:
+  requirement: none
 
 input_schema:
   type: object

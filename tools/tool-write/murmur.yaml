@@ -1,9 +1,11 @@
 name: tool-write
-version: 0.6.0
+version: 0.7.0
 runtime: tool
 implementation: wasm
 description: |
   Creates or replaces a file and any missing directories. path is relative to the work folder, or absolute inside a host folder the session opened.
+auth:
+  requirement: none
 input_schema:
   type: object
   properties:

@@ -1,5 +1,5 @@
 name: tool-test-report
-version: 0.8.0
+version: 0.9.0
 runtime: tool
 implementation: wasm
 description: |
@@ -24,6 +24,9 @@ description: |
   Above 50 failures the inline `failures` array is capped, `truncated` is true,
   and the full list is written to `data_path`.
   Every result has status (passed|failed), summary and data.
+
+auth:
+  requirement: none
 
 requires_files:
   - tool_test_report.wasm

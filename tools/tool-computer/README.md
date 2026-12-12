@@ -6,8 +6,10 @@ Gives a capsule a desktop of its own. On the first action it starts a 1440×900 
 scrolls, types, presses keys, waits and zooms. Every action returns the cursor position and a PNG
 screenshot as an attachment, so a model that reads images sees the screen.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 ```bash
-mur install -g murmur/tool-computer@0.4.0
+mur install -g murmur/tool-computer@0.5.0
 ```
 
 The tool is a WASM component that imports `murmur:process`. Xvfb, the window manager and every
@@ -23,7 +25,7 @@ the tool as its provider's own computer tool and rescale coordinates to this siz
 
 | Requirement | Why |
 |---|---|
-| A `mur` whose `mur version` reports WIT level 7 or higher: murmur `d2935525` (#419) or later. The first murmur release to serve it is the release after v0.11.0, which is not tagged yet; that release serves level 8, from murmur `d95c68b4` (#423) on | The tool imports `murmur:process/process@0.2.0`. An older `mur`, such as v0.11.0 at level 6, installs the zip, then refuses the capsule at launch with `error[E-WIT-LEVEL-001]: artifact 'murmur/tool-computer@0.4.0' does not fit WIT level 6, the level this mur serves: it imports murmur:process/process@0.2.0, and level 6 has murmur:process@0.1.0` |
+| A `mur` whose `mur version` reports WIT level 7 or higher: murmur `d2935525` (#419) or later. The first murmur release to serve it is the release after v0.11.0, which is not tagged yet; that release serves level 8, from murmur `d95c68b4` (#423) on | The tool imports `murmur:process/process@0.2.0`. An older `mur`, such as v0.11.0 at level 6, installs the zip, then refuses the capsule at launch with `error[E-WIT-LEVEL-001]: artifact 'murmur/tool-computer@0.5.0' does not fit WIT level 6, the level this mur serves: it imports murmur:process/process@0.2.0, and level 6 has murmur:process@0.1.0` |
 | A Linux host with Xvfb | The display is Xvfb, started on the host the capsule runs on |
 | `capabilities.containment: sealed` | murmur runs a tool declaring `provider_tool:` only under `sealed`, and refuses anything weaker with `E-CAP-003`. Under `sealed` the X server listens inside the session's own network namespace, so it is reachable by the tool, its programs and the capsule's shell commands, and by nothing outside. A host that refuses unprivileged user namespaces (many container hosts) cannot give `sealed` |
 | A model with `vision: true` on the driver | A `transport: http` model the driver marks `vision: false` is refused with `E-RUN-057` |
@@ -192,7 +194,7 @@ artifacts:
       endpoint: https://api.anthropic.com
       api_key: ${ANTHROPIC_API_KEY}
   - name: murmur/tool-computer
-    version: 0.4.0
+    version: 0.5.0
     runtime: tool
     config:
       launch:

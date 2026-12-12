@@ -3,6 +3,8 @@
 A capsule session states its own conclusion, in its own words, where a consumer can find it
 without coordination.
 
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+
 `report` is terminal: it carries `{outcome, summary, deliverables, notes_for}` and records
 the capsule's verdict. `progress` is not: it carries a `note` and records that work is
 advancing without concluding anything. There is no third operation and no read-back — the
