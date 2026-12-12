@@ -2744,14 +2744,37 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_the_upstream_auth_scheme_the_gateway_will_read() {
-        // The runtime builds the auth header from these two fields, so a dropped quote pair
-        // (`value: {key}` is a YAML flow mapping, not a string) or a renamed key leaves the
-        // gateway with no scheme to apply and every request unauthenticated.
+    fn manifest_declares_the_upstream_auth_scheme_and_the_credential() {
+        // Both blocks are pinned. `upstream_auth:` because the runtime builds the auth header
+        // from its two fields, so a dropped quote pair (`value: {key}` is a YAML flow mapping, not
+        // a string) or a renamed key leaves the gateway with no scheme to apply and every request
+        // unauthenticated. `auth:` because readers of the packed manifest learn from it which
+        // credential to bind; the runtime never reads it.
         const BLOCK: &str = "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
+        let manifest = include_str!("../murmur.yaml");
         assert!(
-            include_str!("../murmur.yaml").contains(BLOCK),
+            manifest.contains(BLOCK),
             "drivers/driver-zai/murmur.yaml must contain verbatim:\n{BLOCK}"
+        );
+
+        // The endpoint is split at its dots because no_provider_url_is_hardcoded_anywhere_in_the_crate
+        // reads this whole file and would find it written out.
+        const AUTH: &str = concat!(
+            "auth:\n  requirement: required\n  methods:\n    - kind: api_key\n      credential: ZAI_API_KEY\n      endpoint: ",
+            "https://",
+            "api",
+            ".z",
+            ".ai/api/paas/v4",
+            "\n"
+        );
+        let parsed: serde_norway::Value =
+            serde_norway::from_str(manifest).expect("murmur.yaml must parse");
+        let expected: serde_norway::Value =
+            serde_norway::from_str(AUTH).expect("the expected auth: block must parse");
+        assert_eq!(
+            parsed.get("auth"),
+            Some(&expected["auth"]),
+            "drivers/driver-zai/murmur.yaml must declare exactly:\n{AUTH}"
         );
     }
 

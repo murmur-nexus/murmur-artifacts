@@ -1,5 +1,5 @@
 name: driver-anthropic
-version: 0.23.0
+version: 0.24.0
 runtime: driver
 description: |
   Anthropic Messages API inference driver for Murmur agent capsules. Translates the Murmur
@@ -37,6 +37,14 @@ requires_files:
 upstream_auth:
   header: x-api-key
   value: "{key}"
+
+# Which credential an operator binds on this driver's gateway: entry; mur build checks it and the runtime never reads it.
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: ANTHROPIC_API_KEY
+      endpoint: https://api.anthropic.com
 
 # This driver serves any Claude model id, listed or not; its models: block only declares the limits of the models it lists.
 serves_only_listed_models: false

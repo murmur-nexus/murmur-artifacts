@@ -1,5 +1,5 @@
 name: driver-claude-code
-version: 0.13.0
+version: 0.14.0
 runtime: driver
 description: |
   Process driver for Claude Code. It tells a `transport: process` capsule how to drive the
@@ -66,3 +66,7 @@ description: |
   in, so every turn fails, and the error says so.
 requires_files:
   - driver_claude_code.wasm
+
+# claude's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.
+auth:
+  requirement: none

@@ -18,6 +18,12 @@ authenticates each call with the header declared under `upstream_auth:` in
 as `gateway.api_key` on the driver's `artifacts:` entry; with
 `gateway.keyless: true` no credential header is sent at all.
 
+**Credential:** optional — an API key in `VLLM_API_KEY`, as `murmur.yaml`'s
+`auth:` block declares; the runtime never reads that block. Only a server
+started with `vllm serve --api-key` checks a key; a server without one is bound
+with `gateway.keyless: true`. The endpoint is the operator's own server, so the
+block names none.
+
 The endpoint arrives in the `MURMUR_INFERENCE_ENDPOINT` environment variable.
 The runtime sets it to its own loopback gateway plus the path of the entry's
 `gateway.endpoint`, and readdresses each request to the real upstream. The
@@ -33,7 +39,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-vllm
-    version: "0.1.0"
+    version: "0.2.0"
     runtime: driver
     gateway:
       endpoint: http://127.0.0.1:8000/v1   # loopback http, or any https URL

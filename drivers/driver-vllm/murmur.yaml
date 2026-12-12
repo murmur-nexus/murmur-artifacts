@@ -1,5 +1,5 @@
 name: driver-vllm
-version: 0.1.0
+version: 0.2.0
 runtime: driver
 description: "Self-hosted vLLM server driver — any model the server serves, its id passed through unchanged, on chat completions with tool calls or plain completions, with surface, structured_outputs and temperature config keys"
 requires_files:
@@ -9,6 +9,14 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+# Which credential an operator binds on this driver's gateway: entry; mur build checks it and the runtime never reads it.
+auth:
+  requirement: optional
+  methods:
+    - kind: api_key
+      credential: VLLM_API_KEY
+      note: "Only a server started with vllm serve --api-key checks a key; a server without one is bound with gateway.keyless: true, and the endpoint is the operator's own."
 
 # No models: block. The operator chooses and serves the model, so the driver knows none of its
 # limits: a capsule sets inference.max_tokens (the output cap) and context.max_tokens (the

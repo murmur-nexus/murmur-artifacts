@@ -15,6 +15,10 @@ capsule author supplies the key as `gateway.api_key` on the driver's
 sets neither `api_key` nor `keyless: true` fails the launch with
 `E-CAP-018`.
 
+**Credential:** required — an API key in `DEEPSEEK_API_KEY`, as `murmur.yaml`'s
+`auth:` block declares; the runtime never reads that block. The block names no
+endpoint.
+
 The endpoint arrives in the `MURMUR_INFERENCE_ENDPOINT` environment variable.
 The runtime sets it to its own loopback gateway plus the path of the entry's
 `gateway.endpoint`, and readdresses each request to the real upstream. The

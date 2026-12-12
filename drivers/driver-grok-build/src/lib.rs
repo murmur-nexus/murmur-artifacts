@@ -2085,6 +2085,26 @@ mod tests {
 
     use super::*;
 
+    // The harness runs on its own login, and murmur allows no `note` under `requirement: none`, so the sentence is a manifest comment.
+    #[test]
+    fn manifest_declares_that_no_murmur_credential_is_bound() {
+        const COMMENT: &str = "# grok's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.";
+        let manifest = include_str!("../murmur.yaml");
+        let tail = format!("\n{COMMENT}\nauth:\n  requirement: none\n");
+        assert!(
+            manifest.ends_with(&tail),
+            "drivers/driver-grok-build/murmur.yaml must end with:{tail}"
+        );
+        assert!(
+            !manifest.contains("upstream_auth:"),
+            "drivers/driver-grok-build/murmur.yaml must declare no upstream_auth: block"
+        );
+        assert!(
+            COMMENT.chars().count() <= 200,
+            "the auth: comment must be at most 200 characters"
+        );
+    }
+
     const SESSION_ID: &str = "019a7c3e-5b10-7a4c-9e21-3f6d2b8a1c05";
     const SYSTEM_PROMPT: &str = "You are the capsule under test.";
     const SERVER: &str = "capsule_srv";

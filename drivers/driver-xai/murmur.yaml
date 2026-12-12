@@ -1,5 +1,5 @@
 name: driver-xai
-version: 0.3.0
+version: 0.4.0
 runtime: driver
 description: "xAI inference driver — grok-4.7, grok-4.6 and grok-build-0.1 on the Responses API, stateless with response storage off and each turn's encrypted reasoning sent back, with reasoning_effort and response_format config keys"
 requires_files:
@@ -9,6 +9,14 @@ requires_files:
 upstream_auth:
   header: Authorization
   value: "Bearer {key}"
+
+# Which credential an operator binds on this driver's gateway: entry; mur build checks it and the runtime never reads it.
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: XAI_API_KEY
+      endpoint: https://api.x.ai/v1
 
 # This driver refuses every model its models: block does not list; a mur that reads this key refuses a capsule on any other model at launch (E-RUN-068).
 serves_only_listed_models: true

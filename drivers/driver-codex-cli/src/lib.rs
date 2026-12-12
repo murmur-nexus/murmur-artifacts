@@ -1676,6 +1676,26 @@ mod tests {
 
     use super::*;
 
+    // The harness runs on its own login, and murmur allows no `note` under `requirement: none`, so the sentence is a manifest comment.
+    #[test]
+    fn manifest_declares_that_no_murmur_credential_is_bound() {
+        const COMMENT: &str = "# codex's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.";
+        let manifest = include_str!("../murmur.yaml");
+        let tail = format!("\n{COMMENT}\nauth:\n  requirement: none\n");
+        assert!(
+            manifest.ends_with(&tail),
+            "drivers/driver-codex-cli/murmur.yaml must end with:{tail}"
+        );
+        assert!(
+            !manifest.contains("upstream_auth:"),
+            "drivers/driver-codex-cli/murmur.yaml must declare no upstream_auth: block"
+        );
+        assert!(
+            COMMENT.chars().count() <= 200,
+            "the auth: comment must be at most 200 characters"
+        );
+    }
+
     const SERVER: &str = "murmur";
     const TOKEN: &str = "tok-123";
     const THREAD: &str = "01a1cd9a-a4b0-79d0-ae59-160f5df00b3d";

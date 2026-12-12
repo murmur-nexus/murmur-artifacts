@@ -1,5 +1,5 @@
 name: driver-codex-cli
-version: 0.1.0
+version: 0.2.0
 runtime: driver
 description: |
   Process driver for OpenAI's Codex CLI. It tells a `transport: process` capsule how to drive
@@ -54,3 +54,7 @@ description: |
   not name, refuses the turn with a message naming it.
 requires_files:
   - driver_codex_cli.wasm
+
+# codex's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.
+auth:
+  requirement: none

@@ -3379,14 +3379,36 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_the_upstream_auth_scheme_the_gateway_will_read() {
-        // The runtime builds the auth header from these two fields, so a dropped quote pair
-        // (`value: {key}` is a YAML flow mapping, not a string) or a renamed key leaves the
-        // gateway with no scheme to apply and an `api_key` capsule unauthenticated.
+    fn manifest_declares_the_upstream_auth_scheme_and_the_credential() {
+        // Both blocks are pinned. `upstream_auth:` because the runtime builds the auth header
+        // from its two fields, so a dropped quote pair (`value: {key}` is a YAML flow mapping, not
+        // a string) or a renamed key leaves the gateway with no scheme to apply and an `api_key`
+        // capsule unauthenticated. `auth:` because readers of the packed manifest learn from it
+        // which credential to bind; the runtime never reads it.
         const BLOCK: &str = "upstream_auth:\n  header: Authorization\n  value: \"Bearer {key}\"\n";
+        let manifest = include_str!("../murmur.yaml");
         assert!(
-            include_str!("../murmur.yaml").contains(BLOCK),
+            manifest.contains(BLOCK),
             "drivers/driver-vllm/murmur.yaml must contain verbatim:\n{BLOCK}"
+        );
+
+        const AUTH: &str = "auth:\n  requirement: optional\n  methods:\n    - kind: api_key\n      credential: VLLM_API_KEY\n      note: \"Only a server started with vllm serve --api-key checks a key; a server without one is bound with gateway.keyless: true, and the endpoint is the operator's own.\"\n";
+        let parsed: serde_norway::Value =
+            serde_norway::from_str(manifest).expect("murmur.yaml must parse");
+        let expected: serde_norway::Value =
+            serde_norway::from_str(AUTH).expect("the expected auth: block must parse");
+        assert_eq!(
+            parsed.get("auth"),
+            Some(&expected["auth"]),
+            "drivers/driver-vllm/murmur.yaml must declare exactly:\n{AUTH}"
+        );
+
+        let note = parsed["auth"]["methods"][0]["note"]
+            .as_str()
+            .expect("the auth: method must carry a note");
+        assert!(
+            note.chars().count() <= 200 && !note.chars().any(char::is_control),
+            "the auth: note must be at most 200 characters with no control character: {note:?}"
         );
     }
 
