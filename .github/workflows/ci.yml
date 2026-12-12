@@ -145,6 +145,9 @@ jobs:
       - name: Check no artifact changed its payload at an unchanged version
         run: ./scripts/check-version-drift.sh
 
+      - name: Check every tool and driver declares auth
+        run: ./scripts/check-auth-declared.sh
+
   # Verify the artifact-facing WIT trees (wit/guest, wit/hook, wit/process-driver) stay
   # byte-identical to murmur/crates/capsule-runtime/wit at the one murmur commit this repo pins:
   # MURMUR_REV in build.yml, the commit the release builds `mur` from. build.yml keeps it a literal
