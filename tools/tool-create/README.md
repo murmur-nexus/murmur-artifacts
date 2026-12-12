@@ -3,7 +3,7 @@
 Scaffolds a new tool or hook artifact directory with `murmur.yaml`, a stub
 implementation, and a README.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 WASM tool component (`runtime: tool`, `implementation: wasm`, world `tool`,
 exports `murmur:tool/run`). Input arrives on the stdin envelope; the scaffold

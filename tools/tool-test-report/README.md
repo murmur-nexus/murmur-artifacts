@@ -5,7 +5,7 @@ parses a raw test-runner output file — one the agent has **already captured** 
 call — into a structured list of failures. It never spawns a test process; it only reads a file.
 One `.mur.zip` serves every platform.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 ## Contract
 

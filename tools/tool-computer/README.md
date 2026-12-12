@@ -6,7 +6,7 @@ Gives a capsule a desktop of its own. On the first action it starts a 1440×900 
 scrolls, types, presses keys, waits and zooms. Every action returns the cursor position and a PNG
 screenshot as an attachment, so a model that reads images sees the screen.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 ```bash
 mur install -g murmur/tool-computer@0.5.0

@@ -6,7 +6,7 @@
 structured JSON in place of raw `git` output. It is a WASM component (`wasm32-wasip2`, exporting
 `murmur:tool/run@0.2.0`), one zip for every platform.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 Every git command it runs goes through `murmur:process` `run`: the program `git`, the
 operation's arguments, the work folder as its working directory, and no extra environment. So the

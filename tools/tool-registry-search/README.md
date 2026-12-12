@@ -3,7 +3,7 @@
 Searches a Murmur artifact index for artifacts matching a keyword, and lists every published
 version of each match under its full `<scope>/<name>`.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 It reads schema 1 indexes: the `artifacts-index.json` `mur index` writes, and MAP's listing at
 `https://map.murmur.nexus/facts.json`. An index in the earlier `schema_version` format is refused,

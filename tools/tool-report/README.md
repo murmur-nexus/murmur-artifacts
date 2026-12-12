@@ -3,7 +3,7 @@
 A capsule session states its own conclusion, in its own words, where a consumer can find it
 without coordination.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 `report` is terminal: it carries `{outcome, summary, deliverables, notes_for}` and records
 the capsule's verdict. `progress` is not: it carries a `note` and records that work is

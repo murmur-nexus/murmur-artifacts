@@ -7,7 +7,7 @@ agent produced via its own `cargo llvm-cov --lcov` shell calls — this tool nev
 coverage itself. Suspicion scores are written onto the code-graph database's `symbols` table. One
 `.mur.zip` serves every platform.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 See [murmur.yaml](./murmur.yaml) for the full manifest.
 

@@ -4,7 +4,7 @@ Drives a headless Chrome or Chromium from a capsule, one action per tool call: o
 as text, click, type, press keys, choose options, wait, go back, read the console and failed
 requests, and save screenshots.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 The browser is a Chrome or Chromium on the host the capsule runs on: the host's own `chromium`, or
 the `chrome-headless-shell` tool-browser pins for `chromium`, which `mur install` fetches. The

@@ -5,7 +5,7 @@ download and paper lookup. The tool only reads. It sends `GET` and `HEAD`, never
 Hub, and never holds, reads or builds the token: the operator binds the token on the tool's
 entry, and the runtime attaches it.
 
-**Credential:** optional — a token in `HUGGINGFACE_ACCESS_TOKEN` for `https://huggingface.co`, which the credential gateway attaches; public data works without one through a gateway with `keyless: true` (declared in `auth:` in `murmur.yaml`).
+**Credential:** optional — a token in `HUGGINGFACE_ACCESS_TOKEN` for `https://huggingface.co`, which the credential gateway attaches; public data works without one through a gateway with `keyless: true` (declared in `auth:` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 The model gets one tool, `tool-huggingface`, with five operations selected by `op`:
 

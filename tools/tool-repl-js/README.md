@@ -7,7 +7,7 @@ context that lasts for the session. From that context a program lists the capsul
 one or several at once, runs an allowlisted program, and prints. Only what it prints, plus the value
 of its last expression, goes back to the model.
 
-**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`).
+**Credential:** none — the tool needs no key or token (declared as `auth: { requirement: none }` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 It is a WASM component (`wasm32-wasip2`), one zip for every platform. It is built against murmur's
 `code-mode` world: it exports `murmur:tool/run@0.2.0` and imports `murmur:bus/bus@0.1.0` and
