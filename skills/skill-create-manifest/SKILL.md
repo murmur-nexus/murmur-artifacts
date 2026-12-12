@@ -196,6 +196,7 @@ the build's output:
 
 These checks are in a `mur` built from murmur commit `6fed06fa` or later. An older `mur` builds
 every one of these cases without a word, so a clean build with it proves nothing about the block.
+`mur install` prints the declared credential from commit `6f881a1b` on.
 
 **Never handle the credential itself.** Do not ask the person for a key or token, and never write
 one into any file: not the manifest, a config file, a task or a chat log. The block names a
@@ -802,21 +803,23 @@ MAP, the Murmur Artifact Proxy, lists every published artifact in one index,
 `https://map.murmur.nexus/facts.json`, generated nightly from the artifact sources. Each entry has
 the artifact's scope, name, kind, a one-sentence description, its latest version and earlier
 versions, and the `auth` block it declares (§2a) with `snippets`: for each method, the `artifacts:`
-entry with its `gateway:`, and the commands that set the credential. Read it instead of any list
-written down elsewhere, which goes stale. `https://map.murmur.nexus/llms.txt` is MAP's guide for
-agents, and `mur search <keyword>` searches the same index and shows each artifact's requirement in
-its `AUTH` column.
+entry with its `gateway:`, and the commands that set the credential. Its `grants` lists what the
+artifact's own manifest says a capsule must grant. Read it instead of any list written down
+elsewhere, which goes stale. `https://map.murmur.nexus/llms.txt` is MAP's guide for agents, and
+`mur search <keyword>` searches the same index; a `mur` built from murmur commit `8c187532` or
+later also shows each artifact's requirement in an `AUTH` column.
 
 - **The credential.** Read it from the entry's `auth`. An entry with no `auth` has declared
   nothing; never read that as "no credential needed". Hand the person the snippet's command with
   `<key>` left in place, for them to run (§2a).
 - **The version.** Pin the exact version `facts.json` lists, or the one `mur list` shows installed.
 
-**What an entry needs beyond MAP.** MAP does not hold capability grants, `config:` blocks, the
-`inference:` settings a driver needs, observability settings, `control.secrets`, the `mur` WIT level
-a tool needs, or which artifacts work together. For the artifacts below, add this to the entry
-MAP's snippet gives. An artifact not in this table needs nothing beyond its MAP snippet, or what its
-own README states.
+**What an entry needs beyond MAP.** MAP's `grants` is empty for most artifacts, those that need a
+grant included, and MAP does not hold `config:` blocks, the `inference:` settings a driver needs,
+observability settings, `control.secrets`, the `mur` WIT level a tool needs, or which artifacts work
+together. For the artifacts below, add this to the artifact's entry: MAP's snippet where it has one,
+otherwise its `name`, `version` and `runtime`. For an artifact not in this table, read its `grants`
+and its own README.
 
 | Artifact | Beyond MAP |
 |---|---|
@@ -836,7 +839,7 @@ own README states.
 | `murmur/tool-code-coverage` | A repository `murmur/tool-code-graph` has already indexed. `repo_path` and `coverage_dir` are relative to the work folder, or absolute inside a host folder the session opened (read-write for `repo_path`) |
 | `murmur/tool-code-graph` | `repo_path` is relative to the work folder, or absolute inside a host folder the session opened; `index_repository` needs that folder read-write |
 | `murmur/tool-corpus` | `capabilities.state: {}` on its entry, and a `config:` block (`config_version: 1`) declaring each record type and the JSON Schema its body must satisfy |
-| `murmur/tool-git` | A `mur` at WIT level 4 or higher, and `git` in `capabilities.shell.allow`. `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory |
+| `murmur/tool-git` | A `mur` at WIT level 7 or higher, and `git` in `capabilities.shell.allow`. `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory |
 | `murmur/tool-github` | A `config:` block with `config_version: 1` and `repo: owner/name`; merging also needs `allow_merge: true` and `merge_methods` there |
 | `murmur/tool-google-calendar` | The credential name from its MAP `auth`, listed in the capsule's top-level `control.secrets`, which needs an `inference:` block; a controller supplies the token while the capsule runs (§2a) |
 | `murmur/tool-registry-search` | `https://github.com` and `https://release-assets.githubusercontent.com` in `capabilities.network.allow` for the default index; an absolute `index` path opens only inside a host folder the session opened |
