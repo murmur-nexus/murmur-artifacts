@@ -23,8 +23,9 @@ The agent gets back plain text, at most the operator's `max_output_bytes`. Descr
 attendees are off unless the operator turns them on. The runtime fences the text as untrusted
 content; the tool passes it through unaltered.
 
-WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs a murmur runtime with
-per-entry credential gateways and the control surface's `control.secrets`.
+WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs murmur v0.12.0 or later
+for WIT level 8, the per-entry credential gateway and the control surface's `control.secrets`. It
+was built and run against murmur `main` after v0.15.0 (`0.16.0-dev`), not against a release.
 
 ## Binding the token
 
@@ -124,12 +125,14 @@ stderr or the tool's environment.
 
 ## Limits
 
-1. A control secret cannot be passed on to a sub capsule (murmur issue 18), so the capsule that
-   holds this tool must be the one the controller supplies the token to.
+1. A control secret cannot be passed on to a sub capsule, so the capsule that holds this tool must
+   be the one the controller supplies the token to.
 2. The tool never refreshes the token. When it expires, every call returns `upstream_unauthorized`
    until the controller supplies a new one. Before the first supply, every call returns
    `transport_error` with the runtime's message naming the credential that has not been injected,
    and nothing is sent.
+3. `list_calendars` reads one page of 250 calendars. Calendars past it are not shown, whether or
+   not `calendar_ids` lists them.
 
 ## Network
 
@@ -173,8 +176,8 @@ user's primary calendar when `primary` is listed.
 | Field | Ops | Required | Rule |
 |---|---|---|---|
 | `op` | all | yes | `list_calendars`, `list_events` or `get_event` |
-| `calendar_id` | `list_events`, `get_event` | no | Trimmed, non-empty, at most 512 characters, no control character; default `primary` |
-| `event_id` | `get_event` | yes | Trimmed, non-empty, at most 1024 characters, no control character |
+| `calendar_id` | `list_events`, `get_event` | no | Trimmed, non-empty, at most 512 characters, no control character, not `.` or `..`; default `primary` |
+| `event_id` | `get_event` | yes | Trimmed, non-empty, at most 1024 characters, no control character, not `.` or `..` |
 | `time_min` | `list_events` | no | RFC 3339 date-time with an offset; default now |
 | `time_max` | `list_events` | no | RFC 3339 date-time with an offset, after `time_min`; default no end |
 | `query` | `list_events` | no | Trimmed, non-empty, at most 400 characters |

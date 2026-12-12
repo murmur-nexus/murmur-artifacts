@@ -247,12 +247,10 @@ pub fn calendar_block(number: usize, calendar: &CalendarEntry, flags: Flags) -> 
     block
 }
 
-/// The rendered text and how much of it holds.
+/// The rendered text, and whether the budget cut it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rendered {
     pub text: String,
-    /// Blocks rendered, whole or cut.
-    pub shown: usize,
     /// Whether anything was omitted or cut.
     pub truncated: bool,
 }
@@ -275,7 +273,6 @@ pub fn render(head: &str, blocks: &[String], noun: &str, budget: usize) -> Rende
     if full.len() <= budget {
         return Rendered {
             text: full,
-            shown: total,
             truncated: false,
         };
     }
@@ -312,7 +309,6 @@ pub fn render(head: &str, blocks: &[String], noun: &str, budget: usize) -> Rende
     text.push_str(&trailer(shown, total, noun, budget));
     Rendered {
         text,
-        shown,
         truncated: true,
     }
 }

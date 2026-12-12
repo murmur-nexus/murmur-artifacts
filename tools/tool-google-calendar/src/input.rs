@@ -168,12 +168,7 @@ fn from_object(mut args: Map<String, Value>) -> Result<CalendarInput, String> {
             let calendar_id = calendar_id(args.remove("calendar_id"))?;
             let event_id = match args.remove("event_id") {
                 None => return Err("\"event_id\" is required for get_event".to_string()),
-                Some(value) => text(
-                    value,
-                    "event_id",
-                    MAX_EVENT_ID_CHARS,
-                    ControlCharacters::Refused,
-                )?,
+                Some(value) => id(value, "event_id", MAX_EVENT_ID_CHARS)?,
             };
             Ok(CalendarInput::GetEvent {
                 calendar_id,
@@ -221,13 +216,18 @@ fn text(
 fn calendar_id(value: Option<Value>) -> Result<String, String> {
     match value {
         None => Ok(DEFAULT_CALENDAR_ID.to_string()),
-        Some(value) => text(
-            value,
-            "calendar_id",
-            MAX_CALENDAR_ID_CHARS,
-            ControlCharacters::Refused,
-        ),
+        Some(value) => id(value, "calendar_id", MAX_CALENDAR_ID_CHARS),
     }
+}
+
+/// An id that becomes one path segment of the request. `.` and `..` are refused: percent
+/// encoding leaves them as they are, and as path segments they address a different resource.
+fn id(value: Value, key: &str, max_chars: usize) -> Result<String, String> {
+    let id = text(value, key, max_chars, ControlCharacters::Refused)?;
+    if id == "." || id == ".." {
+        return Err(format!("\"{key}\" must not be \"{id}\""));
+    }
+    Ok(id)
 }
 
 fn time(value: Option<Value>, key: &str) -> Result<Option<String>, String> {

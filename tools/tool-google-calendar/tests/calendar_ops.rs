@@ -334,6 +334,22 @@ fn every_invalid_input_is_refused_with_nothing_sent() {
             "at most 1024",
         ),
         (
+            r#"{"op":"get_event","event_id":".."}"#.to_string(),
+            "\"event_id\" must not be \"..\"",
+        ),
+        (
+            r#"{"op":"get_event","event_id":" . "}"#.to_string(),
+            "\"event_id\" must not be \".\"",
+        ),
+        (
+            r#"{"op":"list_events","calendar_id":".."}"#.to_string(),
+            "\"calendar_id\" must not be \"..\"",
+        ),
+        (
+            r#"{"op":"get_event","calendar_id":".","event_id":"x"}"#.to_string(),
+            "\"calendar_id\" must not be \".\"",
+        ),
+        (
             r#"{"op":"get_event","event_id":5}"#.to_string(),
             "\"event_id\" must be a string",
         ),
