@@ -1944,7 +1944,8 @@ mod tests {
 
     use super::*;
 
-    // The harness runs on its own login, and murmur allows no `note` under `requirement: none`, so the sentence is a manifest comment.
+    // The harness runs on its own login, and murmur allows no `note` under `requirement: none`, so
+    // the sentence is a manifest comment.
     #[test]
     fn manifest_declares_that_no_murmur_credential_is_bound() {
         const COMMENT: &str = "# claude's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.";
@@ -1957,10 +1958,6 @@ mod tests {
         assert!(
             !manifest.contains("upstream_auth:"),
             "drivers/driver-claude-code/murmur.yaml must declare no upstream_auth: block"
-        );
-        assert!(
-            COMMENT.chars().count() <= 200,
-            "the auth: comment must be at most 200 characters"
         );
     }
 

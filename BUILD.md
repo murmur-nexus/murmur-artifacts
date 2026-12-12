@@ -138,6 +138,19 @@ reference, and `tool-create`'s hook arm scaffolds that shape.
 For a tool's write destinations (`format: murmur-destination`) and a driver's `upstream_auth:`
 block, see murmur's [manifest reference](https://docs.murmur.nexus/reference/manifest/).
 
+Every driver also declares a top-level `auth:` block, which tells the people who install it which
+credential its capsule entry binds. The runtime never reads it.
+
+| Driver | `auth:` |
+|---|---|
+| HTTP, hosted provider | `requirement: required`, one `kind: api_key` method with `credential` and `endpoint`; `endpoint` is left out when this repository documents no URL for the provider |
+| HTTP, self-hosted server | `requirement: optional`, one `kind: api_key` method with `credential` and no `endpoint` |
+| Process | `requirement: none` and nothing else, with a comment line above it saying whose login is used |
+
+A unit test in each driver crate pins the block. `mur build` checks it (`W-BLD-004`, `E-BLD-010`,
+`E-BLD-011`) only when `mur` is built from a murmur commit later than v0.15.0; `MURMUR_REV` and
+older releases pack the file without checking it, so run a newer `mur build` after editing one.
+
 An HTTP driver also declares a top-level `models:` block in its `murmur.yaml` — every one but
 `driver-vllm`, which serves whatever model the operator's server serves: one entry per
 exact model id, holding `max_output_tokens` and `context_window`, and `max_input_tokens` when the
