@@ -254,7 +254,9 @@ with `<client id>` left for them to fill in:
 mur auth login <NAME> --artifact <scope>/<name> --client-id <client id>
 ```
 
-`mur install` prints the same command for the artifact. Never ask for the client secret, a token or
+`mur install` prints the same command for the artifact. The person runs it in the folder where the
+artifact was installed, such as the capsule's: `--artifact` looks in that folder's
+`.murmur/artifacts/` and in the global store only, and anywhere else stops with `E-AUTH-006`. Never ask for the client secret, a token or
 an authorization code, and never run the sign in for the person: it is their consent, given at the
 provider in their own browser. A provider that also requires a client secret, as Google does, has
 the person store it in their own config as a `${NAME}` reference, as

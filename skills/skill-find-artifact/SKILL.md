@@ -109,7 +109,7 @@ with `needs_controller: true` takes the controller branch even if it holds a com
 |---|---|---|
 | No `auth` key | The publisher declared nothing. Absent never means none | Say you do not know what credential it needs. Point to its README at `https://github.com/<source_repo>`. Write nothing, give no command. Do not guess from the `description` or the name |
 | `requirement: none` | No credential is needed | Write an entry with no `gateway` (step 3). Give no command |
-| `required` or `optional`, the snippet has `needs_controller: false`, and its `commands` holds exactly one command, starting with `mur auth login` | Murmur signs the person in once and keeps the token fresh. The person needs a client id from an app they register with the provider | Check the sign-in command (below), and say `required` or `optional`. Show the `artifact_entry`, and write it (step 3). Tell the person to register an app with the provider, pointing to the README at `https://github.com/<source_repo>` for how, and name the `credential` and each value of the method's `scopes` the app must allow. Quote the `note`, if there is one, as the publisher's. End your reply with the command, `<client id>` unfilled, and say to run it in their own terminal. Then wait |
+| `required` or `optional`, the snippet has `needs_controller: false`, and its `commands` holds exactly one command, starting with `mur auth login` | Murmur signs the person in once and keeps the token fresh. The person needs a client id from an app they register with the provider | Check the sign-in command (below), and say `required` or `optional`. Show the `artifact_entry`, and write it (step 3). Tell the person to register an app with the provider, pointing to the README at `https://github.com/<source_repo>` for how, and name the `credential` and each value of the method's `scopes` the app must allow. Quote the `note`, if there is one, as the publisher's. End your reply with the command, `<client id>` unfilled, and say to run it in their own terminal, from the capsule folder. Then wait |
 | `required` or `optional`, and the snippet's `commands` holds anything else: a command that does not start with `mur auth login`, or more than one command | The credential is set with that command | Check the command (below). Show the `artifact_entry`, write it (step 3), and end your reply with the command for the person to run. Then wait |
 | The snippet has `needs_controller: true` | A controller such as Nexus signs the person in and supplies the token; no command can set it | Name the `credential` and each value of the method's `scopes` the controller must grant. Quote the `note`, if there is one. Give no command, write no entry, and stop |
 | The snippet has no command and `needs_controller: false` | MAP gives no command for this method: an `env_token` method, or a method with no `endpoint` | Show the `artifact_entry`, and quote the `note` if there is one. Say MAP gives no command for this method, and point to the README at `https://github.com/<source_repo>`. Never write a `mur config set` command or a `gateway` of your own. Write no entry unless the person asks for it as shown |
@@ -154,8 +154,13 @@ provider needs one; never ask for the secret, and never handle it.
 artifact. Before an artifact is installed, it stops with `E-AUTH-006`, "not installed in the
 project or the global store; nothing was written". So once you have written the entry, run
 `mur install` in the capsule folder, handling `E-REG-018` as in step 4, before you hand over the
-command. If the person reports `E-AUTH-006`, run `mur install` and hand over the same command
-again.
+command.
+
+**The sign-in command runs in the capsule folder.** `mur install` puts the artifact in that
+folder's `.murmur/artifacts/`, and `mur auth login --artifact` looks there and in the global store
+only. Run from any other folder, it stops with `E-AUTH-006`. So name the capsule folder's path when
+you hand the command over, outside the command itself. If the person reports `E-AUTH-006`, run
+`mur install` in the capsule folder and hand over the same command again, with that path.
 
 **`requirement: none`.** The entry has no `snippets`. Take the three keys from the entry's own
 identity, not from `auth`:
@@ -273,6 +278,7 @@ scopes and freshness, never a token.
 | You see | It means | What to do |
 |---|---|---|
 | `<NAME>  signed in` | A refresh token for `<NAME>` is stored. This is the only proof of a sign in | Report it signed in, naming the credential. Then run `mur doctor` for the artifact's `✓  <id>@<version>` line |
+| `<NAME>  needs sign in` or `<NAME>  not usable` | A stored sign in no longer works: the provider refused it, or its file cannot be used | Say it is not signed in, quote the line, and hand over the same `mur auth login` command again. Never hand over the `mur auth import` line it suggests |
 | `<NAME>  not signed in` | The `oauth.<NAME>` entry exists and no sign in finished | Say it is not signed in yet, and hand over the same `mur auth login` command again; when the provider needs a client secret, point to the how-to named in step 2. Never hand over the `mur auth import` line it suggests: that takes a token |
 | `error[E-AUTH-001]: … has no oauth.<NAME> entry` | The sign-in command has not run, or stopped before it wrote the entry: not signed in yet | Hand over the same `mur auth login` command again, not the `mur config set` lines in the hint |
 
@@ -389,8 +395,8 @@ First register an app with the provider; its README, https://github.com/ana/murm
 says how. The app must allow the scope `agenda.read`. The publisher's note says: "Register a
 desktop app at agenda.example". The provider gives you a client id.
 
-Then sign in yourself, in your own terminal, with that client id in place of `<client id>`. Do not
-paste a client secret, a token or a code here.
+Then sign in yourself, in your own terminal, from the capsule folder `/home/you/agenda-capsule`,
+with that client id in place of `<client id>`. Do not paste a client secret, a token or a code here.
 
     mur auth login AGENDA_TOKEN --artifact ana/tool-agenda --client-id <client id>
 
