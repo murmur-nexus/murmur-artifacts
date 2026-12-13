@@ -3,7 +3,7 @@ version: 0.2.0
 runtime: tool
 implementation: wasm
 description: |
-  Read Google Calendar — list calendars, list the events of one calendar in a time range, get one event — with an OAuth access token a controller supplies and the runtime attaches; the tool never holds, reads or refreshes it.
+  Read Google Calendar — list calendars, list the events of one calendar in a time range, get one event — with an OAuth access token from Murmur's sign in or a controller, which the runtime attaches; the tool never holds, reads or refreshes it.
 
   Input is {"op": ...} with one of three ops:
     list_calendars  {"op": "list_calendars", "max_results"?: n}
@@ -55,8 +55,9 @@ description: |
   A failure returns {ok: false, error_kind, message, ...} where error_kind is one of
   invalid_input, calendar_not_allowed, not_found, config_invalid, gateway_missing,
   upstream_unauthorized, rate_limited, upstream_rejected, upstream_error, transport_error,
-  response_invalid. An expired token is upstream_unauthorized; a call before the controller
-  supplies the token is transport_error naming the credential.
+  response_invalid. An expired token is upstream_unauthorized; a call with no token, because
+  no controller has supplied one or nobody has signed in, is transport_error naming the
+  credential.
 
 upstream_auth:
   header: Authorization

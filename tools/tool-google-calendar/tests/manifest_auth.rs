@@ -1,8 +1,8 @@
 //! Pins the `auth:` block of `tools/tool-google-calendar/murmur.yaml`, which names the OAuth
 //! credential the tool needs and the two ways it can arrive: Murmur's own sign in, where the
 //! credential gateway refreshes the token from the declared `authorize_url` and `token_url`, and a
-//! controller that supplies it with `mur control secret`. `mur` checks the block at build and
-//! packs it for people and registries to read, and `mur auth login --artifact` reads the gateway
+//! controller that supplies it with `mur control secret`. A `mur` that knows the gateway
+//! declaration checks the block at build, and its `mur auth login --artifact` reads the gateway
 //! method from the packed manifest; the tool itself never reads it. The credential gateway
 //! attaches the token as `upstream_auth:` says, which
 //! `manifest_declares_the_auth_scheme_the_gateway_will_read` in `src/lib.rs` pins.

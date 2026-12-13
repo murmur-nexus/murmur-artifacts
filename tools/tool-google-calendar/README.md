@@ -24,11 +24,15 @@ attendees are off unless the operator turns them on. The runtime fences the text
 content; the tool passes it through unaltered.
 
 WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs murmur v0.12.0 or later
-for WIT level 8, the per-entry credential gateway and the control surface's `control.secrets`. It
-was built and run against murmur `main` after v0.15.0 (`0.16.0-dev`), not against a release.
-Murmur's sign in needs a `mur` that accepts a `supplied_by: gateway` method with `authorize_url`
-and `token_url`, and has `mur auth login --artifact`; an older `mur` refuses this manifest at
-build.
+for WIT level 8, the per-entry credential gateway and the control surface's `control.secrets`. The
+component, unchanged since 0.1.0, was run against murmur `main` after v0.15.0 (`0.16.0-dev`), not
+against a release.
+
+Murmur's sign in needs a `mur` built from murmur commit `6532f433` or later. No release up to
+v0.15.0 has it. [Signing in with Murmur](#signing-in-with-murmur) was run with that commit against
+a local stand-in for Google's token endpoint and API, not against Google. Building this manifest
+needs such a `mur` too: v0.15.0 and earlier pack it unchecked, and a later commit from before
+`6532f433` that checks `auth:` refuses it with `E-BLD-010`.
 
 ## Signing in with Murmur
 
@@ -52,7 +56,8 @@ The client id is that of your own Google OAuth client, of type Desktop app:
 5. Copy its client ID. That is `<client id>` in the command above.
 
 Creating the client also gives it a client secret. Google's token endpoint asks a Desktop app
-client for it, so keep it for [the client secret](#the-client-secret) step below.
+client for it, so the first sign in does not finish without
+[the client secret](#the-client-secret) step below.
 
 ### What the command writes
 
@@ -79,21 +84,12 @@ refreshes from.
 `mur auth login` takes no client secret on its command line, and the entry it writes holds none.
 The entry names it as a reference, `client_secret: ${NAME}`, and the value lives under
 `credentials:` in the same file, so every value under `oauth:` can be shown without exposing it.
-Store the secret, add the reference to the entry by hand (`mur config set` does not write keys
-under `oauth`), and sign in again:
+After the first command has written the entry, store the secret, point the entry at it, and sign
+in again. Keep the single quotes, so the shell passes the reference as written:
 
 ```bash
 mur config set -g credentials.GOOGLE_CLIENT_SECRET <client secret>
-```
-
-```yaml
-oauth:
-  GOOGLE_CALENDAR_TOKEN:
-    # ...the keys above, plus:
-    client_secret: ${GOOGLE_CLIENT_SECRET}
-```
-
-```bash
+mur config set -g oauth.GOOGLE_CALENDAR_TOKEN.client_secret '${GOOGLE_CLIENT_SECRET}'
 mur auth login GOOGLE_CALENDAR_TOKEN
 ```
 
@@ -260,8 +256,9 @@ controller path. Neither holds a client id or secret: those are the operator's, 
 The runtime gives the tool one address, `MURMUR_GATEWAY_ENDPOINT`, and that variable carries no
 token. The tool sends a plain-HTTP GET to that address. On every request the runtime reads the
 token, the one the gateway refreshed from the sign in or the one the controller supplied, attaches exactly one `Authorization` header rendered from it, and
-forwards the request over TLS to `gateway.endpoint`. If Google answers `401`, the runtime re-reads
-the secret and resends once when its value has changed. The token never reaches the trace, disk,
+forwards the request over TLS to `gateway.endpoint`. If Google answers `401`, the runtime refreshes
+a signed-in token and resends once; with a controller, it re-reads the secret and resends once
+when its value has changed. The token never reaches the trace, disk,
 stderr or the tool's environment.
 
 ## Limits
@@ -306,8 +303,8 @@ The optional `config:` block on the entry. Without one, the defaults apply and t
 | `include_attendees` | bool | `false` | A non-bool is refused |
 
 A credential-shaped top-level key (containing `key`, `token`, `secret`, `password`, `authoriz`,
-`bearer` or `credential`) is refused: the token belongs on the entry's `gateway:` and in
-`control.secrets`. Other unknown top-level keys are tolerated as annotations. Every refusal is
+`bearer` or `credential`) is refused: the token belongs on the entry's `gateway:`, never in
+`config:`. Other unknown top-level keys are tolerated as annotations. Every refusal is
 `config_invalid` and names its key.
 
 `calendar_ids` is an allowlist matched exactly. `list_events` and `get_event` on a calendar it does
@@ -394,11 +391,11 @@ A failure returns `{"ok": false, "error_kind": …, "message": …}`, plus `http
 | `not_found` | failed | Google answered `404` or `410` |
 | `config_invalid` | error | The `config:` block is refused |
 | `gateway_missing` | error | The entry binds no `gateway:` |
-| `upstream_unauthorized` | error | Google answered `401` — the token has probably expired and the controller must supply a fresh one — or `403` because the token lacks the `calendar.readonly` scope |
+| `upstream_unauthorized` | error | Google answered `401` — the token has probably expired, so sign in again or have the controller supply a fresh one — or `403` because the token lacks the `calendar.readonly` scope |
 | `rate_limited` | error | Google answered `429`, or `403` with `rateLimitExceeded`, `userRateLimitExceeded`, `quotaExceeded` or `dailyLimitExceeded` |
 | `upstream_rejected` | error | Google answered `400`, or any other `403` |
 | `upstream_error` | error | Google answered any other non-2xx status |
-| `transport_error` | error | The request failed, including the runtime's refusal of a call before the controller supplied the token |
+| `transport_error` | error | The request failed, including the runtime's refusal of a call with no token: the controller has not supplied one, or nobody has signed in (`E-RUN-069`) |
 | `response_invalid` | error | A 2xx body that is not a JSON object, an `items` that is not a list, or an event without an `id` |
 
 Every check runs before the request, so a refused call sends nothing. Each call sends at most one
