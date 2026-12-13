@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.23.0"
+  version: "0.24.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -135,7 +135,10 @@ or an agent reads what to supply. The runtime never reads it.
 | `endpoint` | The upstream the credential is for, as an `https://` URL (`http://` only to `127.0.0.1`, `[::1]` or `localhost`), with no user info, query or fragment |
 | `scopes` | `oauth2` only. The list of scopes the token must grant |
 | `expires` | `oauth2` only. `true` when the token expires and has to be replaced while the capsule runs |
-| `supplied_by` | `oauth2` only. Who supplies the token: `controller` or `gateway` |
+| `supplied_by` | `oauth2` only. Who supplies the token: `controller`, or `gateway`, which requires `authorize_url` and `token_url` |
+| `authorize_url` | `oauth2` with `supplied_by: gateway` only, and required there. The provider's sign-in page, as an `https://` URL with a host and no user info, query, fragment, whitespace, control character or backslash; `http://`, loopback included, is refused |
+| `token_url` | As `authorize_url`: the provider's token endpoint |
+| `authorize_params` | `oauth2` with `supplied_by: gateway` only, optional. Extra parameters of the sign-in request, as a mapping. Keys are lower-case letters and `_`, and none of `client_id`, `redirect_uri`, `response_type`, `scope`, `state`, `code_challenge` or `code_challenge_method`. Values are strings with no control character: quote a number or a boolean |
 
 A method may also carry a `note` of at most 200 characters; any other key is refused.
 
@@ -178,6 +181,33 @@ auth:
       supplied_by: controller
 ```
 
+With `supplied_by: gateway`, Murmur keeps the token fresh: the person signs in once with
+`mur auth login`, and the credential gateway refreshes the token itself. The method says where the
+provider's sign in happens, in `authorize_url`, `token_url` and, if the provider needs them,
+`authorize_params`. `supplied_by: controller`, or no `supplied_by`, refuses all three fields.
+`scopes` must hold no space for `mur auth login` to adopt the method. The manifest never holds a
+client id or a client secret: the person supplies the client id when they sign in.
+
+An OAuth token Murmur's gateway supplies, after the person signs in once:
+
+```yaml
+upstream_auth:
+  header: Authorization
+  value: "Bearer {key}"
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: gateway
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      authorize_params: { access_type: offline, prompt: consent }
+```
+
 No credential:
 
 ```yaml
@@ -191,12 +221,17 @@ the build's output:
 | Code | When | Fix |
 |---|---|---|
 | [`E-BLD-010`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-010) | The block is malformed; the message names the field. Nothing is written | Correct the named field |
-| [`E-BLD-011`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-011) | An `api_key` or `oauth2` method under `required` or `optional`, and no `upstream_auth:`. Nothing is written | Add `upstream_auth:`, or use `kind: env_token` if the artifact reads the token from its own environment |
+| [`E-BLD-010`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-010) | A `supplied_by: gateway` method without `authorize_url` or `token_url`; any of `authorize_url`, `token_url` or `authorize_params` on a `supplied_by: controller` method or one with no `supplied_by`; a URL that is not `https://` with a host, loopback included, or holds user info, a query, a fragment, whitespace, a control character or a backslash; an `authorize_params` key that is not lower-case letters and `_`, or is one of the reserved keys; a value that is not a string, or holds a control character. The message names the field and never echoes its value. Nothing is written | Correct the named field |
+| [`E-BLD-011`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-011) | An `api_key` or `oauth2` method, a `supplied_by: gateway` one included, under `required` or `optional`, and no `upstream_auth:`. Nothing is written | Add `upstream_auth:`, or use `kind: env_token` if the artifact reads the token from its own environment |
 | [`W-BLD-004`](https://docs.murmur.nexus/reference/diagnostics/#w-bld-004) | `upstream_auth:` and no `auth:`. The build completes | Add the `auth:` block |
 
 These checks are in a `mur` built from murmur commit `6fed06fa` or later. An older `mur` builds
 every one of these cases without a word, so a clean build with it proves nothing about the block.
-`mur install` prints the declared credential from commit `6f881a1b` on.
+`mur install` prints the declared credential from commit `6f881a1b` on. The gateway fields,
+`authorize_url`, `token_url` and `authorize_params`, and the `mur auth login` command need a `mur`
+built from murmur commit `6532f433` or later. That commit is in no murmur release yet, so only a
+`mur` built from murmur's `main` has them. A `mur` from `6fed06fa` but older than `6532f433` refuses
+`authorize_url` as an unknown key of the method, with `E-BLD-010`.
 
 **Never handle the credential itself.** Do not ask the person for a key or token, and never write
 one into any file: not the manifest, a config file, a task or a chat log. The block names a
@@ -210,6 +245,21 @@ mur config set -g credentials.TAVILY_API_KEY <key>
 A token a controller supplies (`supplied_by: controller`) is not stored that way: the controller
 hands it to the running capsule with `mur control secret <NAME>`, and the capsule's manifest lists
 the name in its top-level `control.secrets`.
+
+A token Murmur's gateway supplies (`supplied_by: gateway`) is not stored that way either. The
+person registers an app with the provider, then signs in once, themselves, in their own terminal,
+with `<client id>` left for them to fill in:
+
+```bash
+mur auth login <NAME> --artifact <scope>/<name> --client-id <client id>
+```
+
+`mur install` prints the same command for the artifact. Never ask for the client secret, a token or
+an authorization code, and never run the sign in for the person: it is their consent, given at the
+provider in their own browser. A provider that also requires a client secret, as Google does, has
+the person store it in their own config as a `${NAME}` reference, as
+[How to sign in to an OAuth credential](https://docs.murmur.nexus/how-to/sign-in-to-an-oauth-credential/)
+shows. A capsule using this method lists no `control.secrets`.
 
 The full field list, and what the operator of a capsule writes for each case, are in
 [How to declare how an artifact authenticates](https://docs.murmur.nexus/how-to/declare-artifact-auth/).
@@ -249,7 +299,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: skill
 ```
 
@@ -841,7 +891,7 @@ and its own README.
 | `murmur/tool-corpus` | `capabilities.state: {}` on its entry, and a `config:` block (`config_version: 1`) declaring each record type and the JSON Schema its body must satisfy |
 | `murmur/tool-git` | A `mur` at WIT level 7 or higher, and `git` in `capabilities.shell.allow`. `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory |
 | `murmur/tool-github` | A `config:` block with `config_version: 1` and `repo: owner/name`; merging also needs `allow_merge: true` and `merge_methods` there |
-| `murmur/tool-google-calendar` | The credential name from its MAP `auth`, listed in the capsule's top-level `control.secrets`, which needs an `inference:` block; a controller supplies the token while the capsule runs (§2a) |
+| `murmur/tool-google-calendar` | Under a `supplied_by: controller` method: the credential name from its MAP `auth`, listed in the capsule's top-level `control.secrets`, which needs an `inference:` block; a controller supplies the token while the capsule runs (§2a). Under a `supplied_by: gateway` method: nothing beyond MAP's entry, and the person runs MAP's `mur auth login` command themselves (§2a) |
 | `murmur/tool-registry-search` | `https://github.com` and `https://release-assets.githubusercontent.com` in `capabilities.network.allow` for the default index; an absolute `index` path opens only inside a host folder the session opened |
 | `murmur/tool-report` | `capabilities.state: {}` on its entry; an optional `config:` block closes the deliverable kinds and note stages |
 | `murmur/tool-request-input` | `lifecycle.input_timeout_secs`, so the capsule does not wait for a reply forever |
