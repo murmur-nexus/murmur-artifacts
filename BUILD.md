@@ -148,8 +148,13 @@ credential its capsule entry binds. The runtime never reads it.
 | Process | `requirement: none` and nothing else, with a comment line above it saying whose login is used |
 
 A unit test in each driver crate pins the block. `mur build` checks it (`W-BLD-004`, `E-BLD-010`,
-`E-BLD-011`) only when `mur` is built from a murmur commit later than v0.15.0; `MURMUR_REV` and
-older releases pack the file without checking it, so run a newer `mur build` after editing one.
+`E-BLD-011`) only when `mur` is built from a murmur commit later than v0.15.0; v0.15.0 and older
+releases pack the file without checking it, so run a newer `mur build` after editing one.
+`tools/tool-google-calendar` declares a `supplied_by: gateway` method with `authorize_url` and
+`token_url`. A `mur build` that checks `auth:` but does not know those keys refuses it with
+`E-BLD-010`, so `MURMUR_REV` must name a murmur commit that knows them, or CI's `build-isolation`
+job and the release both fail.
+
 `./scripts/check-auth-declared.sh` fails when a tool's or driver's `murmur.yaml` has no top-level `auth:` block or a malformed `requirement`, `methods`, `kind` or `credential`, with any `mur` or none, and `./scripts/test-check-auth-declared.sh` tests it.
 
 An HTTP driver also declares a top-level `models:` block in its `murmur.yaml` — every one but
