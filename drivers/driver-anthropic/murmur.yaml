@@ -1,5 +1,5 @@
 name: driver-anthropic
-version: 0.24.0
+version: 0.25.0
 runtime: driver
 description: |
   Anthropic Messages API inference driver for Murmur agent capsules. Translates the Murmur
@@ -26,10 +26,16 @@ description: |
   `murmur/tool-computer`, goes to Claude as Anthropic's own computer tool on every model in the
   README's "Computer use" table, with Claude's coordinates scaled back to the tool's display.
 
+  `thinking` (`enabled`/`disabled`) in `inference.driver.config` is sent in the shape each
+  listed model accepts, which the README's "Thinking" table gives: adaptive or a token budget
+  when enabled, `disabled` or `between_tools` when disabled. A setting the model cannot take, or
+  any setting on an unlisted model, refuses the run before a request is sent; with `thinking`
+  unset no `thinking` field is sent.
+
   Caching lives on the artifact rather than on `inference.driver.config` because a
   `cache_control` breakpoint is an Anthropic construct — the other drivers have nowhere to put
-  one. Extended thinking, `anthropic-beta` features and passthrough `params` are still read from
-  `inference.driver.config`.
+  one. `thinking`, `thinking_budget_tokens`, `anthropic-beta` features and passthrough `params`
+  are still read from `inference.driver.config`.
 requires_files:
   - driver_anthropic.wasm
 

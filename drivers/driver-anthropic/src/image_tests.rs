@@ -3,7 +3,7 @@
 use super::{
     anthropic_image_size, build_provider_body, prepare_images,
     translate_murmur_request_to_anthropic, ImageTier, ModelFamily, MurmurContentBlock,
-    MurmurRequest, PromptCacheConfig, ThinkingConfig, MAX_IMAGE_BASE64_BYTES, MODEL_IMAGE_TIERS,
+    MurmurRequest, PromptCacheConfig, ThinkingPlan, MAX_IMAGE_BASE64_BYTES, MODEL_IMAGE_TIERS,
 };
 use murmur_driver_image::fixtures::{gif, png, png_header_only, screenshot_like};
 use murmur_driver_image::{
@@ -271,7 +271,7 @@ fn a_model_without_vision_gets_one_line_per_image() {
     let body = translate_murmur_request_to_anthropic(
         &request,
         ModelFamily::Claude4Plus,
-        &ThinkingConfig::disabled(),
+        &ThinkingPlan::default(),
         &PromptCacheConfig::default(),
     )
     .unwrap();

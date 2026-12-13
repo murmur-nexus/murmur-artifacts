@@ -433,6 +433,73 @@ Each captured stream, run through the driver, gave one `tool_call` of the comput
 - The text of a refusal is passed on as the tool wrote it, so a refused coordinate it names is in
   display pixels.
 
+## Thinking
+
+`thinking` in `inference.driver.config` takes `enabled` or `disabled`, trimmed
+and in any case. The driver sends each setting in the shape the model accepts,
+from a table holding one row per id in `murmur.yaml`'s `models:`, looked up by
+exact id. Checked against the Messages API thinking reference (the
+model-migration guide's per-model thinking table), read 2026-12-13:
+
+| Model ids | `enabled` sends | `disabled` sends | Thinks when `thinking` is unset |
+|---|---|---|---|
+| `claude-fable-5-1`, `claude-fable-5` | adaptive | refused: the model always thinks | yes |
+| `claude-opus-5-5` | adaptive | refused: `disabled` is a 400 at every effort | yes |
+| `claude-sonnet-5-5` | adaptive | `between_tools` (`disabled` is a 400) | yes |
+| `claude-haiku-5-5` | adaptive | `disabled` | yes |
+| `claude-opus-5` | adaptive | `disabled` | yes |
+| `claude-sonnet-5` | adaptive | `disabled` | yes |
+| `claude-opus-4-8`, `claude-opus-4-7` | adaptive | `disabled` | no |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | adaptive (`budget_tokens` is deprecated there) | `disabled` | no |
+| `claude-opus-4-5-20251101`, `claude-opus-4-5`, `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5`, `claude-haiku-4-5-20251001`, `claude-haiku-4-5` | budget | `disabled` | no |
+
+| Shape | `thinking` member sent |
+|---|---|
+| adaptive | `{"type": "adaptive"}` |
+| budget | `{"type": "enabled", "budget_tokens": N}` |
+| `disabled` | `{"type": "disabled"}` |
+| `between_tools` | `{"type": "between_tools"}` |
+
+With `thinking` unset — absent, `null`, or a config that is not JSON — no
+`thinking` member is sent on any model, and the provider's default applies.
+
+| Key | Accepted | Default | Effect |
+|---|---|---|---|
+| `thinking` | `enabled` / `disabled` | unset | The shape from the table above |
+| `thinking_budget_tokens` | a whole number | `1024` | N of a budget row's `enabled` shape, capped at `max_tokens − 1`; refused on an adaptive row |
+
+An `enabled` shape drops `temperature`, `top_p` and `top_k` from `params`. The
+driver sends no effort, so `disabled` on `claude-haiku-5-5` and
+`claude-opus-5`, which those models accept at effort `high` or below, runs at
+their default effort (`medium` and `high`).
+
+A model outside the table takes no `thinking` setting: `enabled` or `disabled`
+on it is refused, and with `thinking` unset it runs on the provider's default.
+`thinking_budget_tokens` alone is ignored there.
+
+A refused setting fails the run before any request is sent, with one of these
+texts, never retried:
+
+| Config | Refusal |
+|---|---|
+| `disabled` on `claude-opus-5-5`, `claude-fable-5-1` or `claude-fable-5` | `driver: thinking: disabled is not available on <model>, which always thinks; remove thinking from inference.driver.config` |
+| `enabled` or `disabled` on a model outside the table | `driver: thinking: <setting> is not available on <model>, which is not in driver-anthropic's thinking table; remove thinking from inference.driver.config` |
+| `thinking_budget_tokens` on an adaptive row, whatever `thinking` says | `driver: thinking_budget_tokens is not available on <model>, which takes no thinking budget; remove thinking_budget_tokens from inference.driver.config` |
+| `thinking` set to anything but `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got <value>`, with `<value>` in JSON: `"adaptive"`, `true` |
+
+A signed `thinking` block in history is replayed verbatim, ahead of the rest
+of its assistant turn, whenever the model thinks on the request:
+
+| Request | Signed blocks replayed |
+|---|---|
+| `enabled` | yes |
+| `disabled` sending `between_tools` | yes: Anthropic asks for the progress-update blocks back unchanged |
+| `disabled` sending `disabled` | no |
+| `thinking` unset, on a row that thinks when unset | yes |
+| `thinking` unset, on any other row or a model outside the table | no |
+
+An unsigned `thinking` block is never replayed.
+
 ## Prompt caching
 
 Anthropic caches a prompt prefix only where the request carries a
@@ -480,8 +547,9 @@ valid JSON — falls back to the default. Only the exact value `disabled` or
 `false` turns caching off, so a typo cannot silently disable it.
 
 These two keys are the only ones read from `MURMUR_ARTIFACT_CONFIG`; everything
-else this driver takes — extended thinking, `anthropic-beta` features, `params`
-— is read from `inference.driver.config`. Caching belongs on the artifact
+else this driver takes — `thinking` and `thinking_budget_tokens` (see
+[Thinking](#thinking)), `anthropic-beta` features, `params` — is read from
+`inference.driver.config`. Caching belongs on the artifact
 because a `cache_control` breakpoint is an Anthropic construct: the other
 drivers have nowhere to put one, since OpenAI and DeepSeek cache a prefix
 automatically with no marker in the request.
