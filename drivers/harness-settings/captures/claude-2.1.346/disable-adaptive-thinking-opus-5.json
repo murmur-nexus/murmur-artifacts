@@ -1,0 +1,33 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "disable-adaptive-thinking-opus-5",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-opus-5"
+  ],
+  "env": {
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1"
+  },
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-opus-5",
+      "max_tokens": 64000,
+      "output_config": {
+        "effort": "high"
+      },
+      "thinking": {
+        "type": "adaptive",
+        "display": "omitted"
+      }
+    }
+  ]
+}

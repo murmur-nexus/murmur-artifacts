@@ -1,0 +1,19 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "models",
+  "argv": [
+    "models"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [],
+  "stdout": [
+    "You are using XAI_API_KEY.",
+    "Default model: grok-4.6",
+    "Available models:",
+    "  * grok-4.6 (default)",
+    "  - grok-4.5"
+  ]
+}

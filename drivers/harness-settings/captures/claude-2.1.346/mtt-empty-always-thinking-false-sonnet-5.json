@@ -1,0 +1,34 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "mtt-empty-always-thinking-false-sonnet-5",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-sonnet-5",
+    "--settings",
+    "{\"alwaysThinkingEnabled\":false}"
+  ],
+  "env": {
+    "MAX_THINKING_TOKENS": ""
+  },
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-sonnet-5",
+      "max_tokens": 64000,
+      "output_config": {
+        "effort": "high"
+      },
+      "thinking": {
+        "type": "disabled"
+      }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "effort-medium-mock-model",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "mock-model",
+    "--effort",
+    "medium"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": "Claude Code doesn't recognize the model \"mock-model\", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.",
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "mock-model",
+      "max_tokens": 32000,
+      "output_config": {
+        "effort": "medium"
+      },
+      "thinking": {
+        "type": "adaptive",
+        "display": "omitted"
+      }
+    }
+  ]
+}

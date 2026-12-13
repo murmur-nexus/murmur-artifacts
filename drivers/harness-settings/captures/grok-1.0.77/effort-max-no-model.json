@@ -1,0 +1,20 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "effort-max-no-model",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/effort-max-no-model/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "--reasoning-effort",
+    "max"
+  ],
+  "env": {},
+  "exit": 1,
+  "stderr_first_line": "Error: --effort/--reasoning-effort: unknown effort level 'max'; use one of: xhigh, high, medium, low",
+  "requests": []
+}

@@ -1,0 +1,36 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "served-menu-effort-none",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/served-menu-effort-none/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "-m",
+    "grok-mock-1",
+    "--reasoning-effort",
+    "none"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/responses",
+      "model": "grok-mock-1",
+      "max_output_tokens": "absent",
+      "reasoning": {
+        "effort": "none",
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  ],
+  "mock_models": "[{\"id\":\"grok-mock-1\",\"object\":\"model\",\"owned_by\":\"mock\",\"api_backend\":\"responses\",\"reasoning_efforts\":[{\"value\":\"none\"},{\"value\":\"minimal\"},{\"value\":\"low\",\"default\":true},{\"value\":\"max\"}]}]"
+}

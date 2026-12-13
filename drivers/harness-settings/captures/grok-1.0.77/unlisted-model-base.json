@@ -1,0 +1,21 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "unlisted-model-base",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/unlisted-model-base/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "-m",
+    "grok-mock-2"
+  ],
+  "env": {},
+  "exit": 1,
+  "stderr_first_line": "Error: Couldn't set model 'grok-mock-2': Invalid params: \"unknown model id\". Run 'grok models' to see available models.",
+  "requests": [],
+  "mock_models": "[{\"id\":\"grok-mock-1\",\"object\":\"model\",\"owned_by\":\"mock\",\"api_backend\":\"responses\"}]"
+}

@@ -1,0 +1,49 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "config-toml-low-flag-high-g46",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/config-toml-low-flag-high-g46/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "-m",
+    "grok-4.6",
+    "--reasoning-effort",
+    "high"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": 100,
+      "reasoning": {
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    },
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": "absent",
+      "reasoning": {
+        "effort": "high",
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  ],
+  "files": {
+    "~/.grok/config.toml": "[models]\ndefault_reasoning_effort = \"low\"\n"
+  }
+}

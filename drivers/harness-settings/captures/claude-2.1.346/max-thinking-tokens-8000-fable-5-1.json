@@ -1,0 +1,33 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "max-thinking-tokens-8000-fable-5-1",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-fable-5-1"
+  ],
+  "env": {
+    "MAX_THINKING_TOKENS": "8000"
+  },
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-fable-5-1",
+      "max_tokens": 64000,
+      "output_config": {
+        "effort": "high"
+      },
+      "thinking": {
+        "type": "adaptive",
+        "display": "omitted"
+      }
+    }
+  ]
+}

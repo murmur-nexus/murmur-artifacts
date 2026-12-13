@@ -1,0 +1,33 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "always-thinking-true-opus-9-9",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-opus-9-9",
+    "--settings",
+    "{\"alwaysThinkingEnabled\":true}"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": "Claude Code doesn't recognize the model \"claude-opus-9-9\", so it assumes a context window of 1m tokens. Update Claude Code, or see https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id to set the window.",
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-opus-9-9",
+      "max_tokens": 32000,
+      "output_config": {
+        "effort": "high"
+      },
+      "thinking": {
+        "type": "adaptive",
+        "display": "omitted"
+      }
+    }
+  ]
+}
