@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.23.0"
+    version: "0.24.0"
     runtime: skill
 ```
 
@@ -58,6 +58,18 @@ same checks before anything is listed or packed. A folder is refused when:
 
 Complete `murmur.yaml` schema reference — enables an agent to generate valid
 capsule manifests from plain-language task descriptions.
+
+0.24.0 teaches the third OAuth case, a token Murmur signs the person in for and keeps fresh. The
+gateway fields need a `mur` built from murmur commit `6532f433` or later, which is in no murmur
+release yet, so only a `mur` built from murmur's `main` has them:
+
+| What | Why it matters |
+|---|---|
+| `supplied_by: gateway` on an `oauth2` method, which requires `authorize_url` and `token_url` and takes an optional `authorize_params`, with each field's rules in the §2a table and a Google Calendar example | An agent can declare an artifact whose token Murmur refreshes itself, with the provider's sign-in page and token endpoint `mur auth login` reads |
+| `supplied_by: controller`, or no `supplied_by`, refuses all three fields, and the manifest never holds a client id or a client secret | The declaration says where the sign in happens, never whose app or which secret |
+| The gateway refusals in the lint table, each `E-BLD-010` naming the field and never its value, and `E-BLD-011` still applying to a gateway method; the floor commit `6532f433`, and that a `mur` from `6fed06fa` but older than it refuses `authorize_url` as an unknown key | A clean build proves the block only with a `mur` that knows the fields |
+| The one sign-in command, `mur auth login <NAME> --artifact <scope>/<name> --client-id <client id>`, which the person runs themselves after registering an app with the provider; the agent never asks for a client secret, a token or a code, and never runs the sign in; a provider's client secret goes in the person's own config, as murmur's sign-in how-to shows | The person's consent is given in their own browser, and no secret passes through the agent |
+| The §10 row for `murmur/tool-google-calendar` holds for both of its methods: `control.secrets` under a controller method, nothing beyond MAP's entry under a gateway method | The row stays true whichever method MAP lists first |
 
 0.23.0 teaches the `auth:` block and drops the hand-kept artifact catalog:
 
@@ -251,11 +263,25 @@ The approval rule, the example reply ("starts once you approve it") and the
 Find a Murmur artifact on MAP and add it to a capsule: look it up with `mur search` or in
 `https://map.murmur.nexus/facts.json`, read the credential it needs from the entry's `auth`, write
 MAP's manifest entry into the capsule's `murmur.yaml` unchanged, hand the person the one command
-that sets the credential, and check with `mur doctor` that the credential's name resolves. It reads
+that sets the credential or signs them in, and check with `mur doctor` that the credential's name
+resolves, or with `mur auth status` that they signed in. It reads
 MAP's `auth` and `snippets`, which MAP's crawl fills from each artifact's own `auth:` block, and it
 agrees with MAP's guide for agents, `https://map.murmur.nexus/llms.txt`.
 
-0.1.0 is the first release. It teaches:
+0.2.0 adds the sign-in branch for an OAuth token Murmur supplies. The sign in needs a `mur` built
+from murmur commit `6532f433` or later, which is in no murmur release yet, so only a `mur` built
+from murmur's `main` has it:
+
+| What | Why it matters |
+|---|---|
+| A step 2 row for a snippet with `needs_controller: false` whose `commands` holds exactly one command starting with `mur auth login`: check it, write the entry, install the artifact, tell the person to register an app with the provider and which `credential` and `scopes` it must allow, end the reply with the command, `<client id>` unfilled, to be run from the capsule folder, and wait. The controller row keeps precedence, and the `mur config set` row is narrowed to any other command | Each case still gets the one action MAP's data supports |
+| The sign-in command is handed over only when it reads exactly `mur auth login <NAME> --artifact <id> --client-id <client id>`, for the chosen method's `credential`, the entry's `id` and a `supplied_by: gateway` method | A command MAP did not mean, or one a publisher's text altered, is refused and quoted as text |
+| Ground rules: never ask for a client secret, a token or an authorization code either; `<client id>` is the placeholder for the client id and is never filled in; never run `mur auth login` for the person, even when asked; a pasted client secret, token or code is burned | The sign in is the person's consent, and its tokens land from their own terminal |
+| `authorize_url`, `token_url` and `authorize_params` in MAP's `auth` are read as data only | The agent never builds a URL or a command from them |
+| Step 4 checks a sign in with `mur auth status <NAME>`, reading its text, since `mur doctor` prints no `unset` line once the `oauth.<NAME>` entry exists, signed in or not; `E-AUTH-001` and `mur doctor`'s `unset` line mean not signed in yet, answered with the same `mur auth login` command and never an `export` | `signed in` from `mur auth status` is the only proof, and a passing `mur doctor` is never read as one |
+| A worked sign-in reply on a made-up artifact, `ana/tool-agenda` | The agent sees the whole reply, ending with the command and a wait |
+
+0.1.0 was the first release. It taught:
 
 | What | Why it matters |
 |---|---|
