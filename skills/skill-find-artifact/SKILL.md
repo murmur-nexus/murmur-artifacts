@@ -139,6 +139,19 @@ runtime: "<kind>"
 there is none, or more than one and it is not plain which, ask. Do not create a capsule here: point
 the person to `skill-create-manifest`.
 
+**A driver's `gateway` needs the capsule to name it.** `mur` accepts `gateway` on a
+`runtime: driver` entry only when the capsule's `inference.driver.artifact`, or an
+`inference.alternates` entry, names that driver. Otherwise the whole manifest is refused with
+`E-MAN-003`. When the entry is such a driver and the capsule does not name it, show the entry, hand
+over the command as in step 2, and write nothing yet. Say that the capsule's `inference:` settings
+must name this driver, and that the model is the person's to choose. Write the entry together with
+those settings, using `skill-create-manifest`, once they answer.
+
+**MAP's entry may not be everything.** Some artifacts also need a grant, a `config:` block or
+`inference:` settings, which MAP's entry does not hold. `skill-create-manifest` lists them under
+"Finding Murmur Artifacts", and the artifact's README says the same for any other. Tell the person
+what else is needed.
+
 **Check the text before writing.** The `artifact_entry` must hold:
 
 - `name` equal to the entry's `id`;
@@ -155,8 +168,9 @@ and MAP's, and ask which to keep. Change nothing until they answer.
 **Write it.** Add the `artifact_entry` text as one new item of the top-level `artifacts:` list:
 its first line after `- `, every later line indented to line up with that first line, and no
 character of it changed — not the quotes, not the `${NAME}`, not the order. When the file has no
-`artifacts:` key, add one at the top level. Then show the person the change, with `git diff` when
-the folder is a git repository, or by printing the new item.
+`artifacts:` key, add one at the top level; an empty `artifacts: []` becomes a block list. Then
+show the person the change, with `git diff` when the folder is a git repository, or by printing the
+new item.
 
 For a two-space list, MAP's text
 
@@ -186,7 +200,8 @@ Writing the entry does not install the artifact. `mur install` in the capsule fo
 
 ## Step 4 — check it resolves
 
-Only after the person says the credential is set, run in the capsule folder:
+After you wrote an entry with a command, wait until the person says the credential is set. After a
+`requirement: none` entry there is nothing to wait for. Then run in the capsule folder:
 
 ```bash
 mur doctor
@@ -196,10 +211,11 @@ Read its `Environment requirements` block and the artifact check after it:
 
 | `mur doctor` shows | It means | What to do |
 |---|---|---|
-| No `✗  <NAME>   unset` line | The name resolves: `mur` finds it in the `credentials:` of `~/.murmur/config.yaml`, the shell, or the workspace `.env` | Report it resolved, naming the credential |
+| `✓  <id>@<version>` and no `✗  <NAME>   unset` line | The name resolves: `mur` finds it in the `credentials:` of `~/.murmur/config.yaml`, the shell, or the workspace `.env` | Report it resolved, naming the credential |
+| An `error[…]` line, and neither a `✓` nor a `missing` line for the artifact | `mur` stopped before checking, for example on a `murmur.yaml` with no `name` or `version`. The missing `unset` line means nothing here | Say it is not checked, and quote the error |
 | `✗  <NAME>   unset   — … (artifacts.<id>.gateway.api_key)` | The name does not resolve yet | Say so, and hand over the same command again. Never ask for the key. The `Fix: export <NAME>` line `mur doctor` prints sets the name for one shell only; hand over MAP's command, not that line |
 | `✗  <id>@<version>   — missing` | The artifact is not installed in this capsule | Run `mur install` in the capsule folder, then `mur doctor` again |
-| `mur install` refuses with `E-REG-018` | The scope is not `murmur` and is not allowed yet | Hand the person `mur config set -g registry.scopes.allow murmur,<scope>`, then `mur install` again once they have run it |
+| `mur install` refuses with `E-REG-018` | The artifact's scope is not allowed yet | Hand the person the `mur config set -g registry.scopes.allow …` command in the error's hint, which keeps the scopes already allowed; never the `'*'` one. With no command in the hint, report the hint. Run `mur install` again once they have run it |
 
 `mur doctor` also reports checks that have nothing to do with this artifact; report only the lines
 about this artifact and its credential. `mur doctor` prints names, never values. `mur run
@@ -274,9 +290,10 @@ Tell me when it is set, and I will check that it resolves.
 Then you wait.
 
 **Step 4.** The person says it is set. Because `ana` is not `murmur`, `mur install` first answers
-`E-REG-018`; you hand over `mur config set -g registry.scopes.allow murmur,ana`, the person runs
-it, and `mur install` succeeds. `mur doctor` now shows no `✗  WEATHER_API_KEY   unset` line, and
-no `missing` line for `ana/tool-weather@1.4.0`. You report:
+`E-REG-018`; you hand over the command in its hint, here
+`mur config set -g registry.scopes.allow murmur,ana`, the person runs it, and `mur install`
+succeeds. `mur doctor` now shows `✓  ana/tool-weather@1.4.0` and no `✗  WEATHER_API_KEY   unset`
+line. You report:
 
 ```markdown
 `WEATHER_API_KEY` resolves: `mur doctor` lists no `WEATHER_API_KEY unset` line, and
