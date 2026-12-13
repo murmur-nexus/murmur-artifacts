@@ -1,5 +1,5 @@
 name: tool-google-calendar
-version: 0.1.0
+version: 0.2.0
 runtime: tool
 implementation: wasm
 description: |
@@ -23,8 +23,14 @@ description: |
   marked truncated and nothing is written to disk. The runtime fences the text as untrusted
   content; the tool passes it through unaltered.
 
-  The operator binds the token on this tool's entry, never in config:, and lists its name
-  under the capsule's top-level control.secrets (which needs an inference: block):
+  The token arrives one of two ways. With Murmur's sign in, the operator runs, once,
+  `mur auth login GOOGLE_CALENDAR_TOKEN --artifact murmur/tool-google-calendar --client-id <client id>`
+  with the client id of their own Google Desktop app client, binds
+  gateway.api_key: ${GOOGLE_CALENDAR_TOKEN} on this tool's entry and lists no control.secrets;
+  the credential gateway then refreshes the token and attaches it.
+
+  With a controller, the operator binds the token on this tool's entry, never in config:, and
+  lists its name under the capsule's top-level control.secrets (which needs an inference: block):
 
       artifacts:
         - name: murmur/tool-google-calendar
@@ -59,6 +65,16 @@ upstream_auth:
 auth:
   requirement: required
   methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: gateway
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      authorize_params: { access_type: offline, prompt: consent }
+      note: Murmur signs in with mur auth login and the operator's own Google client id, and keeps the token fresh.
     - kind: oauth2
       credential: GOOGLE_CALENDAR_TOKEN
       endpoint: https://www.googleapis.com

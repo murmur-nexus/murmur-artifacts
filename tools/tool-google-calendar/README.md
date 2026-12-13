@@ -2,13 +2,13 @@
 
 Read-only Google Calendar access for Murmur capsules: the calendars a token sees, the single
 events of one calendar in a time range ordered by start time, and one event. The OAuth access
-token is supplied by a controller while the capsule runs and attached by the runtime, so the
-tool never holds, reads or refreshes it.
+token is kept fresh by Murmur's own sign in, or supplied by a controller while the capsule runs,
+and attached by the runtime either way, so the tool never holds, reads or refreshes it.
 
-**Credential:** required — an OAuth 2.0 access token in `GOOGLE_CALENDAR_TOKEN` for `https://www.googleapis.com` with the `calendar.readonly` scope, which a controller supplies with `mur control secret` and the credential gateway attaches (declared in `auth:` in `murmur.yaml`). The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
+**Credential:** required — an OAuth 2.0 access token in `GOOGLE_CALENDAR_TOKEN` for `https://www.googleapis.com` with the `calendar.readonly` scope, which the credential gateway attaches (declared in `auth:` in `murmur.yaml`). It arrives one of two ways, and either is enough: Murmur signs in once with `mur auth login` and the gateway keeps the token fresh, or a controller supplies it with `mur control secret`. The runtime never reads the declaration; `mur` v0.15.0 and earlier pack it without checking it, and a later `mur` checks it at build.
 
 ```bash
-mur install -g murmur/tool-google-calendar@0.1.0
+mur install -g murmur/tool-google-calendar@0.2.0
 ```
 
 The agent sends one of three ops:
@@ -26,11 +26,84 @@ content; the tool passes it through unaltered.
 WASM component (`wasm32-wasip2`), exporting `murmur:tool/run`. It needs murmur v0.12.0 or later
 for WIT level 8, the per-entry credential gateway and the control surface's `control.secrets`. It
 was built and run against murmur `main` after v0.15.0 (`0.16.0-dev`), not against a release.
+Murmur's sign in needs a `mur` that accepts a `supplied_by: gateway` method with `authorize_url`
+and `token_url`, and has `mur auth login --artifact`; an older `mur` refuses this manifest at
+build.
 
-## Binding the token
+## Signing in with Murmur
 
-Bind the token's name on the tool's own entry as `gateway.api_key`, and list the same name under
-the capsule's top-level `control.secrets`:
+Murmur signs you in to Google once and its credential gateway keeps the access token fresh from
+then on. No controller is involved. Run, once:
+
+```bash
+mur auth login GOOGLE_CALENDAR_TOKEN --artifact murmur/tool-google-calendar --client-id <client id>
+```
+
+### Getting a client id
+
+The client id is that of your own Google OAuth client, of type Desktop app:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), pick or create a project.
+2. Enable the **Google Calendar API** for it, from **APIs & Services → Library**.
+3. Configure the OAuth consent screen. While its publishing status is Testing, add your own Google
+   account as a test user.
+4. Under **APIs & Services → Credentials**, choose **Create credentials → OAuth client ID**, pick
+   the application type **Desktop app**, and create it.
+5. Copy its client ID. That is `<client id>` in the command above.
+
+Creating the client also gives it a client secret. Google's token endpoint asks a Desktop app
+client for it, so keep it for [the client secret](#the-client-secret) step below.
+
+### What the command writes
+
+`--artifact` reads the sign-in method from the installed artifact's own `murmur.yaml`. When
+`~/.murmur/config.yaml` holds no `oauth.GOOGLE_CALENDAR_TOKEN` entry, the command creates one from
+that declaration and your client id, says what it wrote, and then signs you in:
+
+```yaml
+oauth:
+  GOOGLE_CALENDAR_TOKEN:
+    authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+    token_url: https://oauth2.googleapis.com/token
+    authorize_params: { access_type: offline, prompt: consent }
+    client_id: <client id>
+    scopes: [https://www.googleapis.com/auth/calendar.readonly]
+```
+
+An existing `oauth.GOOGLE_CALENDAR_TOKEN` entry is never overwritten; edit it by hand to change it.
+`access_type: offline` and `prompt: consent` make Google return the refresh token the gateway
+refreshes from.
+
+### The client secret
+
+`mur auth login` takes no client secret on its command line, and the entry it writes holds none.
+The entry names it as a reference, `client_secret: ${NAME}`, and the value lives under
+`credentials:` in the same file, so every value under `oauth:` can be shown without exposing it.
+Store the secret, add the reference to the entry by hand (`mur config set` does not write keys
+under `oauth`), and sign in again:
+
+```bash
+mur config set -g credentials.GOOGLE_CLIENT_SECRET <client secret>
+```
+
+```yaml
+oauth:
+  GOOGLE_CALENDAR_TOKEN:
+    # ...the keys above, plus:
+    client_secret: ${GOOGLE_CLIENT_SECRET}
+```
+
+```bash
+mur auth login GOOGLE_CALENDAR_TOKEN
+```
+
+To sign in only once, write the whole entry, `client_secret` included, before the first
+`mur auth login`; `--artifact` then keeps your entry as it is.
+
+### The capsule entry
+
+Bind the token's name on the tool's own entry as `gateway.api_key`, and list nothing under
+`control.secrets`:
 
 ```yaml
 name: calendar-agent
@@ -44,7 +117,61 @@ artifacts:
       endpoint: https://api.anthropic.com
       api_key: ${ANTHROPIC_API_KEY}
   - name: murmur/tool-google-calendar
-    version: 0.1.0
+    version: 0.2.0
+    runtime: tool
+    gateway:
+      endpoint: https://www.googleapis.com
+      api_key: ${GOOGLE_CALENDAR_TOKEN}
+    capabilities:
+      network:
+        allow: []
+    config:
+      config_version: 1
+      max_results: { default: 10, max: 25 }
+      calendar_ids: [primary]
+      include_descriptions: false
+      include_attendees: false
+
+inference:
+  transport: http
+  model: claude-sonnet-5-5
+  driver:
+    artifact: murmur/driver-anthropic
+```
+
+With an `oauth.GOOGLE_CALENDAR_TOKEN` entry and the name absent from `control.secrets`, the gateway
+uses the signed-in token for `${GOOGLE_CALENDAR_TOKEN}`. It refreshes the access token before it
+expires and once after a `401`. A name listed in `control.secrets` is never read from the config,
+so listing it here would switch the entry to the controller path below.
+
+The tool's error messages describe the controller path. When one says a controller must supply a
+fresh token with `mur control secret`, check the sign in instead, and sign in again if it has
+lapsed:
+
+```bash
+mur auth status GOOGLE_CALENDAR_TOKEN
+mur auth login GOOGLE_CALENDAR_TOKEN
+```
+
+## Alternative: a controller supplies the token
+
+A controller such as Nexus can sign the user in and supply the token instead. Bind the token's
+name on the tool's own entry as `gateway.api_key`, and list the same name under the capsule's
+top-level `control.secrets`:
+
+```yaml
+name: calendar-agent
+version: 0.1.0
+
+artifacts:
+  - name: murmur/driver-anthropic
+    version: "0.24.0"
+    runtime: driver
+    gateway:
+      endpoint: https://api.anthropic.com
+      api_key: ${ANTHROPIC_API_KEY}
+  - name: murmur/tool-google-calendar
+    version: 0.2.0
     runtime: tool
     gateway:
       endpoint: https://www.googleapis.com
@@ -112,27 +239,44 @@ auth:
       endpoint: https://www.googleapis.com
       scopes: [https://www.googleapis.com/auth/calendar.readonly]
       expires: true
+      supplied_by: gateway
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      authorize_params: { access_type: offline, prompt: consent }
+      note: Murmur signs in with mur auth login and the operator's own Google client id, and keeps the token fresh.
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
       supplied_by: controller
       note: A controller such as Nexus signs in, refreshes and supplies the token.
 ```
 
+The first method is Murmur's sign in, which `mur auth login --artifact` reads; the second is the
+controller path. Neither holds a client id or secret: those are the operator's, in their own
+`~/.murmur/config.yaml`.
+
 The runtime gives the tool one address, `MURMUR_GATEWAY_ENDPOINT`, and that variable carries no
-token. The tool sends a plain-HTTP GET to that address. The runtime reads the token the controller
-supplied on every request, attaches exactly one `Authorization` header rendered from it, and
+token. The tool sends a plain-HTTP GET to that address. On every request the runtime reads the
+token, the one the gateway refreshed from the sign in or the one the controller supplied, attaches exactly one `Authorization` header rendered from it, and
 forwards the request over TLS to `gateway.endpoint`. If Google answers `401`, the runtime re-reads
 the secret and resends once when its value has changed. The token never reaches the trace, disk,
 stderr or the tool's environment.
 
 ## Limits
 
-1. A control secret cannot be passed on to a sub capsule, so the capsule that holds this tool must
+1. With a controller, a control secret cannot be passed on to a sub capsule, so the capsule that holds this tool must
    be the one the controller supplies the token to.
-2. The tool never refreshes the token. When it expires, every call returns `upstream_unauthorized`
-   until the controller supplies a new one. Before the first supply, every call returns
+2. The tool never refreshes the token. With a controller, when it expires every call returns
+   `upstream_unauthorized` until the controller supplies a new one. Before the first supply, every call returns
    `transport_error` with the runtime's message naming the credential that has not been injected,
    and nothing is sent.
 3. `list_calendars` reads one page of 250 calendars. Calendars past it are not shown, whether or
    not `calendar_ids` lists them.
+4. Google issues refresh tokens that expire after 7 days to a client whose consent screen is left
+   in Testing. With Murmur's sign in, run `mur auth login GOOGLE_CALENDAR_TOKEN` again when that
+   happens, or publish the consent screen.
 
 ## Network
 
