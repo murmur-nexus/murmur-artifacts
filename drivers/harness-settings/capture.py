@@ -16,8 +16,12 @@ Three keys appear only on the cases that use them: "files", "home_from" and "moc
 setup the case needed beyond argv and env; and "stdout", only on a `models` listing case.
 
 A field a request body did not carry is written as the string "absent". The run root and the mock
-port are replaced in argv and stderr by "<run>" and "<port>", so two runs of the same case compare
-equal on everything but what the README names as volatile.
+port are replaced in argv, env and stderr by "<run>" and "<port>", so two runs of the same case
+compare equal on everything but what the README names as volatile.
+
+An inference request whose logged body is not a JSON object (a zstd body the mock could not
+decompress, or any other undecodable body) is an error: capture.py exits 1 rather than write a
+capture whose fields would all read "absent".
 """
 import json
 import os
@@ -41,19 +45,23 @@ def normalise(text, run_root, port):
     return text.replace(run_root, "<run>").replace(f"127.0.0.1:{port}", "127.0.0.1:<port>")
 
 
+class UnreadableBody(Exception):
+    pass
+
+
 def request_summary(entry):
     if entry.get("method") != "POST":
         return None
     path = entry.get("path", "").split("?")[0]
-    body = entry.get("body")
-    if not isinstance(body, dict):
-        body = {}
     if path.endswith("/messages"):
         fields = ANTHROPIC_FIELDS
     elif path.endswith("/responses"):
         fields = RESPONSES_FIELDS
     else:
         return None
+    body = entry.get("body")
+    if not isinstance(body, dict):
+        raise UnreadableBody(f"{path}: body is not a JSON object: {str(body)[:80]!r}")
     out = {"path": path}
     for field in fields:
         out[field] = body[field] if field in body else ABSENT
@@ -66,7 +74,7 @@ def main():
     env = {}
     for pair in read_nul(os.path.join(case_dir, "env")):
         name, _, value = pair.partition("=")
-        env[name] = value
+        env[name] = normalise(value, run_root, port)
     stderr_first_line = None
     stderr_path = os.path.join(case_dir, "stderr")
     if os.path.exists(stderr_path):
@@ -81,7 +89,10 @@ def main():
         if not name.endswith(".json"):
             continue
         with open(os.path.join(log_dir, name)) as f:
-            summary = request_summary(json.load(f))
+            try:
+                summary = request_summary(json.load(f))
+            except UnreadableBody as err:
+                sys.exit(f"capture.py: {case}: {name}: {err}")
         if summary is not None:
             requests.append(summary)
     capture = {

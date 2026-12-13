@@ -1,0 +1,53 @@
+{
+  "cli": "codex",
+  "version": "0.177.1",
+  "case": "subagent-effort-low",
+  "argv": [
+    "exec",
+    "--json",
+    "--skip-git-repo-check",
+    "--ignore-user-config",
+    "--strict-config",
+    "-s",
+    "read-only",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "web_search=\"disabled\"",
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    "check_for_update_on_startup=false",
+    "-c",
+    "model_provider=mock",
+    "-c",
+    "model_providers.mock.name=mock",
+    "-c",
+    "model_providers.mock.base_url=http://127.0.0.1:<port>/v1",
+    "-c",
+    "model_providers.mock.wire_api=responses",
+    "-c",
+    "model_providers.mock.env_key=MOCK_KEY",
+    "-m",
+    "gpt-5.4",
+    "-c",
+    "agents.default_subagent_reasoning_effort=\"low\"",
+    "-"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/responses",
+      "model": "gpt-5.4",
+      "max_output_tokens": "absent",
+      "reasoning": {
+        "summary": "auto"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  ]
+}

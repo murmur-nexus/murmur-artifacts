@@ -101,6 +101,10 @@ CASE_FILES=()
 CASE_HOME_FROM=""
 reset_case() { CASE_MODELS=""; CASE_FILES=(); CASE_HOME_FROM=""; }
 
+# Every case PROBE_CASES skips is remembered, so a selected case whose CASE_HOME_FROM names it can
+# run it first. Keyed by "<cli>/<case>"; each value is a `declare`-able snapshot of the call.
+declare -A SKIPPED=()
+
 # run_case <cli> <case> [NAME=value ...] -- [arg ...]
 # Runs one case and writes its capture. In args, @PORT@ is the mock's port and @DIR@ the case dir.
 run_case() {
@@ -108,8 +112,15 @@ run_case() {
   local env_pairs=() args=()
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do env_pairs+=("$1"); shift; done
   [ $# -gt 0 ] && shift
-  if [ -n "${PROBE_CASES:-}" ] && ! [[ "$case_name" =~ $PROBE_CASES ]]; then reset_case; return 0; fi
+  if [ -z "${FORCE_CASE:-}" ] && [ -n "${PROBE_CASES:-}" ] && ! [[ "$case_name" =~ $PROBE_CASES ]]; then
+    SKIPPED["$cli/$case_name"]="$(declare -p CASE_MODELS CASE_FILES CASE_HOME_FROM); RERUN=($(printf '%q ' "${env_pairs[@]}" -- "$@"))"
+    reset_case
+    return 0
+  fi
   local dir="$RUN/$cli/$case_name"
+  if [ -n "$CASE_HOME_FROM" ] && [ ! -d "$RUN/$cli/$CASE_HOME_FROM/home" ] && [ -n "${SKIPPED[$cli/$CASE_HOME_FROM]:-}" ]; then
+    rerun_skipped "$cli" "$CASE_HOME_FROM" "$case_name" || return
+  fi
   mkdir -p "$dir/work"
   if [ -n "$CASE_HOME_FROM" ]; then
     [ -d "$RUN/$cli/$CASE_HOME_FROM/home" ] || die "$case_name: no HOME from case $CASE_HOME_FROM"
@@ -129,6 +140,8 @@ run_case() {
   start_mock "$dir" "$CASE_MODELS"
   local a
   for a in "$@"; do a=${a//@PORT@/$PORT}; args+=("${a//@DIR@/$dir}"); done
+  local i
+  for i in "${!env_pairs[@]}"; do env_pairs[i]=${env_pairs[i]//@DIR@/$dir}; done
 
   local bin version base_env=()
   case "$cli" in
@@ -163,6 +176,18 @@ run_case() {
     "$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["requests"]))' "$out")"
 }
 
+# rerun_skipped <cli> <case> <needed by>: runs a case PROBE_CASES skipped, with the setup it had,
+# because <needed by> starts from its HOME. Its capture is written like any other.
+rerun_skipped() {
+  local cli=$1 name=$2 needed_by=$3
+  local RERUN=()
+  # The snapshot's `declare` statements make CASE_MODELS, CASE_FILES and CASE_HOME_FROM local here,
+  # so the replayed case sees its own setup and the caller's setup is left as it was.
+  eval "${SKIPPED[$cli/$name]}"
+  echo "probe.sh: running $name first: $needed_by starts from its HOME"
+  FORCE_CASE=1 run_case "$cli" "$name" "${RERUN[@]}"
+}
+
 # ── claude ────────────────────────────────────────────────────────────────────────────────────
 CLAUDE_BASE=(--print --setting-sources "" --tools "")
 CLAUDE_MODELS=(
@@ -185,7 +210,7 @@ claude_case() { # claude_case <case> <model or ""> [NAME=value ...] -- [arg ...]
 }
 
 probe_claude() {
-  local m tag e
+  local m tag e t
   for m in "${CLAUDE_MODELS[@]}" "${CLAUDE_UNLISTED[@]}" ""; do
     if [ -n "$m" ]; then tag=${m#claude-}; else tag=no-model; fi
     claude_case "base-$tag" "$m" --
@@ -199,6 +224,12 @@ probe_claude() {
     claude_case "max-thinking-tokens-8000-$tag" "$m" MAX_THINKING_TOKENS=8000 --
     claude_case "disable-thinking-$tag" "$m" CLAUDE_CODE_DISABLE_THINKING=1 --
     claude_case "disable-adaptive-thinking-$tag" "$m" CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING=1 --
+    # --thinking and --max-thinking-tokens are hidden from `claude --help`.
+    for t in disabled enabled adaptive; do
+      claude_case "thinking-$t-$tag" "$m" -- --thinking "$t"
+    done
+    claude_case "max-thinking-tokens-flag-0-$tag" "$m" -- --max-thinking-tokens 0
+    claude_case "max-thinking-tokens-flag-8000-$tag" "$m" -- --max-thinking-tokens 8000
   done
 
   # Effort words outside the five `claude --help` names, and an unknown one.
@@ -211,6 +242,7 @@ probe_claude() {
   claude_case "settings-effort-low-opus-5-5" "$o" -- --settings '{"effortLevel":"low"}'
   claude_case "effort-ultracode-sonnet-4-6" claude-sonnet-4-6 -- --effort ultracode
   claude_case "effort-ultracode-haiku-4-5" claude-haiku-4-5 -- --effort ultracode
+  claude_case "thinking-bogus-opus-5-5" "$o" -- --thinking bogus
 
   # Aliases: does claude rewrite the id?
   for m in opus sonnet haiku fable; do
@@ -229,7 +261,15 @@ probe_claude() {
     claude_case "max-effort-level-low-flag-high-$tag" "$m" -- --settings '{"maxEffortLevel":"low"}' --effort high
     claude_case "extra-body-thinking-disabled-$tag" "$m" 'CLAUDE_CODE_EXTRA_BODY={"thinking":{"type":"disabled"}}' --
     claude_case "extra-body-effort-low-$tag" "$m" 'CLAUDE_CODE_EXTRA_BODY={"output_config":{"effort":"low"}}' --
+    claude_case "thinking-resumption-$tag" "$m" CLAUDE_CODE_THINKING_RESUMPTION=1 --
+    claude_case "thinking-display-updates-$tag" "$m" CLAUDE_CODE_THINKING_DISPLAY_UPDATES=1 --
+    claude_case "disable-replayed-thinking-probe-$tag" "$m" CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1 --
+    claude_case "model-capabilities-1-$tag" "$m" CLAUDE_CODE_MODEL_CAPABILITIES=1 --
+    for t in summarized omitted highlights; do
+      claude_case "thinking-display-$t-$tag" "$m" -- --thinking-display "$t"
+    done
   done
+  claude_case "thinking-display-bogus-opus-5-5" "$o" -- --thinking-display bogus
 
   # Precedence: two settings with different values.
   claude_case "flag-low-env-high" "$o" CLAUDE_CODE_EFFORT_LEVEL=high -- --effort low
@@ -247,6 +287,26 @@ probe_claude() {
   claude_case "disable-thinking-always-thinking-true-sonnet-5" "$s" CLAUDE_CODE_DISABLE_THINKING=1 -- --settings '{"alwaysThinkingEnabled":true}'
   claude_case "disable-thinking-mtt-8000-sonnet-5" "$s" CLAUDE_CODE_DISABLE_THINKING=1 MAX_THINKING_TOKENS=8000 --
   claude_case "flag-low-always-thinking-false-mtt-0-sonnet-5" "$s" MAX_THINKING_TOKENS=0 -- --effort low --settings '{"alwaysThinkingEnabled":false}'
+  # --thinking and --max-thinking-tokens against every other thinking setting.
+  claude_case "thinking-enabled-mtt-0-sonnet-5" "$s" MAX_THINKING_TOKENS=0 -- --thinking enabled
+  claude_case "thinking-disabled-mtt-8000-sonnet-5" "$s" MAX_THINKING_TOKENS=8000 -- --thinking disabled
+  claude_case "thinking-enabled-always-thinking-false-sonnet-5" "$s" -- --thinking enabled --settings '{"alwaysThinkingEnabled":false}'
+  claude_case "thinking-disabled-always-thinking-true-sonnet-5" "$s" -- --thinking disabled --settings '{"alwaysThinkingEnabled":true}'
+  claude_case "thinking-enabled-disable-thinking-sonnet-5" "$s" CLAUDE_CODE_DISABLE_THINKING=1 -- --thinking enabled
+  claude_case "thinking-disabled-disable-thinking-sonnet-5" "$s" CLAUDE_CODE_DISABLE_THINKING=1 -- --thinking disabled
+  claude_case "thinking-enabled-disable-thinking-0-sonnet-5" "$s" CLAUDE_CODE_DISABLE_THINKING=0 -- --thinking enabled
+  claude_case "thinking-enabled-extra-body-disabled-sonnet-5" "$s" 'CLAUDE_CODE_EXTRA_BODY={"thinking":{"type":"disabled"}}' -- --thinking enabled
+  claude_case "thinking-disabled-extra-body-adaptive-sonnet-5" "$s" 'CLAUDE_CODE_EXTRA_BODY={"thinking":{"type":"adaptive"}}' -- --thinking disabled
+  claude_case "thinking-disabled-extra-body-empty-object-sonnet-5" "$s" 'CLAUDE_CODE_EXTRA_BODY={}' -- --thinking disabled
+  claude_case "thinking-disabled-mtt-flag-8000-sonnet-5" "$s" -- --thinking disabled --max-thinking-tokens 8000
+  claude_case "thinking-enabled-mtt-flag-0-sonnet-5" "$s" -- --thinking enabled --max-thinking-tokens 0
+  claude_case "mtt-flag-0-mtt-8000-sonnet-5" "$s" MAX_THINKING_TOKENS=8000 -- --max-thinking-tokens 0
+  claude_case "mtt-flag-8000-mtt-0-sonnet-5" "$s" MAX_THINKING_TOKENS=0 -- --max-thinking-tokens 8000
+  claude_case "mtt-flag-0-always-thinking-true-sonnet-5" "$s" -- --max-thinking-tokens 0 --settings '{"alwaysThinkingEnabled":true}'
+  claude_case "mtt-flag-8000-always-thinking-false-sonnet-5" "$s" -- --max-thinking-tokens 8000 --settings '{"alwaysThinkingEnabled":false}'
+  claude_case "thinking-disabled-effort-low-sonnet-5" "$s" -- --thinking disabled --effort low
+  claude_case "thinking-enabled-mtt-8000-haiku-4-5" claude-haiku-4-5 MAX_THINKING_TOKENS=8000 -- --thinking enabled
+  claude_case "thinking-disabled-mtt-0-opus-5-5" "$o" MAX_THINKING_TOKENS=0 -- --thinking disabled
 
   # Values a driver could set in its own environment to neutralise one a capsule allows.
   claude_case "flag-low-env-empty" "$o" CLAUDE_CODE_EFFORT_LEVEL= -- --effort low
@@ -301,12 +361,17 @@ probe_codex() {
   codex_case "show-raw-agent-reasoning-true" "$m" -- -c show_raw_agent_reasoning=true
   codex_case "plan-mode-effort-low" "$m" -- -c 'plan_mode_reasoning_effort="low"'
   codex_case "summary-format-experimental" "$m" -- -c 'model_reasoning_summary_format="experimental"'
+  codex_case "subagent-effort-low" "$m" -- -c 'agents.default_subagent_reasoning_effort="low"'
+  codex_case "concurrent-reasoning-summaries-true" "$m" -- -c features.concurrent_reasoning_summaries=true
+  codex_case "multi-agent-effort-low" "$m" -- -c 'multi_agent_reasoning_effort="low"'
   # Models whose built-in family entry differs from the mock-served default.
   codex_case "base-gpt-5.6-luna" gpt-5.6-luna --
   codex_case "base-gpt-4.1" gpt-4.1 --
-  codex_case "effort-high-gpt-4.1" gpt-4.1 -- -c 'model_reasoning_effort="high"'
   codex_case "base-unknown-model" mock-model --
-  codex_case "effort-high-unknown-model" mock-model -- -c 'model_reasoning_effort="high"'
+  for e in "${CODEX_EFFORTS[@]}" bogus; do
+    codex_case "effort-$e-gpt-4.1" gpt-4.1 -- -c "model_reasoning_effort=\"$e\""
+    codex_case "effort-$e-unknown-model" mock-model -- -c "model_reasoning_effort=\"$e\""
+  done
   # Models in codex's bundled catalog, each with its own effort list and defaults.
   local cm
   for cm in gpt-5.6-luna gpt-5.5 gpt-6.2-sol; do
@@ -366,7 +431,7 @@ probe_grok() {
   run_case grok models --  models
   CASE_MODELS=grok-mock-1
   run_case grok models-mock-list -- models
-  local m tag e
+  local m tag e t
   for m in grok-4.6 grok-4.5 ""; do
     if [ -n "$m" ]; then tag=g${m#grok-}; tag=${tag//./}; else tag=no-model; fi
     grok_case "base-$tag" "$m" --
@@ -422,6 +487,45 @@ reasoning_effort = "low"
   grok_case "show-thinking-blocks-g46" "$g" GROK_SHOW_THINKING_BLOCKS=1 --
   grok_case "long-reasoning-reminder-off-g46" "$g" GROK_LONG_REASONING_REMINDER=0 --
   grok_case "env-reasoning-effort-low-g46" "$g" GROK_REASONING_EFFORT=low GROK_EFFORT=low --
+  grok_case "include-partial-messages-g46" "$g" -- --include-partial-messages
+
+  # The per-model keys of `[model.<id>]` that reach reasoning, in config.toml and in GROK_CONFIG.
+  local sum
+  for sum in none auto detailed; do
+    CASE_FILES=(".grok/config.toml=[model.\"grok-4.6\"]
+reasoning_summary = \"$sum\"
+")
+    grok_case "config-toml-summary-$sum-g46" "$g" --
+  done
+  grok_case "grok-config-summary-none-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"reasoning_summary":"none"}}}' --
+  local nosup='.grok/config.toml=[model."grok-4.6"]
+supports_reasoning_effort = false
+'
+  CASE_FILES=("$nosup")
+  grok_case "config-toml-no-effort-g46" "$g" --
+  CASE_FILES=("$nosup")
+  grok_case "config-toml-no-effort-flag-low-g46" "$g" -- --reasoning-effort low
+  grok_case "grok-config-no-effort-flag-low-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"supports_reasoning_effort":false}}}' -- --reasoning-effort low
+  # Can the driver undo an operator's file from its own environment?
+  CASE_FILES=("$nosup")
+  grok_case "config-toml-no-effort-grok-config-yes-flag-low-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"supports_reasoning_effort":true}}}' -- --reasoning-effort low
+  CASE_FILES=("$nosup" '.overlay/overlay.toml=[model."grok-4.6"]
+supports_reasoning_effort = true
+')
+  grok_case "config-toml-no-effort-config-path-yes-flag-low-g46" "$g" GROK_CONFIG_PATH=@DIR@/home/.overlay/overlay.toml -- --reasoning-effort low
+  CASE_FILES=("$nosup")
+  grok_case "config-toml-no-effort-grok-home-elsewhere-flag-low-g46" "$g" GROK_HOME=@DIR@/home/.grok-driver -- --reasoning-effort low
+  local menu='.grok/config.toml=[model."grok-4.6"]
+reasoning_efforts = [{ value = "none" }, { value = "low", default = true }]
+'
+  CASE_FILES=("$menu")
+  grok_case "config-toml-menu-base-g46" "$g" --
+  local e2
+  for e2 in none low high; do
+    CASE_FILES=("$menu")
+    grok_case "config-toml-menu-flag-$e2-g46" "$g" -- --reasoning-effort "$e2"
+  done
+  grok_case "grok-config-menu-flag-none-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"reasoning_efforts":[{"value":"none"},{"value":"low","default":true}]}}}' -- --reasoning-effort none
 }
 
 selected claude && probe_claude
