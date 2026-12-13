@@ -1,8 +1,8 @@
 ---
 name: skill-create-manifest
-description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), worked examples, least-privilege guidance and the catalog of the artifacts Murmur publishes with what each entry needs. Use when creating or editing a murmur.yaml, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
+description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.22.0"
+  version: "0.23.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -113,6 +113,109 @@ prompt, and not offered as a tool. No other skill content enters the system prom
 
 ---
 
+## 2a. Auth Block — How an Artifact Authenticates
+
+A tool, driver or hook manifest declares the credential the artifact needs in a top-level `auth:`
+block. `mur build` checks the block and packs it into the `.mur.zip`, where `mur install`, a person
+or an agent reads what to supply. The runtime never reads it.
+
+- Write `auth:` whenever the manifest has `upstream_auth:`.
+- When the artifact needs no credential, write `auth: { requirement: none }`. Never leave the block
+  out because the answer is none: a manifest without `auth:` has declared nothing, and a reader
+  cannot tell it from one that needs a key.
+- A skill has no `murmur.yaml`, so it has no `auth:`. A capsule manifest never carries `auth:`: it
+  binds the credential on the artifact's `artifacts:` entry with `gateway:` (§7).
+
+| Field | Rule |
+|---|---|
+| `requirement` | `required`; `optional`, for an artifact that works without a credential and does more with one; or `none`. Under `none` the block has no `methods` key, not even `methods: []` |
+| `methods` | Under `required` or `optional`, a non-empty list. Any one method satisfies the requirement |
+| `kind` | `api_key`, a static key; `oauth2`, an OAuth 2.0 access token; `env_token`, a token the artifact reads from its own environment. `api_key` and `oauth2` need `upstream_auth:` beside `auth:`; `env_token` does not |
+| `credential` | The name of the variable that holds the credential, never the credential itself: upper case, digits and `_`, starting with a letter (`^[A-Z][A-Z0-9_]*$`). Required on `api_key` and `oauth2` |
+| `endpoint` | The upstream the credential is for, as an `https://` URL (`http://` only to `127.0.0.1`, `[::1]` or `localhost`), with no user info, query or fragment |
+| `scopes` | `oauth2` only. The list of scopes the token must grant |
+| `expires` | `oauth2` only. `true` when the token expires and has to be replaced while the capsule runs |
+| `supplied_by` | `oauth2` only. Who supplies the token: `controller` or `gateway` |
+
+A method may also carry a `note` of at most 200 characters; any other key is refused.
+
+`upstream_auth:` sits beside `auth:` and says how the key is attached: a `header` and a `value`
+template holding `{key}`, such as `Authorization` and `"Bearer {key}"`. See
+[`upstream_auth:`](https://docs.murmur.nexus/reference/manifest/#upstream-auth).
+
+Each block below goes in the artifact's own `murmur.yaml`, after `name`, `version` and `runtime`
+(and, for a tool, `implementation: wasm` and `requires_files:`, a list naming its `.wasm` file, such
+as `[tool.wasm]`).
+
+An API key:
+
+```yaml
+upstream_auth:
+  header: Authorization
+  value: "Bearer {key}"
+auth:
+  requirement: required
+  methods:
+    - kind: api_key
+      credential: TAVILY_API_KEY
+      endpoint: https://api.tavily.com
+```
+
+An OAuth token a controller supplies while the capsule runs:
+
+```yaml
+upstream_auth:
+  header: Authorization
+  value: "Bearer {key}"
+auth:
+  requirement: required
+  methods:
+    - kind: oauth2
+      credential: GOOGLE_CALENDAR_TOKEN
+      endpoint: https://www.googleapis.com
+      scopes: [https://www.googleapis.com/auth/calendar.readonly]
+      expires: true
+      supplied_by: controller
+```
+
+No credential:
+
+```yaml
+auth:
+  requirement: none
+```
+
+`mur build` checks the block and its pairing with `upstream_auth:`. A correct block adds nothing to
+the build's output:
+
+| Code | When | Fix |
+|---|---|---|
+| [`E-BLD-010`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-010) | The block is malformed; the message names the field. Nothing is written | Correct the named field |
+| [`E-BLD-011`](https://docs.murmur.nexus/reference/diagnostics/#e-bld-011) | An `api_key` or `oauth2` method under `required` or `optional`, and no `upstream_auth:`. Nothing is written | Add `upstream_auth:`, or use `kind: env_token` if the artifact reads the token from its own environment |
+| [`W-BLD-004`](https://docs.murmur.nexus/reference/diagnostics/#w-bld-004) | `upstream_auth:` and no `auth:`. The build completes | Add the `auth:` block |
+
+These checks are in a `mur` built from murmur commit `6fed06fa` or later. An older `mur` builds
+every one of these cases without a word, so a clean build with it proves nothing about the block.
+`mur install` prints the declared credential from commit `6f881a1b` on.
+
+**Never handle the credential itself.** Do not ask the person for a key or token, and never write
+one into any file: not the manifest, a config file, a task or a chat log. The block names a
+variable; the person stores the value themselves. Tell them the exact command, with `<key>` left
+for them to fill in:
+
+```bash
+mur config set -g credentials.TAVILY_API_KEY <key>
+```
+
+A token a controller supplies (`supplied_by: controller`) is not stored that way: the controller
+hands it to the running capsule with `mur control secret <NAME>`, and the capsule's manifest lists
+the name in its top-level `control.secrets`.
+
+The full field list, and what the operator of a capsule writes for each case, are in
+[How to declare how an artifact authenticates](https://docs.murmur.nexus/how-to/declare-artifact-auth/).
+
+---
+
 ## 3. Artifacts Block
 
 Declares the dependencies a capsule needs. Each entry names an artifact by its full name, gives
@@ -146,7 +249,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: skill
 ```
 
@@ -154,7 +257,7 @@ artifacts:
 
 | Scope | Artifacts | Example |
 |---|---|---|
-| `murmur` | The artifacts Murmur publishes (§10), from `murmur-nexus/murmur-artifacts` | `murmur/tool-read` |
+| `murmur` | The artifacts Murmur publishes, from `murmur-nexus/murmur-artifacts`; MAP lists them (§10) | `murmur/tool-read` |
 | `local` | An artifact installed from a `.mur.zip` file (`mur install ./x.mur.zip`) or by `mur publish` | `local/my-tool` |
 
 A bare name such as `tool-read` is refused with `E-MAN-003`, with a hint naming the scoped
@@ -455,10 +558,10 @@ inference:
 
 `driver-openai` accepts only the OpenAI models its README lists, and refuses any other id,
 including an OpenAI-compatible provider's. For Z.ai's GLM, use `murmur/driver-zai` with
-`gateway.endpoint: https://api.z.ai/api/paas/v4` and `inference.model: glm-5.3`; see its row in
-§10. For GLM 5.3 on Baseten's Model APIs, use `murmur/driver-baseten` with
-`gateway.endpoint: https://inference.baseten.co/v1` and `inference.model: zai-org/GLM-5.3`; see its
-row in §10.
+`gateway.endpoint: https://api.z.ai/api/paas/v4` and `inference.model: glm-5.3`. For GLM 5.3 on
+Baseten's Model APIs, use `murmur/driver-baseten` with
+`gateway.endpoint: https://inference.baseten.co/v1` and `inference.model: zai-org/GLM-5.3`. Each
+driver's `driver.config` keys are in its row in §10.
 
 ---
 
@@ -681,9 +784,12 @@ capsule needs to spawn. An empty list or absent block means no spawning is allow
 - `queue`: persistent agent that accepts tasks from an orchestrator. Requires `after_task: sleep`.
   Do not use `queue` for one-shot tasks — the capsule will not exit and will block the caller.
 
-**Use `${ENV_VAR}` references for all secrets.**
-Never write an API key literal in a manifest. Use `gateway.api_key: ${ANTHROPIC_API_KEY}` on the
-driver's entry and inject the value via the environment. A manifest with a literal secret will trigger a build warning.
+**Use `${NAME}` references for all secrets, and never handle the value (§2a).**
+Never write a key literal in a manifest, a config file, a task or a chat log, and never ask the
+person for one. Use `gateway.api_key: ${ANTHROPIC_API_KEY}` on the driver's entry; the person
+stores the value themselves with
+`mur config set -g credentials.<NAME> <key>`.
+A manifest with a literal secret will trigger a build warning.
 
 **Omit optional blocks entirely when not needed.**
 `capabilities`, `context`, `lifecycle`, and `observability` are all optional. Omit any block
@@ -691,46 +797,54 @@ whose defaults are acceptable — fewer declared capabilities is always safer.
 
 ---
 
-## 10. Murmur Artifact Catalog
+## 10. Finding Murmur Artifacts
 
-Use this table when selecting artifacts by name. Each installs as `murmur/<name>`, which is the
-name its `artifacts:` entry uses. For live discovery, use `mur search <keyword>`.
+MAP, the Murmur Artifact Proxy, lists every published artifact in one index,
+`https://map.murmur.nexus/facts.json`, generated nightly from the artifact sources. Each entry has
+the artifact's scope, name, kind, a one-sentence description, its latest version and earlier
+versions, and the `auth` block it declares (§2a) with `snippets`: for each method, the `artifacts:`
+entry with its `gateway:`, and the commands that set the credential. Its `grants` lists what the
+artifact's own manifest says a capsule must grant. Read it instead of any list written down
+elsewhere, which goes stale. `https://map.murmur.nexus/llms.txt` is MAP's guide for agents, and
+`mur search <keyword>` searches the same index; a `mur` built from murmur commit `8c187532` or
+later also shows each artifact's requirement in an `AUTH` column.
 
-| Artifact | Runtime | Description |
-|---|---|---|
-| `murmur/driver-anthropic` | driver | Anthropic Messages API inference driver. Use with `gateway.endpoint: https://api.anthropic.com` |
-| `murmur/driver-baseten` | driver | Baseten Model APIs inference driver: `zai-org/GLM-5.3` only, on the Chat Completions surface, with a `reasoning_effort` config key; its reasoning goes back to Baseten on every later turn, and a task's turns share one `x-session-affinity`. Use with `gateway.endpoint: https://inference.baseten.co/v1` |
-| `murmur/driver-claude-code` | driver | Process driver for the `claude` CLI (Claude Code). The harness authenticates itself, so a turn spends a Claude subscription rather than an API key; the driver holds no credential and is granted nothing. Use with `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`. |
-| `murmur/driver-deepseek` | driver | DeepSeek inference driver: `deepseek-flash` and `deepseek-v4-pro`, with thinking mode; any other model is refused. Use with `gateway.endpoint` set to DeepSeek's API base URL; it appends `/chat/completions`. |
-| `murmur/driver-moonshotai` | driver | Moonshot AI inference driver: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` and `kimi-k3` with a `reasoning_effort` config key, and `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` and `kimi-k2.6` (Moonshot retires K2 by the end of December 2026), on the Chat Completions surface; `kimi-k2.6` takes a `thinking` config key, and every model takes `response_format`. Use with `gateway.endpoint: https://api.moonshot.ai/v1` |
-| `murmur/driver-openai` | driver | OpenAI inference driver: sends each OpenAI model its README lists to the Responses or Chat Completions endpoint that model's page lists, and refuses any other model, an OpenAI-compatible provider's included. Use with `gateway.endpoint: https://api.openai.com/v1` |
-| `murmur/driver-zai` | driver | Z.ai inference driver: `glm-5.3` only, on the Chat Completions surface, with `reasoning_effort` and `thinking` config keys; its reasoning goes back to Z.ai on every later turn. Use with `gateway.endpoint: https://api.z.ai/api/paas/v4` |
-| `murmur/hook-compact` | hook | Context compaction hook. Fires when token usage crosses the compaction threshold; replaces conversation history with a summary. Declared as a `runtime: hook` entry; it binds `on-compaction`. |
-| `murmur/hook-debug` | hook | Debug event logger. Writes every lifecycle event (session start, inference, tool call, shell, session end) to `hooks/hook-debug.jsonl` in the session records directory. Needs `filesystem.records: true`. |
-| `murmur/hook-diff-summary` | hook | Edit summary. Snapshots each file `murmur/tool-write` and `murmur/tool-edit` write and emits a unified-diff summary at end of turn. Needs `filesystem.scope: "."`. Pairs with `murmur/tool-write` and `murmur/tool-edit` 0.1.0 or later. |
-| `murmur/hook-eval` | hook | Evaluation scorer. Runs configured scorers (exit_ok, max_turns, tool_sequence, llm_judge) and writes results to `hooks/eval.jsonl` in the session records directory, where `mur eval` reads them. Needs `filesystem.records: true`. |
-| `murmur/hook-grafana` | hook | OTel span emitter. Sends structured telemetry to Grafana Tempo. Requires `observability.otel_endpoint` in the capsule manifest. |
-| `murmur/hook-memory` | hook | Conversation memory. At `on-task-start`, seeds the task with a budget-bounded slice of the earlier conversation. Needs `conversation.read: true` and a context window: `context.max_tokens`, or the driver's `models:` entry for the model. `task_io.read: true` is optional and selects by relevance instead of recency. |
-| `murmur/hook-regression-verifier` | hook | Regression gate. Reopens a task whose edits broke previously-passing tests, judged from the test runs it sees in `on-shell` (`pytest`, `cargo test`, `go test`, jest). Appends each verdict to `hooks/regression-verifier.jsonl` in the session records directory. Needs `filesystem.records: true`. The reopen budget is `lifecycle.max_task_reopens`. |
-| `murmur/hook-shell-desc` | hook | Shell tool descriptions. At staging (`on-stage`), returns a tool manifest for each of `cargo`, `curl`, `find`, `git`, `grep`, `jq`, `node`, `python3` and `rustc`, stating what it takes and returns; shell interpreters keep the runtime's own description. Needs no `capabilities:` block. |
-| `murmur/tool-code-coverage` | tool | WASM component. Spectrum-based fault localization (Ochiai, Tarantula) over a Rust repository already indexed by `murmur/tool-code-graph`, from per-test LCOV reports the agent produced; writes suspicion scores onto the code-graph database. Never runs tests or coverage itself. `repo_path` and `coverage_dir` are relative to the work folder, or absolute inside a host folder the session opened (read-write for `repo_path`). |
-| `murmur/tool-code-graph` | tool | WASM component. Indexes a Rust and/or Python repository into a SQLite symbol and call graph at `<repo_path>/.murmur/code-graph.db`, and answers `find_symbol`, `get_symbol`, `slice_symbol`, `explain_path` and `impact_analysis` by stable symbol identity. `repo_path` is relative to the work folder (`.`, the default, is the work folder itself), or absolute inside a host folder the session opened; `index_repository` needs that folder read-write. |
-| `murmur/tool-corpus` | tool | Append-only record store at `state/corpus.jsonl`: `append`, `get`, `read_recent`, `search`, `verify`. Needs `capabilities.state: {}` on its entry, and a `config:` block (`config_version: 1`) declaring each record type and the JSON Schema its body must satisfy. |
-| `murmur/tool-create` | tool | Scaffolds a new tool or hook artifact directory with `murmur.yaml`, a stub implementation and a README, under `tools/<name>/` in the capsule workdir. |
-| `murmur/tool-edit` | tool | Replaces text in a file: `path` and `edits`, a list of exact `{old, new}` replacements applied in order, each matching once, all or nothing. Its `path` is a declared write destination, so `filesystem.read_only` refuses an edit under a read-only entry. Prefer over shell-based file editing. |
-| `murmur/tool-find` | tool | Searches file contents for a regex: `pattern`, optional `dir`, `glob`, `recursive`, `context_lines`; stops at 200 matches with a `capped` note. Declares that it writes nothing. |
-| `murmur/tool-git` | tool | WASM component. Structured git interface: status, add, diff, commit, branch, checkout, fetch, pull, push, clone, worktree, and more. Runs each git command through `murmur:process`, so it needs a `mur` at WIT level 4 or higher, and on-shell hooks and `filesystem.read_only` judge every git command it runs. Needs `git` in `capabilities.shell.allow`; `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory. Prefer over granting `bash` for git work. |
-| `murmur/tool-github` | tool | Pushes a local commit range to one pinned GitHub repo so the remote branch lands on the identical SHA (a `git clone --depth 1` works), fetches a branch back, and opens, inspects, lists and merges pull requests. Needs `gateway: {endpoint: https://api.github.com, api_key: ${GITHUB_TOKEN}}` on its entry and a `config:` block with `config_version: 1` and `repo: owner/name`; the runtime attaches the token, and without the gateway every call returns `gateway_missing`. Merging needs `allow_merge: true` and `merge_methods` in `config:`. |
-| `murmur/tool-google-calendar` | tool | Read-only Google Calendar: `list_calendars`, `list_events` (single events in a time range, by start time), `get_event`. Needs `gateway: {endpoint: https://www.googleapis.com, api_key: ${GOOGLE_CALENDAR_TOKEN}}` on its entry and `GOOGLE_CALENDAR_TOKEN` in the capsule's top-level `control.secrets` (so an `inference:` block); a controller supplies the token with `mur control secret GOOGLE_CALENDAR_TOKEN`, and it expires in about an hour. Without the gateway every call returns `gateway_missing`. |
-| `murmur/tool-read` | tool | Reads a file: `path`, optional `start_line`/`end_line`; at most 2000 lines and 100 KB, with a `truncated` note naming the `start_line` that continues it. Shows a PNG, JPEG, GIF or WebP file to the model as an image. Declares that it writes nothing, so it reads under `filesystem.read_only`. |
-| `murmur/tool-registry-search` | tool | WASM component. Searches a Murmur artifact index for artifacts matching a keyword; each result is a full `<scope>/<name>` with every published version, newest first. It fetches the index over `wasi:http`, so every request and redirect is checked against `capabilities.network.allow`: the default index, on the latest murmur-artifacts release, needs `https://github.com` and `https://release-assets.githubusercontent.com` there, and a `capabilities.network.allow` on its entry narrows it further. An absolute `index` path opens only inside a host folder the session opened. |
-| `murmur/tool-report` | tool | States the session's own conclusion in `state/reports/<session_id>.json` (host: `~/.murmur/state/<store>/reports/<session_id>.json`, `<session_id>` = `MURMUR_SESSION_ID` verbatim; at most 64 files kept, never the caller's own or one written in the last 7 days): `progress` notes, then one terminal `report` whose outcome is `success`, `rejected`, `blocked` or `failed`. Needs `capabilities.state: {}` on its entry; an optional `config:` block closes the deliverable kinds and note stages. |
-| `murmur/tool-request-input` | tool | HITL pause gate. Emits an `input-required` signal; the capsule waits for a human reply before continuing. Use with `lifecycle.input_timeout_secs` to avoid indefinite waits. |
-| `murmur/tool-tavily` | tool | Web search through Tavily, returning bounded plain text: a header, an optional answer, then numbered results with title, URL and snippet. Needs `gateway: {endpoint: https://api.tavily.com, api_key: ${TAVILY_API_KEY}}` on its entry; the runtime attaches the key, and without the gateway every call returns `gateway_missing`. |
-| `murmur/tool-test-report` | tool | WASM component. Parses a test-runner output file the agent already captured (`cargo_test`, `pytest`, `go_test`, `jest`, or `auto`) into a structured failure list; never runs tests. `input_path` and `repo_path` are relative to the work folder, or absolute inside a host folder the session opened. |
-| `murmur/tool-write` | tool | Creates or replaces a file and any missing directories: `path`, `content`. Its `path` is a declared write destination, so `filesystem.read_only` refuses a write under a read-only entry. |
-| `murmur/skill-create-manifest` | skill | This artifact. Provides complete manifest generation guidance. |
-| `murmur/skill-investigation-checkpoint` | skill | Records and reuses the verdicts of a debugging or root-cause investigation in `checkpoints/decisions.json` — each lead's `stable_id`, verdict (ruled-out, confirmed, uncertain), 0.0–1.0 confidence and rationale — so leads already settled are not re-checked after a compaction or handoff. |
+- **The credential.** Read it from the entry's `auth`. An entry with no `auth` has declared
+  nothing; never read that as "no credential needed". Hand the person the snippet's command with
+  `<key>` left in place, for them to run (§2a).
+- **The version.** Pin the exact version `facts.json` lists, or the one `mur list` shows installed.
+
+**What an entry needs beyond MAP.** MAP's `grants` is empty for most artifacts, those that need a
+grant included, and MAP does not hold `config:` blocks, the `inference:` settings a driver needs,
+observability settings, `control.secrets`, the `mur` WIT level a tool needs, or which artifacts work
+together. For the artifacts below, add this to the artifact's entry: MAP's snippet where it has one,
+otherwise its `name`, `version` and `runtime`. For an artifact not in this table, read its `grants`
+and its own README.
+
+| Artifact | Beyond MAP |
+|---|---|
+| `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only; `driver.config` takes `reasoning_effort` |
+| `murmur/driver-claude-code` | `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself |
+| `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused |
+| `murmur/driver-moonshotai` | `inference.model`: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` or `kimi-k3`, which take a `reasoning_effort` `driver.config` key, or `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` or `kimi-k2.6` (Moonshot retires K2 by the end of December 2026); `kimi-k2.6` takes a `thinking` key, and every model takes `response_format` |
+| `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused |
+| `murmur/driver-zai` | `inference.model: glm-5.3` only; `driver.config` takes `reasoning_effort` and `thinking` |
+| `murmur/hook-compact` | No grants. Declared as a `runtime: hook` entry; it binds `on-compaction`, so `inference:` does not name it (§7) |
+| `murmur/hook-debug` | `capabilities.filesystem.records: true` (§4.3a) |
+| `murmur/hook-diff-summary` | `capabilities.filesystem.scope: "."`. Pairs with `murmur/tool-write` and `murmur/tool-edit` 0.1.0 or later, whose writes it snapshots |
+| `murmur/hook-eval` | `capabilities.filesystem.records: true`; the scorers in `observability.eval.scorers` (§7a); for OTel export, the collector's host in `capabilities.network.allow` |
+| `murmur/hook-grafana` | `observability.otel_endpoint` in the capsule manifest, and the same host in its entry's `capabilities.network.allow` |
+| `murmur/hook-memory` | `capabilities.conversation.read: true`, and a context window: `context.max_tokens`, or the driver's `models:` entry for the model. `capabilities.task_io.read: true` is optional and selects by relevance instead of recency |
+| `murmur/hook-regression-verifier` | `capabilities.filesystem.records: true`; the reopen budget is `lifecycle.max_task_reopens` |
+| `murmur/tool-code-coverage` | A repository `murmur/tool-code-graph` has already indexed. `repo_path` and `coverage_dir` are relative to the work folder, or absolute inside a host folder the session opened (read-write for `repo_path`) |
+| `murmur/tool-code-graph` | `repo_path` is relative to the work folder, or absolute inside a host folder the session opened; `index_repository` needs that folder read-write |
+| `murmur/tool-corpus` | `capabilities.state: {}` on its entry, and a `config:` block (`config_version: 1`) declaring each record type and the JSON Schema its body must satisfy |
+| `murmur/tool-git` | A `mur` at WIT level 7 or higher, and `git` in `capabilities.shell.allow`. `fetch`, `pull`, `push` and `clone` also need `sh` there for a remote that is a local path, or, over the network, the remote's host in `capabilities.network.allow` and a `capabilities.shell.interpreter_runtime` grant for `git` naming its remote-helper directory |
+| `murmur/tool-github` | A `config:` block with `config_version: 1` and `repo: owner/name`; merging also needs `allow_merge: true` and `merge_methods` there |
+| `murmur/tool-google-calendar` | The credential name from its MAP `auth`, listed in the capsule's top-level `control.secrets`, which needs an `inference:` block; a controller supplies the token while the capsule runs (§2a) |
+| `murmur/tool-registry-search` | `https://github.com` and `https://release-assets.githubusercontent.com` in `capabilities.network.allow` for the default index; an absolute `index` path opens only inside a host folder the session opened |
+| `murmur/tool-report` | `capabilities.state: {}` on its entry; an optional `config:` block closes the deliverable kinds and note stages |
+| `murmur/tool-request-input` | `lifecycle.input_timeout_secs`, so the capsule does not wait for a reply forever |
 
 **Using artifacts in a capsule manifest:**
 

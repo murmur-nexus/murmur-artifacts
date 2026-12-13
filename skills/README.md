@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.22.0"
+    version: "0.23.0"
     runtime: skill
 ```
 
@@ -58,6 +58,15 @@ same checks before anything is listed or packed. A folder is refused when:
 
 Complete `murmur.yaml` schema reference — enables an agent to generate valid
 capsule manifests from plain-language task descriptions.
+
+0.23.0 teaches the `auth:` block and drops the hand-kept artifact catalog:
+
+| What | Where `SKILL.md` teaches it |
+|---|---|
+| A top-level `auth:` block in every tool, driver and hook manifest, beside `upstream_auth:`: `requirement`, `methods`, `kind`, an upper-case `credential` name, `endpoint`, and `scopes`, `expires` and `supplied_by` on `oauth2`; `auth: { requirement: none }` when no credential is needed. Three examples: an API key, an OAuth token a controller supplies, none | §2a |
+| The build lints that check it, `E-BLD-010`, `E-BLD-011` and `W-BLD-004`, in one table, and that they need a `mur` from murmur `6fed06fa` or later | §2a |
+| Never asking the person for a key or writing one into a file: the person stores the value themselves with `mur config set`, and a controller supplies its token with `mur control secret` | §2a, §9 |
+| MAP's `https://map.murmur.nexus/facts.json` instead of the catalog, for each artifact's name, version and credential, and a table of what an entry needs beyond MAP | §10 |
 
 0.18.0 pins the file tools (`tool-read`, `tool-write`, `tool-edit`, `tool-find`), `tool-git` and
 `driver-anthropic` at the releases rebuilt on murmur `d95c68b4`'s WIT mirror; it teaches nothing
