@@ -107,7 +107,7 @@ version: 0.1.0
 
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.24.0"
+    version: "0.25.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -161,7 +161,7 @@ version: 0.1.0
 
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.24.0"
+    version: "0.25.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
