@@ -500,6 +500,10 @@ of its assistant turn, whenever the model thinks on the request:
 
 An unsigned `thinking` block is never replayed.
 
+A signed block with no text, which is what a model that omits its reasoning
+from the response sends, is kept in history and replayed like any other,
+whether or not the response was streamed.
+
 ## Prompt caching
 
 Anthropic caches a prompt prefix only where the request carries a

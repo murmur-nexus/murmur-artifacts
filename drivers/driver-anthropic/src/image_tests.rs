@@ -98,17 +98,21 @@ fn the_vision_pages_documented_examples_hold() {
     );
 }
 
-#[test]
-fn the_tier_table_holds_exactly_the_manifest_ids_once_each() {
+/// The ids under `murmur.yaml`'s `models:`, in the manifest's order.
+pub(super) fn manifest_model_ids() -> Vec<&'static str> {
     let manifest = include_str!("../murmur.yaml");
     let section = &manifest[manifest.find("\nmodels:\n").unwrap()..];
-    let declared: Vec<&str> = section
+    section
         .lines()
         .filter_map(|line| line.strip_prefix("  ")?.strip_suffix(':'))
         .filter(|id| !id.starts_with(' '))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn the_tier_table_holds_exactly_the_manifest_ids_once_each() {
     let table: Vec<&str> = MODEL_IMAGE_TIERS.iter().map(|(id, _)| *id).collect();
-    assert_eq!(table, declared);
+    assert_eq!(table, manifest_model_ids());
 }
 
 // ── S2: placement ────────────────────────────────────────────────────────────

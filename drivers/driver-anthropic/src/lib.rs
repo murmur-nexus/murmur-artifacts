@@ -1709,7 +1709,11 @@ fn assemble_anthropic_streaming_response(state: AnthropicSseState) -> Result<Val
             Some(AnthropicBlock::Text { text }) if !text.is_empty() => {
                 content.push(json!({"type": "text", "text": text}));
             }
-            Some(AnthropicBlock::Thinking { text, signature }) if !text.is_empty() => {
+            // A signed block with no text is what `display: "omitted"` streams; it is kept so the
+            // next request can replay it.
+            Some(AnthropicBlock::Thinking { text, signature })
+                if !text.is_empty() || !signature.is_empty() =>
+            {
                 content.push(json!({
                     "type": "thinking",
                     "text": text,

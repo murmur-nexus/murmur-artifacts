@@ -2,7 +2,8 @@
 //! refusals, and which requests replay signed thinking blocks. Every case builds a body through
 //! `build_provider_body`, the path `run_inner` takes.
 
-use super::{build_provider_body, MODEL_THINKING};
+use super::{build_provider_body, parse_anthropic_sse_body, MODEL_THINKING};
+use crate::image_tests::manifest_model_ids;
 use serde_json::{json, Value};
 
 fn request(model: &str, max_tokens: u32, messages: Value, params: Value) -> String {
@@ -228,19 +229,73 @@ fn no_thinking_block_is_replayed_while_the_model_does_not_think() {
     }
 }
 
+/// A streamed response whose one thinking block has no text, as `display: "omitted"` sends it,
+/// followed by a tool call. An empty `signature` leaves out the signature delta.
+fn streamed_omitted_thinking(signature: &str) -> String {
+    let mut events = vec![json!({"type": "content_block_start", "index": 0,
+        "content_block": {"type": "thinking", "thinking": "", "signature": ""}})];
+    if !signature.is_empty() {
+        events.push(json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": signature}}));
+    }
+    events.extend([
+        json!({"type": "content_block_start", "index": 1,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {}}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+        json!({"type": "message_stop"}),
+    ]);
+    events
+        .iter()
+        .map(|data| {
+            format!(
+                "event: {}\ndata: {data}\n\n",
+                data["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_streamed_signed_thinking_block_with_no_text_is_replayed_on_the_next_request() {
+    let response = parse_anthropic_sse_body(
+        &streamed_omitted_thinking("sig-abc"),
+        &mut |_| {},
+        &mut |_| {},
+    )
+    .unwrap();
+    let messages = json!([
+        {"role": "user", "content": [{"type": "text", "text": "read it"}]},
+        {"role": "assistant", "content": response["content"]},
+        {"role": "tool", "tool_call_id": "toolu_1", "content": [{"type": "text", "text": "17 23"}]}
+    ]);
+    let body = build_provider_body(
+        &request("claude-opus-5-5", 8192, messages, json!({})),
+        Some(ENABLED),
+        None,
+    )
+    .unwrap()
+    .body;
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({"type": "thinking", "thinking": "", "signature": "sig-abc"})
+    );
+    assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+}
+
+#[test]
+fn a_streamed_thinking_block_with_neither_text_nor_signature_is_dropped() {
+    let response =
+        parse_anthropic_sse_body(&streamed_omitted_thinking(""), &mut |_| {}, &mut |_| {}).unwrap();
+    assert_eq!(response["content"].as_array().unwrap().len(), 1);
+    assert_eq!(response["content"][0]["type"], "tool_call");
+}
+
 // ── S8: drift ────────────────────────────────────────────────────────────────
 
 #[test]
 fn the_thinking_table_holds_exactly_the_manifest_ids_in_order() {
-    let manifest = include_str!("../murmur.yaml");
-    let section = &manifest[manifest.find("\nmodels:\n").unwrap()..];
-    let declared: Vec<&str> = section
-        .lines()
-        .filter_map(|line| line.strip_prefix("  ")?.strip_suffix(':'))
-        .filter(|id| !id.starts_with(' '))
-        .collect();
     let table: Vec<&str> = MODEL_THINKING.iter().map(|(id, _)| *id).collect();
-    assert_eq!(table, declared);
+    assert_eq!(table, manifest_model_ids());
 }
 
 // ── S5 and S9: refusals ──────────────────────────────────────────────────────
