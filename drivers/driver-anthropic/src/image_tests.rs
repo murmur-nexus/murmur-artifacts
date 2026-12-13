@@ -3,7 +3,7 @@
 use super::{
     anthropic_image_size, build_provider_body, prepare_images,
     translate_murmur_request_to_anthropic, ImageTier, ModelFamily, MurmurContentBlock,
-    MurmurRequest, PromptCacheConfig, ThinkingConfig, MAX_IMAGE_BASE64_BYTES, MODEL_IMAGE_TIERS,
+    MurmurRequest, PromptCacheConfig, ThinkingPlan, MAX_IMAGE_BASE64_BYTES, MODEL_IMAGE_TIERS,
 };
 use murmur_driver_image::fixtures::{gif, png, png_header_only, screenshot_like};
 use murmur_driver_image::{
@@ -98,17 +98,21 @@ fn the_vision_pages_documented_examples_hold() {
     );
 }
 
-#[test]
-fn the_tier_table_holds_exactly_the_manifest_ids_once_each() {
+/// The ids under `murmur.yaml`'s `models:`, in the manifest's order.
+pub(super) fn manifest_model_ids() -> Vec<&'static str> {
     let manifest = include_str!("../murmur.yaml");
     let section = &manifest[manifest.find("\nmodels:\n").unwrap()..];
-    let declared: Vec<&str> = section
+    section
         .lines()
         .filter_map(|line| line.strip_prefix("  ")?.strip_suffix(':'))
         .filter(|id| !id.starts_with(' '))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn the_tier_table_holds_exactly_the_manifest_ids_once_each() {
     let table: Vec<&str> = MODEL_IMAGE_TIERS.iter().map(|(id, _)| *id).collect();
-    assert_eq!(table, declared);
+    assert_eq!(table, manifest_model_ids());
 }
 
 // ── S2: placement ────────────────────────────────────────────────────────────
@@ -271,7 +275,7 @@ fn a_model_without_vision_gets_one_line_per_image() {
     let body = translate_murmur_request_to_anthropic(
         &request,
         ModelFamily::Claude4Plus,
-        &ThinkingConfig::disabled(),
+        &ThinkingPlan::default(),
         &PromptCacheConfig::default(),
     )
     .unwrap();

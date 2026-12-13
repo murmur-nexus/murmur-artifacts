@@ -1,5 +1,5 @@
 {
-  "driver_config": {"thinking": "enabled", "thinking_budget_tokens": 2048},
+  "driver_config": {"thinking": "enabled"},
   "artifact_config": {"prompt_cache_ttl": "1h"},
   "request": {
     "model": "claude-opus-5-5",

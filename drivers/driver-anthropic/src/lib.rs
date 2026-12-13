@@ -74,48 +74,214 @@ fn parse_beta_features(config_json: &str) -> Option<String> {
     }
 }
 
-// ── Extended-thinking config ──────────────────────────────────────────────────
+// ── Thinking ──────────────────────────────────────────────────────────────────
 
-// Parameters Anthropic rejects (or that must equal their default) when extended thinking
-// is enabled. Stripped from the outgoing request body in that case.
+// Sampling parameters Anthropic rejects on a request that sends a thinking on-shape. Dropped
+// from the passthrough `params` in that case.
 const THINKING_STRIPPED_PARAMS: &[&str] = &["temperature", "top_p", "top_k"];
 
+// The thinking budget a budget row sends when `thinking_budget_tokens` is not set.
 const DEFAULT_THINKING_BUDGET_TOKENS: u32 = 1024;
 
-#[derive(Debug, Clone, Copy)]
-struct ThinkingConfig {
-    enabled: bool,
-    budget_tokens: u32,
+/// What `thinking: enabled` sends on a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnShape {
+    /// `{"type": "adaptive"}`: the model decides how much to think.
+    Adaptive,
+    /// `{"type": "enabled", "budget_tokens": N}`, with N from `thinking_budget_tokens`.
+    Budget,
 }
 
-impl ThinkingConfig {
-    fn disabled() -> Self {
-        Self {
-            enabled: false,
-            budget_tokens: DEFAULT_THINKING_BUDGET_TOKENS,
+/// What `thinking: disabled` sends on a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffShape {
+    /// `{"type": "disabled"}`.
+    Disabled,
+    /// `{"type": "between_tools"}`, the model's only accepted off-shape: it still writes
+    /// progress-update thinking blocks between tool calls.
+    BetweenTools,
+    /// None: the model always thinks, so the run is refused.
+    Refuse,
+}
+
+/// How one model takes the `thinking` request field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelThinking {
+    /// The shape `thinking: enabled` sends.
+    on: OnShape,
+    /// The shape `thinking: disabled` sends, or a refusal.
+    off: OffShape,
+    /// Whether the model thinks on a request that carries no `thinking` field.
+    default_on: bool,
+}
+
+const fn thinks(on: OnShape, off: OffShape, default_on: bool) -> ModelThinking {
+    ModelThinking {
+        on,
+        off,
+        default_on,
+    }
+}
+
+/// The thinking shapes of every model `murmur.yaml` declares, each id exactly once and in its
+/// order; a test keeps the two in step. Read from the Messages API thinking reference (the
+/// model-migration guide's per-model thinking table) on 2026-12-13. Looked up by exact id: a
+/// model outside the table takes no `thinking` setting, and nothing is guessed from a name.
+#[rustfmt::skip]
+const MODEL_THINKING: &[(&str, ModelThinking)] = &[
+    // Always thinks: `disabled` and `budget_tokens` are 400s.
+    ("claude-fable-5-1", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
+    // `disabled` and `budget_tokens` are 400s at every effort.
+    ("claude-opus-5-5", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
+    // `disabled` is a 400; `between_tools` is its off-shape.
+    ("claude-sonnet-5-5", thinks(OnShape::Adaptive, OffShape::BetweenTools, true)),
+    // `disabled` is accepted at effort `high` or below; the default effort is `medium`.
+    ("claude-haiku-5-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
+    // Always thinks: `disabled` and `budget_tokens` are 400s.
+    ("claude-fable-5", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
+    // `disabled` is accepted at effort `high` or below; the default effort is `high`.
+    ("claude-opus-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
+    ("claude-sonnet-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
+    ("claude-opus-4-8", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
+    ("claude-opus-4-7", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
+    // `budget_tokens` is deprecated here; adaptive is the on-shape.
+    ("claude-opus-4-6", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
+    ("claude-sonnet-4-6", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
+    ("claude-opus-4-5-20251101", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-opus-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-sonnet-4-5-20250929", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-sonnet-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-haiku-4-5-20251001", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-haiku-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
+];
+
+/// `model`'s row of [`MODEL_THINKING`], by exact id.
+fn model_thinking(model: &str) -> Option<ModelThinking> {
+    MODEL_THINKING
+        .iter()
+        .find(|(id, _)| *id == model)
+        .map(|(_, row)| *row)
+}
+
+/// What one request sends and replays for thinking.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ThinkingPlan {
+    /// The body's `thinking` member, or `None` to leave it out.
+    field: Option<Value>,
+    /// Whether signed thinking blocks in history are replayed: the model thinks on this request.
+    replay: bool,
+    /// Whether [`THINKING_STRIPPED_PARAMS`] are dropped from the passthrough `params`.
+    strip_sampling: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingSetting {
+    Enabled,
+    Disabled,
+}
+
+impl ThinkingSetting {
+    fn as_str(self) -> &'static str {
+        match self {
+            ThinkingSetting::Enabled => "enabled",
+            ThinkingSetting::Disabled => "disabled",
         }
     }
 }
 
-// Reads `thinking` ("enabled"/"disabled", default disabled) and `thinking_budget_tokens`
-// (default 1024) from the driver config JSON.
-fn parse_thinking_config(config_json: &str) -> ThinkingConfig {
-    let Ok(config) = serde_json::from_str::<Value>(config_json) else {
-        return ThinkingConfig::disabled();
+/// The thinking plan for one request on `model`, from `thinking` and `thinking_budget_tokens` in
+/// `inference.driver.config` (`driver_config`, JSON). An `Err` refuses the run before any
+/// request is sent.
+///
+/// `thinking` takes `enabled` or `disabled` (trimmed, any case); absent, `null`, or a config that
+/// is not JSON leaves it unset, which sends no `thinking` member on any model. A set value sends
+/// the shape `model`'s [`MODEL_THINKING`] row gives, and is refused on a model outside the table.
+/// `thinking_budget_tokens` sizes a budget row's `enabled` shape (default
+/// [`DEFAULT_THINKING_BUDGET_TOKENS`], capped below `max_tokens`), and is refused on an adaptive
+/// row, where no budget can take effect.
+fn plan_thinking(
+    model: &str,
+    max_tokens: u32,
+    driver_config: Option<&str>,
+) -> Result<ThinkingPlan, String> {
+    let config = driver_config
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .unwrap_or(Value::Null);
+
+    let setting = match config.get("thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.trim().eq_ignore_ascii_case("enabled") => {
+            Some(ThinkingSetting::Enabled)
+        }
+        Some(Value::String(raw)) if raw.trim().eq_ignore_ascii_case("disabled") => {
+            Some(ThinkingSetting::Disabled)
+        }
+        Some(other) => {
+            return Err(format!(
+                "driver: thinking must be enabled or disabled, got {other}"
+            ))
+        }
     };
-    let enabled = config
-        .get("thinking")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().eq_ignore_ascii_case("enabled"))
-        .unwrap_or(false);
-    let budget_tokens = config
-        .get("thinking_budget_tokens")
-        .and_then(Value::as_u64)
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_THINKING_BUDGET_TOKENS);
-    ThinkingConfig {
-        enabled,
-        budget_tokens,
+
+    let row = model_thinking(model);
+    let budget_key = config.get("thinking_budget_tokens");
+    if budget_key.is_some() && row.is_some_and(|row| row.on == OnShape::Adaptive) {
+        return Err(format!(
+            "driver: thinking_budget_tokens is not available on {model}, which takes no thinking \
+             budget; remove thinking_budget_tokens from inference.driver.config"
+        ));
+    }
+
+    let Some(setting) = setting else {
+        return Ok(ThinkingPlan {
+            field: None,
+            replay: row.is_some_and(|row| row.default_on),
+            strip_sampling: false,
+        });
+    };
+    let Some(row) = row else {
+        return Err(format!(
+            "driver: thinking: {} is not available on {model}, which is not in driver-anthropic's \
+             thinking table; remove thinking from inference.driver.config",
+            setting.as_str()
+        ));
+    };
+
+    match (setting, row.on, row.off) {
+        (ThinkingSetting::Enabled, OnShape::Adaptive, _) => Ok(ThinkingPlan {
+            field: Some(json!({"type": "adaptive"})),
+            replay: true,
+            strip_sampling: true,
+        }),
+        (ThinkingSetting::Enabled, OnShape::Budget, _) => {
+            let budget = budget_key
+                .and_then(Value::as_u64)
+                .map_or(DEFAULT_THINKING_BUDGET_TOKENS, |v| {
+                    u32::try_from(v).unwrap_or(u32::MAX)
+                })
+                .min(max_tokens.saturating_sub(1))
+                .max(1);
+            Ok(ThinkingPlan {
+                field: Some(json!({"type": "enabled", "budget_tokens": budget})),
+                replay: true,
+                strip_sampling: true,
+            })
+        }
+        (ThinkingSetting::Disabled, _, OffShape::Disabled) => Ok(ThinkingPlan {
+            field: Some(json!({"type": "disabled"})),
+            replay: false,
+            strip_sampling: false,
+        }),
+        // Anthropic: the progress-update thinking blocks go back unchanged on the next request.
+        (ThinkingSetting::Disabled, _, OffShape::BetweenTools) => Ok(ThinkingPlan {
+            field: Some(json!({"type": "between_tools"})),
+            replay: true,
+            strip_sampling: false,
+        }),
+        (ThinkingSetting::Disabled, _, OffShape::Refuse) => Err(format!(
+            "driver: thinking: disabled is not available on {model}, which always thinks; remove \
+             thinking from inference.driver.config"
+        )),
     }
 }
 
@@ -218,9 +384,9 @@ fn is_cache_eligible_block(block: &Value) -> bool {
 // given `messages` only ever grows by append.
 //
 // The search runs backwards and crosses message boundaries: the final message can translate to
-// an empty content array (a `thinking` block dropped because thinking is off), and a `thinking`
-// block itself is not an eligible target. When no eligible block exists anywhere, no marker is
-// placed — the tools and system breakpoints still stand on their own.
+// an empty content array (a `thinking` block dropped because the model does not think), and a
+// `thinking` block itself is not an eligible target. When no eligible block exists anywhere, no
+// marker is placed — the tools and system breakpoints still stand on their own.
 fn mark_last_eligible_message_block(messages: &mut [Value], marker: &Value) -> bool {
     for message in messages.iter_mut().rev() {
         let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
@@ -284,7 +450,8 @@ enum MurmurContentBlock {
     },
     // Extended-thinking block persisted from a prior driver response. Anthropic requires the
     // original `thinking` block (with its `signature`) to be replayed verbatim on the assistant
-    // turn that precedes a tool_result, or it returns 400. Re-sent only when thinking is enabled.
+    // turn that precedes a tool_result, or it returns 400. Re-sent only while the model thinks
+    // on the request (`ThinkingPlan::replay`).
     Thinking {
         #[serde(default)]
         text: String,
@@ -495,10 +662,13 @@ fn build_provider_body(
     let mut murmur_request: MurmurRequest = serde_json::from_str(raw)
         .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
+    // The thinking refusals come first, so a refused run reports them and nothing else.
+    let thinking = plan_thinking(
+        &murmur_request.model,
+        murmur_request.max_tokens,
+        driver_config,
+    )?;
     let family = classify_model(&murmur_request.model);
-    let thinking = driver_config
-        .map(parse_thinking_config)
-        .unwrap_or_else(ThinkingConfig::disabled);
     // Prompt caching is GA — it needs no `anthropic-beta` header, only the markers.
     let prompt_cache = artifact_config
         .map(parse_prompt_cache_config)
@@ -526,7 +696,7 @@ fn build_provider_body(
 fn translate_murmur_request_to_anthropic(
     request: &MurmurRequest,
     family: ModelFamily,
-    thinking: &ThinkingConfig,
+    thinking: &ThinkingPlan,
     prompt_cache: &PromptCacheConfig,
 ) -> Result<Value, String> {
     translate_murmur_request(request, family, thinking, prompt_cache, None)
@@ -539,7 +709,7 @@ fn translate_murmur_request_to_anthropic(
 fn translate_murmur_request(
     request: &MurmurRequest,
     family: ModelFamily,
-    thinking: &ThinkingConfig,
+    thinking: &ThinkingPlan,
     prompt_cache: &PromptCacheConfig,
     computer: Option<&ComputerPlan>,
 ) -> Result<Value, String> {
@@ -553,7 +723,7 @@ fn translate_murmur_request(
             "user" | "assistant" => {
                 let content = translate_standard_content_blocks(
                     &message.content,
-                    thinking.enabled,
+                    thinking.replay,
                     computer,
                     &mut provider_calls,
                 );
@@ -674,17 +844,8 @@ fn translate_murmur_request(
         body.insert("tool_choice".to_string(), json!({"type": "any"}));
     }
 
-    // Extended thinking: inject the `thinking` block and strip sampling params Anthropic
-    // rejects while thinking is on (temperature/top_p/top_k). budget_tokens must be < max_tokens.
-    if thinking.enabled {
-        let budget = thinking
-            .budget_tokens
-            .min(request.max_tokens.saturating_sub(1))
-            .max(1);
-        body.insert(
-            "thinking".to_string(),
-            json!({"type": "enabled", "budget_tokens": budget}),
-        );
+    if let Some(field) = &thinking.field {
+        body.insert("thinking".to_string(), field.clone());
     }
 
     // Claude 4+ rejects requests that send both temperature and top_p; drop top_p in that case.
@@ -699,7 +860,7 @@ fn translate_murmur_request(
         if drop_top_p && key == "top_p" {
             continue;
         }
-        if thinking.enabled && THINKING_STRIPPED_PARAMS.contains(&key.as_str()) {
+        if thinking.strip_sampling && THINKING_STRIPPED_PARAMS.contains(&key.as_str()) {
             continue;
         }
         body.insert(key.clone(), value.clone());
@@ -713,7 +874,7 @@ fn translate_murmur_request(
 /// `provider_calls`; one it cannot express goes out as an ordinary `tool_use`.
 fn translate_standard_content_blocks(
     blocks: &[MurmurContentBlock],
-    thinking_enabled: bool,
+    replay_thinking: bool,
     computer: Option<&ComputerPlan>,
     provider_calls: &mut std::collections::HashSet<String>,
 ) -> Vec<Value> {
@@ -725,10 +886,10 @@ fn translate_standard_content_blocks(
                 "text": text,
             })),
             // Replay the original signed thinking block so Anthropic can verify it on tool-use
-            // continuation turns. Only when thinking is enabled and we have a signature — an
-            // unsigned or stale block sent with thinking off is a 400.
+            // continuation turns. Only while the model thinks on this request and the block is
+            // signed — an unsigned block, or one sent while the model does not think, is a 400.
             MurmurContentBlock::Thinking { text, signature } => {
-                if thinking_enabled && !signature.is_empty() {
+                if replay_thinking && !signature.is_empty() {
                     Some(json!({
                         "type": "thinking",
                         "thinking": text,
@@ -1548,7 +1709,11 @@ fn assemble_anthropic_streaming_response(state: AnthropicSseState) -> Result<Val
             Some(AnthropicBlock::Text { text }) if !text.is_empty() => {
                 content.push(json!({"type": "text", "text": text}));
             }
-            Some(AnthropicBlock::Thinking { text, signature }) if !text.is_empty() => {
+            // A signed block with no text is what `display: "omitted"` streams; it is kept so the
+            // next request can replay it.
+            Some(AnthropicBlock::Thinking { text, signature })
+                if !text.is_empty() || !signature.is_empty() =>
+            {
                 content.push(json!({
                     "type": "thinking",
                     "text": text,
@@ -1983,15 +2148,24 @@ mod wasm_driver {
 mod tests {
     use super::{
         classify_model, error_payload, parse_anthropic_sse_body, parse_beta_features,
-        parse_prompt_cache_config, parse_thinking_config, stamp_streaming_flags,
-        translate_anthropic_response_to_murmur, translate_murmur_request_to_anthropic, CacheTtl,
-        Failure, ModelFamily, MurmurRequest, PromptCacheConfig, ThinkingConfig,
-        DRIVER_CACHE_BREAKPOINTS, MAX_CACHE_BREAKPOINTS,
+        parse_prompt_cache_config, stamp_streaming_flags, translate_anthropic_response_to_murmur,
+        translate_murmur_request_to_anthropic, CacheTtl, Failure, ModelFamily, MurmurRequest,
+        PromptCacheConfig, ThinkingPlan, DRIVER_CACHE_BREAKPOINTS, MAX_CACHE_BREAKPOINTS,
     };
     use serde_json::{json, Value};
 
-    fn thinking_off() -> ThinkingConfig {
-        ThinkingConfig::disabled()
+    /// The plan of a request that sends no `thinking` member and replays no thinking block.
+    fn no_thinking() -> ThinkingPlan {
+        ThinkingPlan::default()
+    }
+
+    /// The plan `thinking: enabled` gives on an adaptive row.
+    fn adaptive_thinking() -> ThinkingPlan {
+        ThinkingPlan {
+            field: Some(json!({"type": "adaptive"})),
+            replay: true,
+            strip_sampling: true,
+        }
     }
 
     fn cache_default() -> PromptCacheConfig {
@@ -2055,7 +2229,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -2103,7 +2277,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3270,7 +3444,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3297,7 +3471,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3321,7 +3495,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude3,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3441,121 +3615,7 @@ mod tests {
 
     // ── Extended thinking ─────────────────────────────────────────────────────
 
-    #[test]
-    fn parse_thinking_config_reads_enabled_and_budget() {
-        let cfg = parse_thinking_config(r#"{"thinking":"enabled","thinking_budget_tokens":4096}"#);
-        assert!(cfg.enabled);
-        assert_eq!(cfg.budget_tokens, 4096);
-
-        let default_budget = parse_thinking_config(r#"{"thinking":"enabled"}"#);
-        assert!(default_budget.enabled);
-        assert_eq!(default_budget.budget_tokens, 1024);
-
-        let off = parse_thinking_config(r#"{"thinking":"disabled"}"#);
-        assert!(!off.enabled);
-        assert!(!parse_thinking_config("{}").enabled);
-        assert!(!parse_thinking_config("not json").enabled);
-    }
-
-    #[test]
-    fn thinking_enabled_injects_block_and_strips_sampling_params() {
-        let request: MurmurRequest = serde_json::from_value(json!({
-            "model": "claude-opus-4-6",
-            "max_tokens": 8192,
-            "messages": [],
-            "params": {"temperature": 0.7, "top_p": 0.9, "top_k": 40}
-        }))
-        .unwrap();
-
-        let cfg = ThinkingConfig {
-            enabled: true,
-            budget_tokens: 2048,
-        };
-        let translated = translate_murmur_request_to_anthropic(
-            &request,
-            ModelFamily::Claude4Plus,
-            &cfg,
-            &cache_default(),
-        )
-        .unwrap();
-
-        assert_eq!(translated["thinking"]["type"], "enabled");
-        assert_eq!(translated["thinking"]["budget_tokens"], 2048);
-        assert!(
-            translated.get("temperature").is_none(),
-            "temperature must be stripped"
-        );
-        assert!(translated.get("top_p").is_none(), "top_p must be stripped");
-        assert!(translated.get("top_k").is_none(), "top_k must be stripped");
-    }
-
-    #[test]
-    fn thinking_budget_capped_below_max_tokens() {
-        let request: MurmurRequest = serde_json::from_value(json!({
-            "model": "claude-opus-4-6",
-            "max_tokens": 1000,
-            "messages": [],
-        }))
-        .unwrap();
-
-        let cfg = ThinkingConfig {
-            enabled: true,
-            budget_tokens: 4096,
-        };
-        let translated = translate_murmur_request_to_anthropic(
-            &request,
-            ModelFamily::Claude4Plus,
-            &cfg,
-            &cache_default(),
-        )
-        .unwrap();
-
-        assert_eq!(translated["thinking"]["budget_tokens"], 999);
-    }
-
-    #[test]
-    fn thinking_block_replayed_only_when_enabled_and_signed() {
-        let request: MurmurRequest = serde_json::from_value(json!({
-            "model": "claude-opus-4-6",
-            "max_tokens": 4096,
-            "messages": [{
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "text": "step by step", "signature": "sig-abc"},
-                    {"type": "text", "text": "the answer"}
-                ]
-            }]
-        }))
-        .unwrap();
-
-        // Enabled → thinking block replayed first, verbatim, with signature.
-        let on = ThinkingConfig {
-            enabled: true,
-            budget_tokens: 2048,
-        };
-        let with_thinking = translate_murmur_request_to_anthropic(
-            &request,
-            ModelFamily::Claude4Plus,
-            &on,
-            &cache_default(),
-        )
-        .unwrap();
-        let content = &with_thinking["messages"][0]["content"];
-        assert_eq!(content[0]["type"], "thinking");
-        assert_eq!(content[0]["thinking"], "step by step");
-        assert_eq!(content[0]["signature"], "sig-abc");
-        assert_eq!(content[1]["type"], "text");
-
-        // Disabled → thinking block dropped (sending it would 400).
-        let without = translate_murmur_request_to_anthropic(
-            &request,
-            ModelFamily::Claude4Plus,
-            &thinking_off(),
-            &cache_default(),
-        )
-        .unwrap();
-        assert_eq!(without["messages"][0]["content"][0]["type"], "text");
-    }
+    // Request-side thinking (the table, the plan and replay) is tested in thinking_tests.rs.
 
     #[test]
     fn anthropic_streaming_thinking_then_text() {
@@ -3624,7 +3684,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3830,7 +3890,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3882,7 +3942,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -3937,10 +3997,7 @@ mod tests {
         }))
         .unwrap();
 
-        let thinking_on = ThinkingConfig {
-            enabled: true,
-            budget_tokens: 2048,
-        };
+        let thinking_on = adaptive_thinking();
 
         for (config, expects_ttl) in [
             (cache_default(), false),
@@ -3989,7 +4046,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &empty,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -4004,7 +4061,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &blank_system,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -4026,10 +4083,7 @@ mod tests {
                 ]
             }]),
         );
-        let thinking_on = ThinkingConfig {
-            enabled: true,
-            budget_tokens: 2048,
-        };
+        let thinking_on = adaptive_thinking();
         let translated = translate_murmur_request_to_anthropic(
             &trailing_thinking,
             ModelFamily::Claude4Plus,
@@ -4060,7 +4114,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &dropped_thinking,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_default(),
         )
         .unwrap();
@@ -4083,7 +4137,7 @@ mod tests {
         let translated = translate_murmur_request_to_anthropic(
             &request,
             ModelFamily::Claude4Plus,
-            &thinking_off(),
+            &no_thinking(),
             &cache_off(),
         )
         .unwrap();
@@ -5076,3 +5130,6 @@ mod control_tests;
 
 #[cfg(test)]
 mod image_tests;
+
+#[cfg(test)]
+mod thinking_tests;
