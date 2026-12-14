@@ -1,0 +1,32 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "env-effort-low-haiku-4-5",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-haiku-4-5"
+  ],
+  "env": {
+    "CLAUDE_CODE_EFFORT_LEVEL": "low"
+  },
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-haiku-4-5",
+      "max_tokens": 32000,
+      "output_config": "absent",
+      "thinking": {
+        "budget_tokens": 31999,
+        "type": "enabled",
+        "display": "omitted"
+      }
+    }
+  ]
+}

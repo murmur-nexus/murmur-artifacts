@@ -1,0 +1,44 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "effort-xhigh-no-model",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/effort-xhigh-no-model/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "--reasoning-effort",
+    "xhigh"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": 100,
+      "reasoning": {
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    },
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": "absent",
+      "reasoning": {
+        "effort": "xhigh",
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  ]
+}

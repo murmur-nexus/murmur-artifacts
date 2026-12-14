@@ -1,0 +1,23 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "unlisted-model-effort-low",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/unlisted-model-effort-low/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents",
+    "-m",
+    "grok-mock-2",
+    "--reasoning-effort",
+    "low"
+  ],
+  "env": {},
+  "exit": 1,
+  "stderr_first_line": "warning: grok-mock-2 isn't in the model catalog; ignoring --effort/--reasoning-effort low",
+  "requests": [],
+  "mock_models": "[{\"id\":\"grok-mock-1\",\"object\":\"model\",\"owned_by\":\"mock\",\"api_backend\":\"responses\"}]"
+}

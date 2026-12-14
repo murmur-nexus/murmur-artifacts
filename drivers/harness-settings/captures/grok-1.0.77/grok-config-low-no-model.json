@@ -1,0 +1,44 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "grok-config-low-no-model",
+  "argv": [
+    "--prompt-file",
+    "<run>/grok/grok-config-low-no-model/task.md",
+    "--output-format",
+    "streaming-messages-json",
+    "--no-auto-update",
+    "--disable-web-search",
+    "--no-subagents"
+  ],
+  "env": {
+    "GROK_CONFIG": "{\"models\":{\"default_reasoning_effort\":\"low\"}}"
+  },
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": 100,
+      "reasoning": {
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    },
+    {
+      "path": "/v1/responses",
+      "model": "grok-4.6",
+      "max_output_tokens": "absent",
+      "reasoning": {
+        "effort": "low",
+        "summary": "concise"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  ]
+}

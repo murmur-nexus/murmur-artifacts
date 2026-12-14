@@ -1,0 +1,30 @@
+{
+  "cli": "claude",
+  "version": "2.1.346",
+  "case": "always-thinking-false-sonnet-4-5",
+  "argv": [
+    "--print",
+    "--setting-sources",
+    "",
+    "--tools",
+    "",
+    "--model",
+    "claude-sonnet-4-5",
+    "--settings",
+    "{\"alwaysThinkingEnabled\":false}"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": "⚠ Claude Sonnet 4.5 was retired on November 30, 2026. Consider switching to a newer model.",
+  "requests": [
+    {
+      "path": "/v1/messages",
+      "model": "claude-sonnet-4-5",
+      "max_tokens": 32000,
+      "output_config": "absent",
+      "thinking": {
+        "type": "disabled"
+      }
+    }
+  ]
+}

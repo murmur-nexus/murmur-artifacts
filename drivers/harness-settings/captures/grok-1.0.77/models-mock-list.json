@@ -1,0 +1,19 @@
+{
+  "cli": "grok",
+  "version": "1.0.77",
+  "case": "models-mock-list",
+  "argv": [
+    "models"
+  ],
+  "env": {},
+  "exit": 0,
+  "stderr_first_line": null,
+  "requests": [],
+  "mock_models": "grok-mock-1",
+  "stdout": [
+    "You are using XAI_API_KEY.",
+    "Default model: grok-mock-1",
+    "Available models:",
+    "  * grok-mock-1 (default)"
+  ]
+}
