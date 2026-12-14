@@ -73,12 +73,13 @@ capabilities:
 | `capabilities.env.allow: [HOME, PATH]` | The two variables `describe()` requires; a capsule without either is refused with `E-CAP-019` |
 | `capabilities.harness.paths` `~/.codex` | The login store and Codex's state, which `describe()` declares as a harness need; without it the launch is refused with `E-CAP-021` |
 | `capabilities.network.allow` | The two hosts `describe()` declares; same refusal |
-| `capabilities.shell.allow` | Not a need of the driver: under mur 0.11.0 it is what hands the harness the host's TLS trust store |
+| `capabilities.shell.allow` | Not a need of the driver: it is what hands the harness the host's TLS trust store |
 
 ### The TLS trust store
 
-Under mur 0.11.0 a process harness reads the host's certificate store only when
-`capabilities.shell.allow` is non-empty. Codex verifies HTTPS against that store. Without it, every
+murmur lets a process harness read the host's certificate store only when
+`capabilities.shell.allow` is non-empty (measured under mur 0.11.0; murmur `a8e3f72f` gates the
+grant the same way). Codex verifies HTTPS against that store. Without it, every
 request fails with `invalid peer certificate: UnknownIssuer`, and the turn fails with
 `E-RUN-033 … (harness-error): Connection failed: error sending request`.
 
@@ -514,5 +515,5 @@ cargo test -p driver-codex-cli
 ./scripts/local-install.sh driver-codex-cli <capsule-dir>
 ```
 
-The component exports `murmur:driver/process@0.6.0` and imports no `murmur:*` interface. A local
+The component exports `murmur:driver/process@0.7.0` and imports no `murmur:*` interface. A local
 install is pinned as `local/driver-codex-cli`.

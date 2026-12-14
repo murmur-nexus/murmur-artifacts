@@ -650,6 +650,7 @@ dependencies = [
 name = "driver-claude-code"
 version = "0.0.0"
 dependencies = [
+ "murmur-driver-settings",
  "serde_json",
  "serde_norway",
  "wit-bindgen 0.59.0",
@@ -659,6 +660,7 @@ dependencies = [
 name = "driver-codex-cli"
 version = "0.0.0"
 dependencies = [
+ "murmur-driver-settings",
  "serde_json",
  "serde_norway",
  "wit-bindgen 0.59.0",
@@ -683,6 +685,7 @@ dependencies = [
 name = "driver-grok-build"
 version = "0.0.0"
 dependencies = [
+ "murmur-driver-settings",
  "serde_json",
  "serde_norway",
  "wit-bindgen 0.59.0",
@@ -1973,6 +1976,13 @@ name = "murmur-driver-model-scope"
 version = "0.0.0"
 dependencies = [
  "serde_norway",
+]
+
+[[package]]
+name = "murmur-driver-settings"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

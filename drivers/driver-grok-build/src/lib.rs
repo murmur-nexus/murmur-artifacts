@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use murmur_driver_settings::{check, refuse_unread_keys, Settings, HARNESS_DEFAULT_MODEL};
+pub use murmur_driver_settings::{Declared, Thinking};
 use serde_json::Value;
 
 // ── What this driver drives ───────────────────────────────────────────────────
@@ -762,41 +764,18 @@ pub fn read_login(output: &LoginOutput) -> LoginState {
 /// config is still accepted.
 const ACCEPTED_CONFIG_KEYS: &[&str] = &[];
 
-/// The keys that once set effort or thinking here, each with the manifest field that sets it
-/// now. A capsule still carrying one is refused with a message naming that field, rather than
-/// with the generic unknown-key message. Checked in this order, so `reasoning_effort` is the one
-/// reported when both are present.
-const MOVED_CONFIG_KEYS: &[(&str, &str)] = &[
-    ("reasoning_effort", "inference.effort"),
-    ("thinking", "inference.thinking"),
-];
-
-/// `keys` joined for a refusal, or `none` when there are none.
-fn listed(keys: &[&str]) -> String {
-    if keys.is_empty() {
-        "none".to_string()
-    } else {
-        keys.join(", ")
-    }
-}
-
-/// What `inference.driver.config` sets: nothing, since the driver accepts no key. It exists so
-/// a config is still read, and refused, before anything is planned.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DriverConfig {}
-
 /// Reads `inference.driver.config`, which murmur hands a process driver as compact JSON in
 /// `launch-request.config`.
 ///
-/// An absent config, `{}` and a whitespace-only value all yield [`DriverConfig::default`].
+/// The driver accepts no key: an absent config, `{}` and a whitespace-only value are all taken.
 /// Anything else is refused with a message naming the problem: a key that moved to the manifest
 /// names the field that sets it now.
-pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String> {
+pub fn check_driver_config(config: Option<&str>) -> Result<(), String> {
     let Some(raw) = config else {
-        return Ok(DriverConfig::default());
+        return Ok(());
     };
     if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
+        return Ok(());
     }
     let parsed: Value = serde_json::from_str(raw)
         .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
@@ -804,32 +783,7 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
         return Err("driver: inference.driver.config must be a JSON object".to_string());
     };
 
-    if let Some((key, field)) = MOVED_CONFIG_KEYS
-        .iter()
-        .find(|(key, _)| config.contains_key(*key))
-    {
-        return Err(format!(
-            "driver: inference.driver.config key {key} is not read; set {field} in the capsule's murmur.yaml instead"
-        ));
-    }
-
-    let mut unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // Sorted, so the offending keys come out in a stable order and one manifest fix clears
-        // every one of them.
-        unrecognised.sort();
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            listed(ACCEPTED_CONFIG_KEYS)
-        ));
-    }
-
-    Ok(DriverConfig::default())
+    refuse_unread_keys(config, ACCEPTED_CONFIG_KEYS)
 }
 
 // ── `inference.effort` and `inference.thinking` ──────────────────────────────
@@ -841,39 +795,6 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
 
 /// The artifact name a refusal names as the driver that does not take a value.
 const DRIVER_NAME: &str = "driver-grok-build";
-
-/// What a refusal calls the model when the request names none.
-const HARNESS_DEFAULT_MODEL: &str = "the harness's default model";
-
-/// A thinking setting, as `inference.thinking` spells it. `grok` has no flag or variable that
-/// turns thinking on or off, so this driver takes neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Thinking {
-    Enabled,
-    Disabled,
-}
-
-impl Thinking {
-    /// Both settings, in the order a refusal lists them.
-    const ALL: [Thinking; 2] = [Thinking::Enabled, Thinking::Disabled];
-
-    /// The word the manifest uses.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Thinking::Enabled => "enabled",
-            Thinking::Disabled => "disabled",
-        }
-    }
-}
-
-/// The effort and thinking values the driver takes for one model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Declared {
-    /// Each `inference.effort` word passed on as `--reasoning-effort`; empty takes none.
-    pub effort: &'static [&'static str],
-    /// Each `inference.thinking` setting the driver passes on; empty takes none.
-    pub thinking: &'static [Thinking],
-}
 
 /// The models whose row differs from [`HARNESS_DEFAULT_SETTINGS`]. `grok-4.6` also takes
 /// `xhigh`, which `grok` refuses on `grok-4.5`.
@@ -902,71 +823,15 @@ pub fn declared_for(model: Option<&str>) -> Declared {
         .map_or(HARNESS_DEFAULT_SETTINGS, |(_, declared)| *declared)
 }
 
-/// The request's effort once it is known to be declared for its model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Settings {
-    effort: Option<&'static str>,
-}
-
-/// Holds the request's `effort` and `thinking` to [`declared_for`] its model, after thinking's
-/// own spelling, and refuses the first one the row does not take.
+/// Holds the request's `effort` and `thinking` to [`declared_for`] its model.
 fn check_settings(request: &LaunchRequest) -> Result<Settings, String> {
-    let thinking = match request.thinking.as_deref() {
-        None => None,
-        Some(given) => Some(
-            Thinking::ALL
-                .into_iter()
-                .find(|thinking| thinking.as_str() == given)
-                .ok_or_else(|| {
-                    format!(
-                        "driver: thinking must be enabled or disabled, got {}",
-                        Value::from(given)
-                    )
-                })?,
-        ),
-    };
-    let declared = declared_for(request.model.as_deref());
-    let on = model_arg(request.model.as_deref()).unwrap_or(HARNESS_DEFAULT_MODEL);
-
-    let effort = match request.effort.as_deref() {
-        None => None,
-        Some(given) => Some(
-            declared
-                .effort
-                .iter()
-                .copied()
-                .find(|effort| *effort == given)
-                .ok_or_else(|| {
-                    if declared.effort.is_empty() {
-                        format!(
-                            "driver: effort {given} is not available on {on}, which takes no effort; remove inference.effort"
-                        )
-                    } else {
-                        format!(
-                            "driver: effort {given} is not available on {on}; {DRIVER_NAME} takes effort {} there",
-                            declared.effort.join(", ")
-                        )
-                    }
-                })?,
-        ),
-    };
-    if let Some(thinking) = thinking {
-        if !declared.thinking.contains(&thinking) {
-            let given = thinking.as_str();
-            return Err(if declared.thinking.is_empty() {
-                format!(
-                    "driver: thinking: {given} is not available on {on}, which takes no thinking setting; remove inference.thinking"
-                )
-            } else {
-                let takes: Vec<&str> = declared.thinking.iter().map(|t| t.as_str()).collect();
-                format!(
-                    "driver: thinking: {given} is not available on {on}; {DRIVER_NAME} takes thinking {} there",
-                    takes.join(", ")
-                )
-            });
-        }
-    }
-    Ok(Settings { effort })
+    check(
+        DRIVER_NAME,
+        model_arg(request.model.as_deref()),
+        declared_for(request.model.as_deref()),
+        request.effort.as_deref(),
+        request.thinking.as_deref(),
+    )
 }
 
 // ── launch ───────────────────────────────────────────────────────────────────
@@ -986,7 +851,7 @@ pub struct Launched {
 /// `grok` admits MCP tools by. Any refusal is this function's `Err`, and its message is what the
 /// runtime reports. Every other request is plannable.
 pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
-    parse_driver_config(request.config.as_deref())?;
+    check_driver_config(request.config.as_deref())?;
     let settings = check_settings(&request)?;
     if let Some(bridge) = request.bridge.as_ref() {
         check_bridge_names(bridge)?;
@@ -2427,25 +2292,21 @@ mod tests {
     #[test]
     fn no_config_an_empty_object_or_whitespace_is_accepted() {
         for config in [None, Some("{}"), Some("  \n "), Some("")] {
-            assert_eq!(
-                parse_driver_config(config),
-                Ok(DriverConfig::default()),
-                "{config:?}"
-            );
+            assert_eq!(check_driver_config(config), Ok(()), "{config:?}");
         }
     }
 
     #[test]
     fn an_unrecognised_key_is_refused_sorted_with_the_accepted_keys() {
         assert_eq!(
-            parse_driver_config(Some(r#"{"zeta":1,"alpha":2}"#)),
+            check_driver_config(Some(r#"{"zeta":1,"alpha":2}"#)),
             Err("driver: unrecognised inference.driver.config key(s): alpha, zeta. Accepted keys: none".to_string())
         );
     }
 
     #[test]
     fn a_config_that_is_not_a_json_object_is_refused() {
-        let Err(not_json) = parse_driver_config(Some("{reasoning_effort")) else {
+        let Err(not_json) = check_driver_config(Some("{reasoning_effort")) else {
             panic!("not JSON is refused");
         };
         assert!(
@@ -2454,7 +2315,7 @@ mod tests {
         );
         for config in ["[]", "\"low\"", "3", "null"] {
             assert_eq!(
-                parse_driver_config(Some(config)),
+                check_driver_config(Some(config)),
                 Err("driver: inference.driver.config must be a JSON object".to_string()),
                 "{config}"
             );

@@ -6,7 +6,7 @@ agent file that points the harness at the capsule's tool bridge, and the environ
 keep the operator's other agents' configuration out of the turn. A turn is interrupted with
 `SIGINT`.
 
-It exports `murmur:driver/process@0.6.0`, not `murmur:tool/run`. That export is how the runtime
+It exports `murmur:driver/process@0.7.0`, not `murmur:tool/run`. That export is how the runtime
 tells a process driver from an HTTP driver — both are `runtime: driver` artifacts, and the name
 decides nothing.
 

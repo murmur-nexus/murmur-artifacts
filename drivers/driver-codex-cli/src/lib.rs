@@ -11,6 +11,8 @@
 
 use std::collections::VecDeque;
 
+use murmur_driver_settings::{check, refuse_unread_keys, Settings};
+pub use murmur_driver_settings::{Declared, Thinking};
 use serde_json::Value;
 
 // ── What this driver drives ───────────────────────────────────────────────────
@@ -470,24 +472,6 @@ const ACCEPTED_CONFIG_KEYS: &[&str] = &[REASONING_SUMMARY_KEY];
 /// The key that sets `model_reasoning_summary`.
 const REASONING_SUMMARY_KEY: &str = "reasoning_summary";
 
-/// The keys that once set effort or thinking here, each with the manifest field that sets it
-/// now. A capsule still carrying one is refused with a message naming that field, rather than
-/// with the generic unknown-key message. Checked in this order, so `reasoning_effort` is the one
-/// reported when both are present.
-const MOVED_CONFIG_KEYS: &[(&str, &str)] = &[
-    ("reasoning_effort", "inference.effort"),
-    ("thinking", "inference.thinking"),
-];
-
-/// `keys` joined for a refusal, or `none` when there are none.
-fn listed(keys: &[&str]) -> String {
-    if keys.is_empty() {
-        "none".to_string()
-    } else {
-        keys.join(", ")
-    }
-}
-
 /// The reasoning summary modes `codex` accepts, in its order.
 const REASONING_SUMMARIES: &[&str] = &["auto", "concise", "detailed", "none"];
 
@@ -541,30 +525,7 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
         return Err("driver: inference.driver.config must be a JSON object".to_string());
     };
 
-    if let Some((key, field)) = MOVED_CONFIG_KEYS
-        .iter()
-        .find(|(key, _)| config.contains_key(*key))
-    {
-        return Err(format!(
-            "driver: inference.driver.config key {key} is not read; set {field} in the capsule's murmur.yaml instead"
-        ));
-    }
-
-    let mut unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // Sorted, so the offending keys come out in a stable order and one manifest fix clears
-        // every one of them.
-        unrecognised.sort();
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            listed(ACCEPTED_CONFIG_KEYS)
-        ));
-    }
+    refuse_unread_keys(config, ACCEPTED_CONFIG_KEYS)?;
 
     Ok(DriverConfig {
         reasoning_summary: one_of(
@@ -615,44 +576,11 @@ fn one_of<T: Copy>(
 /// The artifact name a refusal names as the driver that does not take a value.
 const DRIVER_NAME: &str = "driver-codex-cli";
 
-/// What a refusal calls the model when the request names none.
-const HARNESS_DEFAULT_MODEL: &str = "the harness's default model";
-
 /// The `inference.effort` words passed on as `-c model_reasoning_effort="<word>"`, on every
 /// model. `ultra` and `persistent`, which `codex` also takes, are left out: it never sends them
 /// as written (`ultra` becomes `medium`, `xhigh` or `max` by model, `persistent` becomes
 /// `disabled`). `none` is the provider's own word for no reasoning.
 const INFERENCE_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// A thinking setting, as `inference.thinking` spells it. `codex` has no thinking switch
-/// separate from effort, so this driver takes neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Thinking {
-    Enabled,
-    Disabled,
-}
-
-impl Thinking {
-    /// Both settings, in the order a refusal lists them.
-    const ALL: [Thinking; 2] = [Thinking::Enabled, Thinking::Disabled];
-
-    /// The word the manifest uses.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Thinking::Enabled => "enabled",
-            Thinking::Disabled => "disabled",
-        }
-    }
-}
-
-/// The effort and thinking values the driver takes for one model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Declared {
-    /// Each `inference.effort` word passed on as `model_reasoning_effort`; empty takes none.
-    pub effort: &'static [&'static str],
-    /// Each `inference.thinking` setting the driver passes on; empty takes none.
-    pub thinking: &'static [Thinking],
-}
 
 /// What every model takes: no model differs, so there is no per-model table.
 const HARNESS_DEFAULT_SETTINGS: Declared = Declared {
@@ -666,71 +594,15 @@ pub fn declared_for(_model: Option<&str>) -> Declared {
     HARNESS_DEFAULT_SETTINGS
 }
 
-/// The request's effort once it is known to be declared for its model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Settings {
-    effort: Option<&'static str>,
-}
-
-/// Holds the request's `effort` and `thinking` to [`declared_for`] its model, after thinking's
-/// own spelling, and refuses the first one the row does not take.
+/// Holds the request's `effort` and `thinking` to [`declared_for`] its model.
 fn check_settings(request: &LaunchRequest) -> Result<Settings, String> {
-    let thinking = match request.thinking.as_deref() {
-        None => None,
-        Some(given) => Some(
-            Thinking::ALL
-                .into_iter()
-                .find(|thinking| thinking.as_str() == given)
-                .ok_or_else(|| {
-                    format!(
-                        "driver: thinking must be enabled or disabled, got {}",
-                        Value::from(given)
-                    )
-                })?,
-        ),
-    };
-    let declared = declared_for(request.model.as_deref());
-    let on = model_arg(request.model.as_deref()).unwrap_or(HARNESS_DEFAULT_MODEL);
-
-    let effort = match request.effort.as_deref() {
-        None => None,
-        Some(given) => Some(
-            declared
-                .effort
-                .iter()
-                .copied()
-                .find(|effort| *effort == given)
-                .ok_or_else(|| {
-                    if declared.effort.is_empty() {
-                        format!(
-                            "driver: effort {given} is not available on {on}, which takes no effort; remove inference.effort"
-                        )
-                    } else {
-                        format!(
-                            "driver: effort {given} is not available on {on}; {DRIVER_NAME} takes effort {} there",
-                            declared.effort.join(", ")
-                        )
-                    }
-                })?,
-        ),
-    };
-    if let Some(thinking) = thinking {
-        if !declared.thinking.contains(&thinking) {
-            let given = thinking.as_str();
-            return Err(if declared.thinking.is_empty() {
-                format!(
-                    "driver: thinking: {given} is not available on {on}, which takes no thinking setting; remove inference.thinking"
-                )
-            } else {
-                let takes: Vec<&str> = declared.thinking.iter().map(|t| t.as_str()).collect();
-                format!(
-                    "driver: thinking: {given} is not available on {on}; {DRIVER_NAME} takes thinking {} there",
-                    takes.join(", ")
-                )
-            });
-        }
-    }
-    Ok(Settings { effort })
+    check(
+        DRIVER_NAME,
+        model_arg(request.model.as_deref()),
+        declared_for(request.model.as_deref()),
+        request.effort.as_deref(),
+        request.thinking.as_deref(),
+    )
 }
 
 // ── launch ───────────────────────────────────────────────────────────────────

@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+murmur-driver-settings = { path = "../../libs/murmur-driver-settings" }
 serde_json.workspace = true
 wit-bindgen.workspace = true
 

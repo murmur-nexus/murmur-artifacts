@@ -139,6 +139,11 @@ The entries also carry `max_output_tokens` and `context_window`, copied from `dr
 because `mur` requires them of every `models:` entry; under `transport: process` `mur` does not
 use them. `serves_only_listed_models: false` says the driver plans any model id.
 
+**A dated id takes the last row, not its model's row.** `claude` 2.1.346 sends no effort for
+`claude-haiku-4-5-20251001` or `claude-sonnet-4-5-20250929`, yet `inference.effort` is accepted
+with them, so the turn succeeds without it. Name `claude-haiku-4-5` or `claude-sonnet-4-5` to
+have an effort refused instead.
+
 Why the lists are what they are:
 
 | Model | What `claude` does that the list follows |
@@ -577,7 +582,7 @@ from a token count and has no equivalent on the http path. Neither are `server_t
 
 #### What goes out is the run's total, not the turn's
 
-`murmur:driver/process@0.4.0` takes every member of `usage` as **cumulative for the harness
+`murmur:driver/process` takes every member of `usage` as **cumulative for the harness
 run**, and the runtime attributes to each turn only the growth of a member over what it has
 already attributed. `claude` reports the opposite — each `result` line carries that turn's own
 spend and nothing earlier — so the driver adds each turn onto the totals it has already
