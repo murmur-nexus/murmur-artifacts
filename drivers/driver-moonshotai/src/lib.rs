@@ -2,6 +2,9 @@
 // or from cfg(test). Suppress dead_code noise in plain host library builds.
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
+use murmur_driver_settings::{
+    check_effort, check_thinking, parse_thinking, read_driver_config, Thinking,
+};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -21,8 +24,9 @@ struct ModelLimits {
 }
 
 /// How Moonshot lets a request steer one model's reasoning, as its model parameter reference
-/// documents it. Each kind names the request fields the model takes, so the body and the
-/// config checks follow from the kind rather than from the model id.
+/// documents it. Each kind names the `inference.effort` and `inference.thinking` values the
+/// model takes and the request fields they become, so the checks and the body follow from the
+/// kind rather than from the model id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThinkingControl {
     /// Always reasons. Takes top-level `reasoning_effort` and has no `thinking` parameter.
@@ -34,10 +38,38 @@ enum ThinkingControl {
     Switchable,
 }
 
-/// Every model this driver serves, with its limits and its thinking control. This table is the
-/// one place the crate branches on a model id: everything else reads the row `validate_model`
-/// returns. `murmur.yaml`'s `models:` block must declare the same numbers for each entry, and
-/// README.md's "Model limits" table the same ids.
+/// Moonshot's own effort levels for the K3 models, in ascending order of spend. `medium` is
+/// OpenAI's spelling and is not one of them.
+const MOONSHOT_EFFORT: &[&str] = &["low", "high", "max"];
+const ENABLED_ONLY: &[Thinking] = &[Thinking::Enabled];
+const BOTH: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+
+impl ThinkingControl {
+    /// The `inference.effort` values the kind takes, in `murmur.yaml`'s order; each is sent as
+    /// `reasoning_effort` unchanged.
+    fn effort(self) -> &'static [&'static str] {
+        match self {
+            ThinkingControl::ReasoningEffort => MOONSHOT_EFFORT,
+            ThinkingControl::AlwaysOn | ThinkingControl::Switchable => &[],
+        }
+    }
+
+    /// The `inference.thinking` values the kind takes, in `murmur.yaml`'s order. A model that
+    /// always reasons takes `enabled` alone, which sends nothing.
+    fn thinking(self) -> &'static [Thinking] {
+        match self {
+            ThinkingControl::ReasoningEffort | ThinkingControl::AlwaysOn => ENABLED_ONLY,
+            ThinkingControl::Switchable => BOTH,
+        }
+    }
+}
+
+/// Every model this driver serves, with its limits and its thinking control, from
+/// `https://platform.kimi.ai/docs/api/chat` and `https://platform.kimi.ai/docs/models.md`, read
+/// 2026-12-14. This table is the one place the crate branches on a model id: everything else
+/// reads the row `validate_model` returns. `murmur.yaml`'s `models:` block must declare the same
+/// numbers, `effort` and `thinking` for each entry, and README.md's "Model limits" and "Effort
+/// and thinking" tables the same ids; tests keep them in step.
 const SUPPORTED_MODELS: &[(&str, ModelLimits, ThinkingControl)] = &[
     ("kimi-k3.1-pro", K3_LIMITS, ThinkingControl::ReasoningEffort),
     (
@@ -123,19 +155,9 @@ const PROVIDER_FIXED_PARAMS: &[&str] = &[
 // not a convenience.
 
 /// Every key `inference.driver.config` accepts on this driver, sorted so the error message
-/// listing them is stable.
-const ACCEPTED_CONFIG_KEYS: &[&str] = &["reasoning_effort", "response_format", "thinking"];
-
-/// Moonshot's own effort vocabulary, in ascending order of spend. `medium` is OpenAI's spelling
-/// and is not accepted here: each driver owns its provider's vocabulary rather than a
-/// murmur-wide normalisation across providers' effort dials.
-const REASONING_EFFORT_VALUES: &[&str] = &["low", "high", "max"];
-
-/// Moonshot's own default for the models that take `reasoning_effort`. Kept rather than
-/// substituted with a cheaper tier, and stamped on every request to such a model so the
-/// effective value is visible in a recorded request rather than left to drift with the
-/// provider's default.
-const DEFAULT_REASONING_EFFORT: &str = "max";
+/// listing them is stable. `reasoning_effort` and `thinking` are refused naming
+/// `inference.effort` / `inference.thinking`.
+const ACCEPTED_CONFIG_KEYS: &[&str] = &["response_format"];
 
 /// `strict: false` is refused rather than silently upgraded to `true`.
 const STRICT_FALSE_REFUSAL: &str =
@@ -143,98 +165,27 @@ const STRICT_FALSE_REFUSAL: &str =
      strict: false is refused rather than silently upgraded, because a schema the provider does \
      not enforce is not the guarantee this key offers";
 
-/// The dials read from `inference.driver.config`. Parsing knows nothing of the model: whether a
-/// dial applies is checked against the model's [`ThinkingControl`] in `preflight_request`.
+/// What `inference.driver.config` sets on this driver.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct DriverConfig {
-    /// `reasoning_effort` — one of [`REASONING_EFFORT_VALUES`], lowercased. `None` when the key
-    /// is absent; a model that takes the dial then gets [`DEFAULT_REASONING_EFFORT`].
-    reasoning_effort: Option<String>,
-    /// `thinking` — `Some(true)` for `"enabled"`, `Some(false)` for `"disabled"`, `None` when
-    /// the key is absent. A switchable model treats `None` as enabled.
-    thinking: Option<bool>,
     /// `response_format` — validated and normalised (`strict` defaulted to `true`), then
     /// forwarded to the provider body under the same name.
     response_format: Option<Value>,
 }
 
-/// Read the driver-config JSON into the dial set. Runs as the first fallible step of
-/// `run_inner`, before any environment read other than `MURMUR_INFERENCE_DRIVER_CONFIG` itself,
-/// so a rejected config cannot reach the network.
+/// Read the driver-config JSON. Runs as the first fallible step of `run_inner`, before any
+/// environment read other than `MURMUR_INFERENCE_DRIVER_CONFIG` itself, so a rejected config
+/// cannot reach the network.
 ///
-/// An absent config, `{}` and a whitespace-only value all yield [`DriverConfig::default`].
+/// An absent config, a blank value, `null` and `{}` all yield [`DriverConfig::default`].
 fn parse_driver_config(driver_config: Option<&str>) -> Result<DriverConfig, String> {
-    let Some(raw) = driver_config else {
-        return Ok(DriverConfig::default());
-    };
-    if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
-    }
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
-    let Some(config) = parsed.as_object() else {
-        return Err("driver: inference.driver.config must be a JSON object".to_string());
-    };
-
-    let unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
-        ));
-    }
-
+    let config = read_driver_config(driver_config, ACCEPTED_CONFIG_KEYS)?;
     Ok(DriverConfig {
-        reasoning_effort: config
-            .get("reasoning_effort")
-            .map(parse_reasoning_effort)
-            .transpose()?,
-        thinking: config.get("thinking").map(parse_thinking).transpose()?,
         response_format: config
             .get("response_format")
             .map(validate_response_format)
             .transpose()?,
     })
-}
-
-/// Trimmed and matched case-insensitively; sent lowercased. The rejected value appears verbatim
-/// in the error alongside the accepted set, so a manifest holding OpenAI's `medium` says so.
-fn parse_reasoning_effort(value: &Value) -> Result<String, String> {
-    match value {
-        Value::String(raw) => {
-            let normalised = raw.trim().to_ascii_lowercase();
-            if REASONING_EFFORT_VALUES.contains(&normalised.as_str()) {
-                Ok(normalised)
-            } else {
-                Err(format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be one of {}, got \"{raw}\"",
-                    REASONING_EFFORT_VALUES.join(", ")
-                ))
-            }
-        }
-        other => Err(format!(
-            "driver: inference.driver.config 'reasoning_effort' must be a string, got {other}"
-        )),
-    }
-}
-
-/// `"enabled"` or `"disabled"`, trimmed and matched case-insensitively — the spelling
-/// driver-openai, driver-anthropic and driver-deepseek read the same key with.
-fn parse_thinking(value: &Value) -> Result<bool, String> {
-    match value {
-        Value::String(raw) if raw.trim().eq_ignore_ascii_case("enabled") => Ok(true),
-        Value::String(raw) if raw.trim().eq_ignore_ascii_case("disabled") => Ok(false),
-        other => Err(format!(
-            "driver: inference.driver.config 'thinking' must be \"enabled\" or \"disabled\", got {other}"
-        )),
-    }
 }
 
 /// Validate loudly and minimally, then return the object to forward under `response_format`.
@@ -313,6 +264,12 @@ struct MurmurRequest {
     tools: Vec<MurmurTool>,
     #[serde(default)]
     params: Map<String, Value>,
+    /// `inference.effort`, Moonshot's own word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -385,58 +342,42 @@ fn thinking_text(content: &[MurmurContentBlock]) -> Option<String> {
 // ── Request translation ───────────────────────────────────────────────────────
 
 /// Every check that can be made without building a body or touching the network: the model,
-/// then the output cap, then each configured dial against the model's thinking control. A dial
-/// the model cannot honour is refused at any value. Returns the model's thinking control, which
-/// decides the reasoning fields on the body.
+/// then the output cap, then `inference.thinking` and `inference.effort` against the values the
+/// model's thinking control takes. Returns the model's thinking control and the parsed
+/// thinking setting, which decide the reasoning fields on the body.
 fn preflight_request(
     request: &MurmurRequest,
-    config: &DriverConfig,
-) -> Result<ThinkingControl, String> {
+) -> Result<(ThinkingControl, Option<Thinking>), String> {
     let model = request.model.as_str();
     let (limits, control) = validate_model(model)?;
     validate_max_tokens(limits, request.max_tokens)?;
 
-    if config.reasoning_effort.is_some() && control != ThinkingControl::ReasoningEffort {
-        return Err(format!(
-            "driver: inference.driver.config 'reasoning_effort' is not accepted for model \
-             '{model}': Moonshot documents reasoning_effort as not supported on it. Remove the key."
-        ));
+    let thinking = parse_thinking(request.thinking.as_deref())?;
+    if let Some(thinking) = thinking {
+        check_thinking("driver-moonshotai", model, thinking, control.thinking())?;
     }
-    if config.thinking.is_some() {
-        match control {
-            ThinkingControl::ReasoningEffort => {
-                return Err(format!(
-                    "driver: inference.driver.config 'thinking' is not accepted for model \
-                     '{model}': the K3 models always reason and Moonshot exposes no switch to \
-                     turn it off, at any value. Remove the key."
-                ))
-            }
-            ThinkingControl::AlwaysOn => {
-                return Err(format!(
-                    "driver: inference.driver.config 'thinking' is not accepted for model \
-                     '{model}': its thinking is always on and cannot be switched, at any value. \
-                     Remove the key."
-                ))
-            }
-            ThinkingControl::Switchable => {}
-        }
+    if let Some(effort) = request.effort.as_deref() {
+        check_effort("driver-moonshotai", model, effort, control.effort())?;
     }
-    Ok(control)
+    Ok((control, thinking))
 }
 
 /// The body `run_inner` puts on the wire: pre-flight, translate, stamp the streaming flags.
 /// Tests assert on this rather than on a bare translation.
 fn build_provider_request(request: &MurmurRequest, config: &DriverConfig) -> Result<Value, String> {
-    let control = preflight_request(request, config)?;
-    let mut body = translate_murmur_request_to_moonshot(request, config, control)?;
+    let (control, thinking) = preflight_request(request)?;
+    let mut body = translate_murmur_request_to_moonshot(request, config, control, thinking)?;
     stamp_streaming_flags(&mut body);
     Ok(body)
 }
 
+/// The Moonshot body for `request`, whose model has `control` and whose `thinking` is already
+/// parsed and checked as `thinking`.
 fn translate_murmur_request_to_moonshot(
     request: &MurmurRequest,
     config: &DriverConfig,
     control: ThinkingControl,
+    thinking: Option<Thinking>,
 ) -> Result<Value, String> {
     let mut messages = Vec::new();
 
@@ -495,27 +436,27 @@ fn translate_murmur_request_to_moonshot(
     }
 
     match control {
-        // Top-level, not nested under a `reasoning` object, and stamped on every request
-        // including the unconfigured one.
+        // Top-level, not nested under a `reasoning` object, and only when set: unset, the
+        // model reasons at Moonshot's own default.
         ThinkingControl::ReasoningEffort => {
-            let effort = config
-                .reasoning_effort
-                .as_deref()
-                .unwrap_or(DEFAULT_REASONING_EFFORT);
-            body.insert(
-                "reasoning_effort".to_string(),
-                Value::String(effort.to_string()),
-            );
+            if let Some(effort) = &request.effort {
+                body.insert(
+                    "reasoning_effort".to_string(),
+                    Value::String(effort.clone()),
+                );
+            }
         }
-        // Moonshot reads an omitted `thinking` as enabled with `keep: "all"`.
+        // Moonshot reads an omitted `thinking` as enabled with `keep: "all"`; `enabled`, the
+        // one value the model takes, sends nothing.
         ThinkingControl::AlwaysOn => {}
-        // Enabled asks for `keep: "all"`, so the `reasoning_content` this driver replays on
-        // every assistant turn is kept, as it is on the other two kinds.
+        // Sent even when `inference.thinking` is unset: `keep: "all"` sits inside the
+        // `thinking` object and needs its `type`, and it keeps the `reasoning_content` this
+        // driver replays on every assistant turn, as it is on the other two kinds. `enabled`
+        // is Moonshot's own default here.
         ThinkingControl::Switchable => {
-            let thinking = if config.thinking.unwrap_or(true) {
-                json!({"type": "enabled", "keep": "all"})
-            } else {
-                json!({"type": "disabled"})
+            let thinking = match thinking {
+                Some(Thinking::Disabled) => json!({"type": "disabled"}),
+                Some(Thinking::Enabled) | None => json!({"type": "enabled", "keep": "all"}),
             };
             body.insert("thinking".to_string(), thinking);
         }
@@ -1340,8 +1281,8 @@ mod wasm_driver {
         let murmur_request: MurmurRequest = serde_json::from_str(&raw)
             .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
-        // Model and output-cap validation happen inside here, pre-flight: a rejected request
-        // costs no HTTP call.
+        // Model, output-cap, thinking and effort validation happen inside here, pre-flight: a
+        // rejected request costs no HTTP call.
         let provider_request = build_provider_request(&murmur_request, &config)?;
 
         let body = serde_json::to_vec(&provider_request)
@@ -1645,7 +1586,7 @@ mod tests {
         validate_model, DriverConfig, MurmurRequest, ThinkingControl, SUPPORTED_MODELS,
     };
     use murmur_driver_stream::Failure;
-    use serde_json::{json, Value};
+    use serde_json::{json, Map, Value};
 
     // ── Fixtures and helpers ──────────────────────────────────────────────────
 
@@ -1753,20 +1694,83 @@ mod tests {
         assert!(err.contains("'kimi-k2.5'"), "got {err}");
     }
 
-    // ── Scenario 4 — the reasoning fields follow the model's thinking control ─
+    // ── Scenario 4 — effort and thinking follow the model's thinking control ──
+
+    /// `request_for(model, 8192)` with `settings` as its top-level `effort` / `thinking`.
+    fn request_with(model: &str, settings: Value) -> MurmurRequest {
+        let mut request = json!({
+            "model": model,
+            "max_tokens": 8192,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "params": {"seed": 7}
+        });
+        let members: Map<String, Value> = serde_json::from_value(settings).unwrap();
+        request.as_object_mut().unwrap().extend(members);
+        request_from(request)
+    }
+
+    fn build(model: &str, settings: Value) -> Result<Value, String> {
+        build_provider_request(&request_with(model, settings), &DriverConfig::default())
+    }
+
+    /// Every model's lists, written out from Moonshot's pages independently of the code table.
+    const EXPECTED: &[(&str, &[&str], &[&str])] = &[
+        ("kimi-k3.1-pro", &["low", "high", "max"], &["enabled"]),
+        (
+            "kimi-k3.1-pro-highspeed",
+            &["low", "high", "max"],
+            &["enabled"],
+        ),
+        ("kimi-k3", &["low", "high", "max"], &["enabled"]),
+        ("kimi-k2.7-code", &[], &["enabled"]),
+        ("kimi-k2.7-code-highspeed", &[], &["enabled"]),
+        ("kimi-k2.6", &[], &["enabled", "disabled"]),
+    ];
 
     #[test]
-    fn a_k3_model_gets_reasoning_effort_and_no_thinking() {
-        for id in models_of(ThinkingControl::ReasoningEffort) {
-            let body = body_for(&request_for(id, 8192), &DriverConfig::default());
-            assert_eq!(body["reasoning_effort"], json!("max"), "{id}: {body}");
-            assert!(body.get("thinking").is_none(), "{id}: {body}");
+    fn every_row_sends_each_declared_effort_and_refuses_the_rest() {
+        let ids: Vec<&str> = SUPPORTED_MODELS.iter().map(|(id, _, _)| *id).collect();
+        let covered: Vec<&str> = EXPECTED.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(covered, ids, "every row of SUPPORTED_MODELS is checked");
+        for (model, effort, _) in EXPECTED {
+            for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                let built = build(model, json!({"effort": level}));
+                if effort.contains(&level) {
+                    let body = built.unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                    assert_eq!(body["reasoning_effort"], json!(level), "{model}");
+                    assert!(body.get("thinking").is_none(), "{model} {level}: {body}");
+                } else if effort.is_empty() {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}, which takes \
+                             no effort; remove inference.effort"
+                        ))
+                    );
+                } else {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}; \
+                             driver-moonshotai takes effort low, high, max there"
+                        ))
+                    );
+                }
+            }
+        }
+    }
 
-            let low = body_for(
-                &request_for(id, 8192),
-                &config(r#"{"reasoning_effort":"low"}"#),
-            );
-            assert_eq!(low["reasoning_effort"], json!("low"), "{id}: {low}");
+    #[test]
+    fn a_k3_model_sends_reasoning_effort_only_when_set_and_never_thinking() {
+        for id in models_of(ThinkingControl::ReasoningEffort) {
+            for settings in [json!({}), json!({"thinking": "enabled"})] {
+                let body = build(id, settings.clone()).unwrap();
+                assert!(body.get("reasoning_effort").is_none(), "{id} {settings}");
+                assert!(body.get("thinking").is_none(), "{id} {settings}");
+            }
+            let both = build(id, json!({"effort": "low", "thinking": "enabled"})).unwrap();
+            assert_eq!(both["reasoning_effort"], json!("low"), "{id}");
+            assert!(both.get("thinking").is_none(), "{id}: {both}");
         }
     }
 
@@ -1775,144 +1779,159 @@ mod tests {
         let ids = models_of(ThinkingControl::AlwaysOn);
         assert_eq!(ids, ["kimi-k2.7-code", "kimi-k2.7-code-highspeed"]);
         for id in ids {
-            let body = body_for(&request_for(id, 8192), &DriverConfig::default());
-            assert!(body.get("reasoning_effort").is_none(), "{id}: {body}");
-            assert!(body.get("thinking").is_none(), "{id}: {body}");
+            for settings in [json!({}), json!({"thinking": "enabled"})] {
+                let body = build(id, settings.clone()).unwrap();
+                assert!(body.get("reasoning_effort").is_none(), "{id} {settings}");
+                assert!(body.get("thinking").is_none(), "{id} {settings}");
+            }
         }
     }
 
     #[test]
-    fn kimi_k2_6_gets_a_thinking_switch_that_keeps_reasoning_when_enabled() {
+    fn kimi_k2_6_keeps_reasoning_unless_thinking_is_disabled() {
         assert_eq!(models_of(ThinkingControl::Switchable), ["kimi-k2.6"]);
 
-        for raw in [
-            "{}",
-            r#"{"thinking":"enabled"}"#,
-            r#"{"thinking":" Enabled "}"#,
+        for settings in [
+            json!({}),
+            json!({"thinking": null}),
+            json!({"thinking": "enabled"}),
         ] {
-            let body = body_for(&request_for("kimi-k2.6", 8192), &config(raw));
+            let body = build("kimi-k2.6", settings.clone()).unwrap();
             assert_eq!(
                 body["thinking"],
                 json!({"type": "enabled", "keep": "all"}),
-                "{raw}: {body}"
+                "{settings}: {body}"
             );
-            assert!(body.get("reasoning_effort").is_none(), "{raw}: {body}");
+            assert!(body.get("reasoning_effort").is_none(), "{settings}: {body}");
         }
 
-        let disabled = body_for(
-            &request_for("kimi-k2.6", 8192),
-            &config(r#"{"thinking":"disabled"}"#),
-        );
+        let disabled = build("kimi-k2.6", json!({"thinking": "disabled"})).unwrap();
         assert_eq!(disabled["thinking"], json!({"type": "disabled"}));
         assert!(disabled.get("reasoning_effort").is_none(), "{disabled}");
     }
 
     #[test]
-    fn reasoning_effort_on_a_k2_model_is_refused_naming_the_key_and_the_model() {
-        for id in ["kimi-k2.7-code", "kimi-k2.7-code-highspeed", "kimi-k2.6"] {
-            let err = build_provider_request(
-                &request_for(id, 8192),
-                &config(r#"{"reasoning_effort":"high"}"#),
+    fn thinking_disabled_is_refused_on_every_model_that_always_reasons() {
+        for (model, _, thinking) in EXPECTED {
+            if thinking.contains(&"disabled") {
+                continue;
+            }
+            assert_eq!(
+                build(model, json!({"thinking": "disabled"})).map(|_| ()),
+                Err(format!(
+                    "driver: thinking: disabled is not available on {model}; driver-moonshotai \
+                     takes thinking enabled there"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_thinking_value_other_than_enabled_or_disabled_is_refused_naming_it() {
+        for model in ["kimi-k3", "kimi-k2.6"] {
+            assert_eq!(
+                build(model, json!({"thinking": "auto"})).map(|_| ()),
+                Err(r#"driver: thinking must be enabled or disabled, got "auto""#.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn the_model_and_the_cap_are_checked_before_the_settings_and_thinking_before_effort() {
+        assert!(
+            build("kimi-k2.5", json!({"effort": "medium", "thinking": "auto"}))
+                .unwrap_err()
+                .contains("'kimi-k2.5' is not supported")
+        );
+
+        let over_cap = request_from(json!({
+            "model": "kimi-k2.6",
+            "max_tokens": 262_145,
+            "messages": [],
+            "effort": "low",
+            "thinking": "auto"
+        }));
+        assert!(build_provider_request(&over_cap, &DriverConfig::default())
+            .unwrap_err()
+            .contains("exceeds the Moonshot max_completion_tokens ceiling"),);
+
+        assert_eq!(
+            build(
+                "kimi-k3",
+                json!({"effort": "medium", "thinking": "disabled"})
             )
-            .expect_err("Moonshot documents reasoning_effort as not supported on K2");
-            assert_eq!(
-                err,
-                format!(
-                    "driver: inference.driver.config 'reasoning_effort' is not accepted for \
-                     model '{id}': Moonshot documents reasoning_effort as not supported on it. \
-                     Remove the key."
-                )
-            );
+            .map(|_| ()),
+            Err(
+                "driver: thinking: disabled is not available on kimi-k3; driver-moonshotai \
+                 takes thinking enabled there"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn absent_and_null_settings_build_the_same_body() {
+        for (model, ..) in EXPECTED {
+            let absent = build(model, json!({})).unwrap();
+            let null = build(model, json!({"effort": null, "thinking": null})).unwrap();
+            assert_eq!(null, absent, "{model}");
         }
     }
 
     #[test]
-    fn thinking_on_a_k3_model_is_refused_at_any_value_with_the_k3_reason() {
-        for id in models_of(ThinkingControl::ReasoningEffort) {
-            for raw in [r#"{"thinking":"enabled"}"#, r#"{"thinking":"disabled"}"#] {
-                let err = build_provider_request(&request_for(id, 8192), &config(raw))
-                    .expect_err("the K3 models have no thinking switch");
-                assert_eq!(
-                    err,
-                    format!(
-                        "driver: inference.driver.config 'thinking' is not accepted for model \
-                         '{id}': the K3 models always reason and Moonshot exposes no switch to \
-                         turn it off, at any value. Remove the key."
-                    )
-                );
-            }
-        }
+    fn params_cannot_override_a_reasoning_member_the_driver_set() {
+        let request = request_from(json!({
+            "model": "kimi-k3",
+            "max_tokens": 8192,
+            "messages": [],
+            "effort": "low",
+            "params": {"reasoning_effort": "max"}
+        }));
+        let body = body_for(&request, &DriverConfig::default());
+        assert_eq!(body["reasoning_effort"], json!("low"));
+
+        let request = request_from(json!({
+            "model": "kimi-k2.6",
+            "max_tokens": 8192,
+            "messages": [],
+            "thinking": "disabled",
+            "params": {"thinking": {"type": "enabled"}}
+        }));
+        let body = body_for(&request, &DriverConfig::default());
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
     }
 
-    #[test]
-    fn thinking_on_a_k2_7_code_model_is_refused_at_any_value() {
-        for id in models_of(ThinkingControl::AlwaysOn) {
-            for raw in [r#"{"thinking":"enabled"}"#, r#"{"thinking":"disabled"}"#] {
-                let err = build_provider_request(&request_for(id, 8192), &config(raw))
-                    .expect_err("K2.7 Code's thinking cannot be switched");
-                assert_eq!(
-                    err,
-                    format!(
-                        "driver: inference.driver.config 'thinking' is not accepted for model \
-                         '{id}': its thinking is always on and cannot be switched, at any \
-                         value. Remove the key."
-                    )
-                );
-            }
-        }
-    }
+    // ── Scenario 5 — inference.driver.config ──────────────────────────────────
 
     #[test]
-    fn an_unknown_thinking_value_is_refused_naming_the_value_and_the_accepted_pair() {
-        for (raw, shown) in [
-            (r#"{"thinking":"auto"}"#, r#""auto""#),
-            (r#"{"thinking":true}"#, "true"),
+    fn each_moved_config_key_is_refused_naming_its_manifest_field() {
+        for (raw, key, field) in [
+            (
+                r#"{"reasoning_effort":"high"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+            (
+                r#"{"thinking":"enabled"}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            (
+                r#"{"thinking":"disabled","reasoning_effort":"low","response_format":{}}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
         ] {
-            let err = parse_driver_config(Some(raw)).expect_err("only enabled or disabled");
             assert_eq!(
-                err,
-                format!(
-                    "driver: inference.driver.config 'thinking' must be \"enabled\" or \
-                     \"disabled\", got {shown}"
-                )
+                parse_driver_config(Some(raw)),
+                Err(format!(
+                    "driver: inference.driver.config key {key} is not read; set {field} in the \
+                     capsule's murmur.yaml instead"
+                )),
+                "{raw}"
             );
         }
     }
-
-    // ── Scenario 5 — `reasoning_effort` vocabulary ────────────────────────────
-
-    #[test]
-    fn reasoning_effort_medium_is_refused_naming_the_value_and_the_accepted_set() {
-        let err = parse_driver_config(Some(r#"{"reasoning_effort":"medium"}"#))
-            .expect_err("medium is OpenAI's vocabulary, not Moonshot's");
-        assert_eq!(
-            err,
-            "driver: inference.driver.config 'reasoning_effort' must be one of low, high, max, \
-             got \"medium\""
-        );
-
-        assert_eq!(
-            config(r#"{"reasoning_effort":"low"}"#).reasoning_effort,
-            Some("low".to_string())
-        );
-        assert_eq!(
-            config(r#"{"reasoning_effort":"HIGH"}"#).reasoning_effort,
-            Some("high".to_string())
-        );
-        assert_eq!(
-            config(r#"{"reasoning_effort":" max "}"#).reasoning_effort,
-            Some("max".to_string())
-        );
-
-        let err = parse_driver_config(Some(r#"{"reasoning_effort":3}"#))
-            .expect_err("a non-string effort must be refused");
-        assert_eq!(
-            err,
-            "driver: inference.driver.config 'reasoning_effort' must be a string, got 3"
-        );
-    }
-
-    // ── Scenario 6 — unrecognised keys ────────────────────────────────────────
 
     #[test]
     fn unrecognised_config_keys_are_reported_sorted_with_the_accepted_set() {
@@ -1921,27 +1940,84 @@ mod tests {
         assert_eq!(
             err,
             "driver: unrecognised inference.driver.config key(s): stroe, verbosity. \
-             Accepted keys: reasoning_effort, response_format, thinking"
+             Accepted keys: response_format"
         );
     }
 
     #[test]
-    fn absent_empty_and_whitespace_configs_all_parse_to_the_default() {
-        assert_eq!(parse_driver_config(None).unwrap(), DriverConfig::default());
-        assert_eq!(
-            parse_driver_config(Some("{}")).unwrap(),
-            DriverConfig::default()
-        );
-        assert_eq!(
-            parse_driver_config(Some("   ")).unwrap(),
-            DriverConfig::default()
-        );
-        assert!(DriverConfig::default().reasoning_effort.is_none());
-        assert!(DriverConfig::default().thinking.is_none());
+    fn absent_empty_null_and_whitespace_configs_all_parse_to_the_default() {
+        for raw in [None, Some("{}"), Some("   "), Some("null")] {
+            assert_eq!(
+                parse_driver_config(raw).unwrap(),
+                DriverConfig::default(),
+                "{raw:?}"
+            );
+        }
         assert!(DriverConfig::default().response_format.is_none());
 
-        assert!(parse_driver_config(Some("not json")).is_err());
-        assert!(parse_driver_config(Some("[]")).is_err());
+        assert!(parse_driver_config(Some("not json"))
+            .unwrap_err()
+            .starts_with("driver: inference.driver.config is not valid JSON: "));
+        assert_eq!(
+            parse_driver_config(Some("[]")),
+            Err("driver: inference.driver.config must be a JSON object".to_string())
+        );
+    }
+
+    #[test]
+    fn every_manifest_model_declares_the_effort_and_thinking_of_its_row() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).unwrap();
+        assert!(manifest.get("inference_settings").is_none());
+        let list = |entry: &serde_norway::Value, key: &str, id: &str| -> Vec<String> {
+            entry
+                .get(key)
+                .unwrap_or_else(|| panic!("models.{id} declares no {key}"))
+                .as_sequence()
+                .unwrap_or_else(|| panic!("models.{id}.{key} is not a list"))
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let declared: Vec<(String, Vec<String>, Vec<String>)> = manifest["models"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| {
+                let id = id.as_str().unwrap();
+                (
+                    id.to_string(),
+                    list(entry, "effort", id),
+                    list(entry, "thinking", id),
+                )
+            })
+            .collect();
+        let table: Vec<(String, Vec<String>, Vec<String>)> = SUPPORTED_MODELS
+            .iter()
+            .map(|(id, _, control)| {
+                (
+                    id.to_string(),
+                    control.effort().iter().map(|e| e.to_string()).collect(),
+                    control
+                        .thinking()
+                        .iter()
+                        .map(|t| t.as_str().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(declared, table);
+        let expected: Vec<(String, Vec<String>, Vec<String>)> = EXPECTED
+            .iter()
+            .map(|(id, effort, thinking)| {
+                (
+                    id.to_string(),
+                    effort.iter().map(|e| e.to_string()).collect(),
+                    thinking.iter().map(|t| t.to_string()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(table, expected);
     }
 
     // ── Scenario 7 — effort on the body ───────────────────────────────────────
@@ -1949,18 +2025,20 @@ mod tests {
     #[test]
     fn reasoning_effort_reaches_the_body_top_level_in_the_provider_vocabulary() {
         let unconfigured = body_for(&simple_request(), &DriverConfig::default());
-        assert_eq!(
-            unconfigured["reasoning_effort"],
-            json!("max"),
-            "the provider default is stamped, not omitted"
-        );
         assert!(
-            unconfigured.get("reasoning").is_none(),
-            "the effort dial is top-level on Chat Completions, not nested"
+            unconfigured.get("reasoning_effort").is_none(),
+            "an unset effort is left to Moonshot's default: {unconfigured}"
         );
 
-        let low = body_for(&simple_request(), &config(r#"{"reasoning_effort":"low"}"#));
+        let low = body_for(
+            &request_with("kimi-k3", json!({"effort": "low"})),
+            &DriverConfig::default(),
+        );
         assert_eq!(low["reasoning_effort"], json!("low"));
+        assert!(
+            low.get("reasoning").is_none(),
+            "the effort dial is top-level on Chat Completions, not nested"
+        );
     }
 
     // ── Scenario 8 — fixed parameters ─────────────────────────────────────────
@@ -2140,7 +2218,11 @@ mod tests {
         let parse_at = run_inner
             .find("parse_driver_config(")
             .expect("run_inner must parse the driver config");
-        for later in ["INFERENCE_ENDPOINT_VAR", "dispatch_request("] {
+        for later in [
+            "INFERENCE_ENDPOINT_VAR",
+            "build_provider_request(",
+            "dispatch_request(",
+        ] {
             let at = run_inner
                 .find(later)
                 .unwrap_or_else(|| panic!("run_inner must reference {later}"));
@@ -2646,6 +2728,7 @@ mod tests {
             &orphan_tool,
             &DriverConfig::default(),
             ThinkingControl::ReasoningEffort,
+            None,
         )
         .expect_err("a tool result with no call to attach to must be refused");
         assert_eq!(
@@ -2663,6 +2746,7 @@ mod tests {
             &bad_role,
             &DriverConfig::default(),
             ThinkingControl::ReasoningEffort,
+            None,
         )
         .expect_err("an unknown role must be named, not dropped");
         assert_eq!(err, "driver: unsupported message role 'developer'");
@@ -2674,12 +2758,14 @@ mod tests {
                 &orphan_tool,
                 &DriverConfig::default(),
                 ThinkingControl::ReasoningEffort,
+                None,
             )
             .unwrap_err(),
             translate_murmur_request_to_moonshot(
                 &bad_role,
                 &DriverConfig::default(),
                 ThinkingControl::ReasoningEffort,
+                None,
             )
             .unwrap_err(),
         ] {
@@ -2932,16 +3018,28 @@ mod tests {
 
         #[derive(serde::Deserialize)]
         struct Manifest {
-            models: BTreeMap<String, Limits>,
+            models: BTreeMap<String, Entry>,
             #[serde(default)]
             serves_only_listed_models: Option<bool>,
         }
-        #[derive(Debug, PartialEq, serde::Deserialize)]
+        /// One `models:` entry; any key outside these fails the parse.
+        #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Limits {
+        struct Entry {
             max_output_tokens: u32,
             context_window: u32,
             #[serde(default)]
+            max_input_tokens: Option<u32>,
+            // Held to the code table by every_manifest_model_declares_the_effort_and_thinking_of_its_row.
+            #[serde(rename = "effort")]
+            _effort: Vec<String>,
+            #[serde(rename = "thinking")]
+            _thinking: Vec<String>,
+        }
+        #[derive(Debug, PartialEq)]
+        struct Limits {
+            max_output_tokens: u32,
+            context_window: u32,
             max_input_tokens: Option<u32>,
         }
 
@@ -2953,7 +3051,18 @@ mod tests {
             Some(true),
             "drivers/driver-moonshotai/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside SUPPORTED_MODELS; drop the key in the same change if that check ever loosens"
         );
-        let models = manifest.models;
+        let models: BTreeMap<String, Limits> = manifest
+            .models
+            .into_iter()
+            .map(|(id, entry)| {
+                let limits = Limits {
+                    max_output_tokens: entry.max_output_tokens,
+                    context_window: entry.context_window,
+                    max_input_tokens: entry.max_input_tokens,
+                };
+                (id, limits)
+            })
+            .collect();
         assert!(!models.is_empty(), "murmur.yaml's models: block is empty");
         for (id, limits) in &models {
             assert!(

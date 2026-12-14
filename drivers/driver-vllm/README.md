@@ -39,7 +39,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-vllm
-    version: "0.2.0"
+    version: "0.3.0"
     runtime: driver
     gateway:
       endpoint: http://127.0.0.1:8000/v1   # loopback http, or any https URL
@@ -49,6 +49,8 @@ inference:
   transport: http
   model: llama31-8b-instruct               # whatever `GET /v1/models` lists; passed through unchanged
   max_tokens: 1024                         # required: the driver declares no model limits
+  effort: low                              # optional, chat surface only; see Effort and thinking
+  thinking: enabled                        # optional, chat surface only
   driver:
     artifact: murmur/driver-vllm
     config:
@@ -68,6 +70,8 @@ context:
 | `context.max_tokens` | strongly advised | — without it murmur warns `W-RUN-009` at launch, knows no context window, does not compact, and refuses an `on-task-start` seed. Set it to the server's context length (vLLM: `--max-model-len`) |
 | `gateway.endpoint` | yes | — the server's OpenAI base URL, usually ending in `/v1` |
 | `gateway.keyless: true` or `gateway.api_key` | one of them | — `keyless: true` for a server started without a key; `api_key` for one started with one (vLLM: `--api-key`). Neither is `E-CAP-018`; both is `E-MAN-003` |
+| `inference.effort` | no | unset — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset — see [Effort and thinking](#effort-and-thinking) |
 | `inference.driver.config` | no | `{}` — see [Config keys](#config-keys) |
 
 `gateway.endpoint` takes `https://` to any host and `http://` only to
@@ -136,13 +140,15 @@ HTTP 404: <body> — driver: no route at <path>; gateway.endpoint must be the se
 | `completions` | `POST <endpoint>/completions` | one `prompt` string; text only |
 
 **Chat** sends `model`, `max_tokens`, `messages`, `tools` when the runtime
-offers any, the configured `temperature` and `structured_outputs`, then
+offers any, the configured `temperature` and `structured_outputs`,
+`reasoning_effort` and `chat_template_kwargs` when
+[effort and thinking](#effort-and-thinking) are set, then
 `stream: true` and `stream_options: {"include_usage": true}`. The system prompt,
 trimmed, is the first message. An assistant turn goes back with its text and its
 tool calls (`content: null` when it carried no text); a `thinking` block is
 never sent back. A tool result goes back as a `tool` message with its
-`tool_call_id`. The driver sends no `tool_choice`, `parallel_tool_calls`,
-`max_completion_tokens` or `reasoning_effort`, so the server's defaults apply.
+`tool_call_id`. The driver sends no `tool_choice`, `parallel_tool_calls` or
+`max_completion_tokens`, so the server's defaults apply.
 
 **Completions** sends `model`, `max_tokens`, `prompt`, the configured
 `temperature` and `structured_outputs`, then the same two streaming flags. The
@@ -157,7 +163,9 @@ the wire carries:
 ```
 
 and a model trained to continue after `<<` (Minitaur) sees exactly that.
-Thinking blocks are left out. Tool definitions are not sent: the runtime offers
+Thinking blocks are left out, and `inference.effort` and `inference.thinking`
+are refused: the surface has no chat template and no `reasoning_effort`. Tool
+definitions are not sent: the runtime offers
 every capsule at least the `session-status` tool, and on this surface the model
 cannot see or call it. A history that holds a tool call or a tool result is
 refused before any request, `<index>` counting the request's messages from 0:
@@ -173,12 +181,16 @@ on a raw prompt format of its own, where a chat template would get in the way.
 ## Config keys
 
 `inference.driver.config` accepts three keys, all optional. Every other key —
-`extra_body`, `guided_choice` and `reasoning_effort` included — is refused by
-name on the first inference call, before any request:
+`extra_body` and `guided_choice` included — is refused by name on the first
+inference call, before any request:
 
 ```text
 driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: structured_outputs, surface, temperature
 ```
+
+`reasoning_effort` and `thinking` are refused naming the manifest field that
+carries them, ahead of any other key (see
+[Effort and thinking](#effort-and-thinking)).
 
 | Key | Accepted values | Default | Body field |
 |---|---|---|---|
@@ -186,13 +198,15 @@ driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted ke
 | `temperature` | a number at least `0`, no upper bound | not sent: the server's default | `temperature`, exactly as written (`1` stays `1`) |
 | `structured_outputs` | a non-empty object; its `choice`, when present, a non-empty array of strings | not sent | `structured_outputs`, verbatim, at the top level, on either surface |
 
-An absent config, `{}` and a whitespace-only one take the defaults. The
+An absent config, `null`, `{}` and a whitespace-only one take the defaults. The
 refusals:
 
 | Config | Refused with |
 |---|---|
 | not JSON | `driver: inference.driver.config is not valid JSON: <error>` |
 | JSON but not an object | `driver: inference.driver.config must be a JSON object` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
 | `surface` anything else | `driver: inference.driver.config 'surface' must be "chat" or "completions", got <value>` |
 | `temperature` negative or not a number | `driver: inference.driver.config 'temperature' must be a number at least 0, got <value>` |
 | `structured_outputs` empty or not an object | `driver: inference.driver.config 'structured_outputs' must be a non-empty object, got <value>` |
@@ -235,6 +249,86 @@ them, and nothing at all for other unknown fields). That is why this driver has
 no free-form body pass-through and refuses `guided_choice` by name. Another
 OpenAI compatible server may ignore `structured_outputs` itself, in which case
 the answer is not constrained; check one response by hand.
+
+## Effort and thinking
+
+The driver reads `inference.effort` and `inference.thinking` from the top level
+of each request, where murmur puts them. It needs a `mur` that sends them:
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
+`mur` refuses `murmur.yaml`'s `inference_settings:` block (`E-BLD-005` at build,
+`E-REG-011` at install).
+
+The driver lists no models, so `murmur.yaml` declares the values it takes on any
+model under a top-level `inference_settings:`, and murmur refuses any other
+value at launch with `E-RUN-070`:
+
+| `inference_settings` | Values |
+|---|---|
+| `effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `thinking` | `enabled`, `disabled` |
+
+Sources, read 2026-12-14:
+
+- vLLM's chat request model
+  ([`protocol.py`](https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/entrypoints/openai/chat_completion/protocol.py)):
+  `reasoning_effort` "Currently supported values are none, minimal, low, medium,
+  high, xhigh, and max". `none` is not declared: `thinking: disabled` is the off
+  switch.
+- vLLM's [reasoning outputs](https://docs.vllm.ai/en/latest/features/reasoning_outputs.html)
+  page: "Automatic enable_thinking Activation" (a `reasoning_effort` of `none`
+  injects `enable_thinking=false`, any other value `true`, and an explicit
+  `chat_template_kwargs.enable_thinking` wins); the notes under the supported
+  models (Qwen3, Granite 4.2 and Gemma 4 templates read `enable_thinking`;
+  Granite 3.2, DeepSeek-V3.1 and Holo2 read `thinking`); "Mapping Reasoning
+  Efforts" (`--reasoning-effort-map` keys `none, minimal, low, medium, high,
+  xhigh, max`); "Request-Level Override" (a request's `chat_template_kwargs`
+  beat `--default-chat-template-kwargs`).
+- `vllm/renderers/hf.py` `resolve_chat_template_kwargs`: only the kwargs the
+  served template references are kept, so a name the template does not read is
+  dropped.
+
+On the chat surface:
+
+| Setting | Body member |
+|---|---|
+| `inference.effort: E` | `"reasoning_effort": E` |
+| `inference.thinking: enabled` | `"chat_template_kwargs": {"enable_thinking": true, "thinking": true}` |
+| `inference.thinking: disabled` | `"chat_template_kwargs": {"enable_thinking": false, "thinking": false}` |
+| `effort: E` with `thinking: enabled` | both members |
+| both unset | neither member: the body is the one 0.2.0 sent |
+
+Both template names go out because a model's chat template reads one or the
+other, and vLLM drops the one the served template does not reference. The words
+are passed on unchanged; how a model reads an effort is the server's
+`--reasoning-effort-map` and the model's template. A member the driver set wins
+over the same key in `params`, so a `params` `reasoning_effort` or
+`chat_template_kwargs` reaches the server only while the matching setting is
+unset. The completions surface takes neither setting.
+
+A value the driver does not take, or a combination the server would contradict,
+fails the run before any request is sent, never retried. `<model>` is the
+request's `inference.model`. The checks run after the empty-model check and
+before the image and history checks, in the order of this table:
+
+| Request | Refusal |
+|---|---|
+| `thinking` other than `enabled` / `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| an effort not in the list | `driver: effort <E> is not available on <model>; driver-vllm takes effort minimal, low, medium, high, xhigh, max there` |
+| `disabled` with any effort | `driver: inference.effort <E> needs thinking, and inference.thinking is disabled on <model>; remove one of them` |
+| `surface: completions` with an effort | `driver: inference.effort is not available on the completions surface, which has no chat template; remove inference.effort or set surface: chat` |
+| `surface: completions` with a thinking setting | `driver: inference.thinking is not available on the completions surface, which has no chat template; remove inference.thinking or set surface: chat` |
+
+vLLM turns any effort but `none` into `enable_thinking=true`, so an effort sent
+with `thinking: disabled` would meet a contradicting `chat_template_kwargs`;
+the driver refuses the pair instead. The combination is named before the
+surface, so a capsule that fixes it on the completions surface still learns
+that both settings must go. Both lists hold every value, so `check_thinking`'s
+own refusal (`driver: thinking: <T> is not available on <model>; …`) cannot
+occur on this driver.
+
+`reasoning_effort` and `thinking` under `inference.driver.config` are refused
+before anything else, naming `inference.effort` and `inference.thinking`
+(see [Config keys](#config-keys)).
 
 ## Streaming
 

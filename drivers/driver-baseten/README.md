@@ -34,7 +34,7 @@ first.
 ```yaml
 artifacts:
   - name: murmur/driver-baseten
-    version: "0.10.0"
+    version: "0.11.0"
     runtime: driver
     gateway:
       endpoint: https://inference.baseten.co/v1
@@ -43,10 +43,9 @@ artifacts:
 inference:
   transport: http
   model: zai-org/GLM-5.3
+  effort: max
   driver:
     artifact: murmur/driver-baseten
-    config:
-      reasoning_effort: max
 ```
 
 A capsule running GLM 5.3 on `driver-zai` moves to Baseten by changing this
@@ -60,6 +59,8 @@ manifest changes.
 | `gateway.endpoint` | yes | — |
 | `gateway.api_key` | yes, unless the entry declares `keyless: true` | — without either, the launch fails with `E-CAP-018` |
 | `inference.max_tokens` | no | from the host; ceiling `262144` |
+| `inference.effort` | no | unset: no `reasoning_effort` is sent — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset: nothing is sent; `enabled` is the only value |
 | `inference.driver.config` | no | `{}` — see below |
 
 ## Model scope
@@ -105,13 +106,15 @@ Whether the runtime reads that block depends on the murmur release:
 
 ## Config keys
 
-`inference.driver.config` accepts exactly two keys. Every other key,
-`thinking`, `clear_thinking` and `chat_template_args` included, is refused by
-name on the first inference call, before any HTTP request is dispatched.
+`inference.driver.config` accepts exactly one key, `replay_reasoning`. A
+config that is absent, blank, `null` or `{}` reads as empty. Every other key is
+refused on the first inference call, before any HTTP request is dispatched:
+`reasoning_effort` and `thinking`, which earlier versions read, are refused
+naming `inference.effort` and `inference.thinking`, and any other key,
+`clear_thinking` and `chat_template_args` included, is refused as unrecognised.
 
 | Key | Required | Default | Accepted values | Provider body field |
 |---|---|---|---|---|
-| `reasoning_effort` | no | `high` | `low`, `high`, `max`, trimmed and matched case-insensitively | top-level `reasoning_effort` |
 | `replay_reasoning` | no | `true` | `true`, `false`, as a JSON boolean only | `chat_template_args.clear_thinking`, sent as the opposite value |
 
 `replay_reasoning` decides whether earlier turns' reasoning goes back to
@@ -119,20 +122,54 @@ Baseten; [Reasoning across turns](#reasoning-across-turns) gives what each
 setting sends and costs. A string such as `"false"`, a number or `null` is
 refused rather than read as a boolean.
 
-## How Baseten expresses effort
+## Effort and thinking
+
+`inference.effort` and `inference.thinking` are set at the top of the
+capsule's `inference:` block. `mur` checks each against the lists
+`murmur.yaml` declares under `models:` and refuses any other value at launch
+with `E-RUN-070`; the driver checks them again before any request, because an
+older `mur` reaches it too.
+
+| Model | `effort` | `thinking` |
+|---|---|---|
+| `zai-org/GLM-5.3` | `low`, `high`, `max` | `enabled` |
+
+Source: Baseten's reasoning guide for the GLM 5.3 models, read 2026-12-14.
 
 | Fact, from Baseten's reasoning guide | What the driver does |
 |---|---|
-| GLM 5.3 takes `reasoning_effort` of `none`, `low`, `high` or `max`, and defaults to `high` | accepts `low`, `high` and `max`, sent lowercased and top-level on the body |
-| "`none` runs at `low`" on the GLM 5.3 models | refuses `none` with its own message, naming the model and pointing at `low`, before any HTTP call. A capsule asking for no reasoning would otherwise get `low` reasoning and pay for it |
-| Reasoning is on by default for GLM 5.3. `chat_template_args.enable_thinking: false` is accepted, "but responses can still include `reasoning_content`" | never sends `enable_thinking`: there is no off switch to offer. The driver's `chat_template_args` holds only `clear_thinking`, from `replay_reasoning`, and `chat_template_args` stays refused as a config key |
-| Baseten's gateway accepts `minimal`, `medium` and `xhigh` too, but the guide lists none of them for GLM 5.3 | refuses each by name, with the rejected value quoted back alongside the accepted set. It never maps one onto another tier |
+| GLM 5.3 takes `reasoning_effort` of `none`, `low`, `high` or `max`, and defaults to `high` | declares `low`, `high` and `max`, and sends the one set as written |
+| "`none` runs at `low`" on the GLM 5.3 models | does not declare `none`: a capsule asking for no reasoning would get `low` reasoning and pay for it |
+| Reasoning is on by default for GLM 5.3. `chat_template_args.enable_thinking: false` is accepted, "but responses can still include `reasoning_content`" | declares `thinking: [enabled]` only, and never sends `enable_thinking`: there is no off switch to offer |
+| Baseten's gateway accepts `minimal`, `medium` and `xhigh` too, but the guide lists none of them for GLM 5.3 | does not declare them, and never maps one onto another tier |
 
-**`high` is what an operator gets by saying nothing.** That is Baseten's own
-default for GLM 5.3, kept rather than substituted. It is stamped explicitly on
-every request, including the unconfigured one, so the effective tier is visible
-in a recorded request and cannot drift when Baseten changes its default. A
-capsule that wants the deepest reasoning sets `max`.
+What reaches the body:
+
+| Setting | Body |
+|---|---|
+| `effort: E` | `"reasoning_effort": E`, top-level |
+| `thinking: enabled` | nothing: it is the model's only mode |
+| both unset | no `reasoning_effort`, and Baseten runs its own default, `high` |
+
+`chat_template_args` is `{"clear_thinking": !replay_reasoning}` on every
+request, whatever the two settings say. A `reasoning_effort` in the
+request's `params` never overrides a set `inference.effort`: a key the body
+already holds wins.
+
+The refusals, each before any request:
+
+| Case | Refusal |
+|---|---|
+| `inference.effort` outside the list, `none` included | `driver: effort <E> is not available on zai-org/GLM-5.3; driver-baseten takes effort low, high, max there` |
+| `inference.thinking: disabled` | `driver: thinking: disabled is not available on zai-org/GLM-5.3; driver-baseten takes thinking enabled there` |
+| `inference.thinking` other than `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| `reasoning_effort` under `inference.driver.config` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` under `inference.driver.config` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+
+Version 0.11.0 needs murmur 0.16.0 or later, the first release that sends
+`effort` and `thinking` to a driver and reads them under `models:`. An older
+`mur` refuses this `murmur.yaml` with `E-BLD-005` at `mur build` and
+`E-REG-011` at `mur install`.
 
 ## Reasoning across turns
 
@@ -328,7 +365,7 @@ defines no member for it. A key that is unusable is never an error.
 ## Compaction with `hook-compact`
 
 `hook-compact`'s summary call has no tools and reasons like every request. At
-`reasoning_effort: high` or `max` a summary call can take longer than the
+effort `high`, the default, or `max` a summary call can take longer than the
 30-second default hook deadline. The task then fails with `E-RUN-040` "hook
 'hook-compact' on-compaction exceeded its 30s execution deadline". A capsule
 that compacts on `zai-org/GLM-5.3` raises the deadline:
@@ -399,13 +436,12 @@ any request is sent.
 |---|---|
 | `inference.driver.config` not JSON | `driver: inference.driver.config is not valid JSON: <serde error>` |
 | `inference.driver.config` not an object | `driver: inference.driver.config must be a JSON object` |
-| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_effort, replay_reasoning` |
-| `reasoning_effort: none` | `driver: inference.driver.config 'reasoning_effort' cannot be "none" on driver-baseten: Baseten runs none at low on zai-org/GLM-5.3, which always reasons. Set it to "low".` |
-| any other `reasoning_effort` string | `driver: inference.driver.config 'reasoning_effort' must be one of low, high, max, got "<raw>"` |
-| a non-string `reasoning_effort` | `driver: inference.driver.config 'reasoning_effort' must be a string, got <json>` |
+| `reasoning_effort` or `thinking` in the config | the moved-key refusals under [Effort and thinking](#effort-and-thinking) |
+| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: replay_reasoning` |
 | a `replay_reasoning` that is not a JSON boolean, `"false"` and `null` included | `driver: inference.driver.config 'replay_reasoning' must be a boolean, got <json>` |
 | `inference.model` | `driver: model '<m>' is not supported by driver-baseten. Supported models: zai-org/GLM-5.3.` |
 | `inference.max_tokens` | `driver: inference.max_tokens <n> exceeds the Baseten max_tokens ceiling of 262144 for zai-org/GLM-5.3` |
+| `inference.thinking`, then `inference.effort` | the refusals under [Effort and thinking](#effort-and-thinking), in that order |
 | an `image` block in any message | `driver: driver-baseten sends text only and refuses an image block` |
 | a `tool` message with no `tool_call_id` | `driver: tool message is missing required field 'tool_call_id'` |
 | an unknown message role | `driver: unsupported message role '<role>'` |

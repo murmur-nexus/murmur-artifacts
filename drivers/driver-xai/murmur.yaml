@@ -1,7 +1,13 @@
 name: driver-xai
-version: 0.4.0
+version: 0.5.0
 runtime: driver
-description: "xAI inference driver — grok-4.7, grok-4.6 and grok-build-0.1 on the Responses API, stateless with response storage off and each turn's encrypted reasoning sent back, with reasoning_effort and response_format config keys"
+description: |
+  xAI inference driver for grok-4.7, grok-4.6 and grok-build-0.1 on the Responses API, stateless
+  with response storage off and each turn's encrypted reasoning sent back. Sends inference.effort
+  as `reasoning: {effort}`, refusing a value the model does not take before any request; every
+  model always reasons, so inference.thinking takes only enabled, which sends nothing. With
+  effort unset no reasoning member is sent. inference.driver.config takes one key,
+  response_format.
 requires_files:
   - driver_xai.wasm
 
@@ -22,13 +28,20 @@ auth:
 serves_only_listed_models: true
 
 # The limits of each model this driver serves; src/lib.rs's SUPPORTED_MODELS holds the same numbers.
+# `effort` and `thinking` are the inference.effort and inference.thinking values the model takes; README.md's "Effort and thinking" table cites each list.
 models:
   grok-4.7:
     max_output_tokens: 128000
     context_window: 500000
+    effort: [low, medium, high, xhigh]
+    thinking: [enabled]
   grok-4.6:
     max_output_tokens: 128000
     context_window: 500000
+    effort: [low, medium, high, xhigh]
+    thinking: [enabled]
   grok-build-0.1:
     max_output_tokens: 128000
     context_window: 256000
+    effort: []
+    thinking: [enabled]

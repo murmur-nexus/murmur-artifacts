@@ -1,7 +1,10 @@
 name: driver-zai
-version: 0.12.0
+version: 0.13.0
 runtime: driver
-description: "Z.ai inference driver — glm-5.3 on the Chat Completions surface, with reasoning_effort, replay_reasoning and thinking config keys"
+description: |
+  Z.ai inference driver for glm-5.3 on the Chat Completions surface. Sends inference.effort as
+  `reasoning_effort`, refusing a value glm-5.3 does not take, and thinking: disabled, before any
+  request; with effort unset it sends none. inference.driver.config takes replay_reasoning.
 requires_files:
   - driver_zai.wasm
 
@@ -22,7 +25,10 @@ auth:
 serves_only_listed_models: true
 
 # The limits of each model this driver serves; src/lib.rs's SUPPORTED_MODELS holds the same numbers.
+# `effort` and `thinking` are the inference.effort and inference.thinking values the model takes; README.md's "Effort and thinking" table cites each list.
 models:
   glm-5.3:
     max_output_tokens: 131072
     context_window: 1048576
+    effort: [low, high, max]
+    thinking: [enabled]

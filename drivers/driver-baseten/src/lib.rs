@@ -2,6 +2,9 @@
 // or from cfg(test). Suppress dead_code noise in plain host library builds.
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
+use murmur_driver_settings::{
+    check_effort, check_thinking, parse_thinking, read_driver_config, Thinking,
+};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -21,32 +24,56 @@ struct ModelLimits {
     context_window: u64,
 }
 
-/// Every model this driver serves, with its limits. This table is the classification seam a
-/// second model would be added at — nothing else in the crate branches on the model name — and
-/// `murmur.yaml`'s `models:` block must declare the same numbers for each entry.
-const SUPPORTED_MODELS: &[(&str, ModelLimits)] = &[(
-    "zai-org/GLM-5.3",
-    ModelLimits {
+/// One model this driver serves: its limits and the `inference.effort` / `inference.thinking`
+/// values it takes, in `murmur.yaml`'s order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelRow {
+    id: &'static str,
+    limits: ModelLimits,
+    /// The `reasoning_effort` values the model takes.
+    effort: &'static [&'static str],
+    /// The `inference.thinking` values the model takes.
+    thinking: &'static [Thinking],
+}
+
+/// The effort tiers `zai-org/GLM-5.3` runs at on Baseten, in ascending order of spend. Baseten's
+/// gateway enum also holds `minimal`, `medium` and `xhigh`, which its reasoning guide does not
+/// list for GLM 5.3, so they are not declared and never mapped onto another tier. `none` is not
+/// declared either: Baseten accepts it for GLM 5.3 but runs it at `low`, so a capsule asking for
+/// no reasoning would get reasoning it did not ask for.
+const GLM_5_3_EFFORT: &[&str] = &["low", "high", "max"];
+
+/// GLM 5.3 always reasons on Baseten: its `enable_thinking: false` still returns reasoning, so
+/// the model has no off switch and the driver never sends one.
+const ALWAYS_THINKS: &[Thinking] = &[Thinking::Enabled];
+
+/// Every model this driver serves. This table is the classification seam a second model would
+/// be added at — nothing else in the crate branches on the model name — and `murmur.yaml`'s
+/// `models:` block must declare the same limits, effort and thinking for each entry.
+const SUPPORTED_MODELS: &[ModelRow] = &[ModelRow {
+    id: "zai-org/GLM-5.3",
+    limits: ModelLimits {
         max_output_tokens: 262_144,
         #[cfg(test)]
         context_window: 1_048_576,
     },
-)];
+    effort: GLM_5_3_EFFORT,
+    thinking: ALWAYS_THINKS,
+}];
 
 /// Look the model up by its exact id — no case folding, no prefix match — before a request
 /// body is built, so an unsupported model costs no HTTP call. Baseten serves `-Fast` and
 /// `-Flash` variants of the same model under their own ids; they are refused like any other.
-fn validate_model(model: &str) -> Result<&'static ModelLimits, String> {
+fn validate_model(model: &str) -> Result<&'static ModelRow, String> {
     SUPPORTED_MODELS
         .iter()
-        .find(|(id, _)| *id == model)
-        .map(|(_, limits)| limits)
+        .find(|row| row.id == model)
         .ok_or_else(|| {
             format!(
                 "driver: model '{model}' is not supported by driver-baseten. Supported models: {}.",
                 SUPPORTED_MODELS
                     .iter()
-                    .map(|(id, _)| *id)
+                    .map(|row| row.id)
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -71,25 +98,9 @@ fn validate_max_tokens(model: &str, limits: &ModelLimits, max_tokens: u64) -> Re
 // any HTTP request is dispatched — a declared setting that is parsed and ignored is a defect,
 // not a convenience.
 
-/// Every key `inference.driver.config` accepts on this driver, sorted so the error message
-/// listing them is stable.
-const ACCEPTED_CONFIG_KEYS: &[&str] = &["reasoning_effort", "replay_reasoning"];
-
-/// The effort tiers `zai-org/GLM-5.3` runs at on Baseten, in ascending order of spend. Baseten's
-/// gateway enum also holds `minimal`, `medium` and `xhigh`, which its reasoning guide does not
-/// list for GLM 5.3, so they are refused here by name and never mapped onto another tier.
-const REASONING_EFFORT_VALUES: &[&str] = &["low", "high", "max"];
-
-/// Baseten's own default for `zai-org/GLM-5.3`. Stamped on every request so the effective tier
-/// is visible in a recorded request rather than left to drift with the provider's default.
-const DEFAULT_REASONING_EFFORT: &str = "high";
-
-/// `none` is refused with its own message rather than the generic wrong-value one: Baseten
-/// accepts it for GLM 5.3 but runs it at `low`, so a capsule asking for no reasoning would get
-/// reasoning it did not ask for and be billed for it.
-const REASONING_EFFORT_NONE_REFUSAL: &str = "driver: inference.driver.config 'reasoning_effort' \
-     cannot be \"none\" on driver-baseten: Baseten runs none at low on zai-org/GLM-5.3, which \
-     always reasons. Set it to \"low\".";
+/// Every key `inference.driver.config` accepts on this driver. `reasoning_effort` and `thinking`
+/// are refused naming `inference.effort` / `inference.thinking`, which replaced them.
+const ACCEPTED_CONFIG_KEYS: &[&str] = &["replay_reasoning"];
 
 /// Earlier assistant turns carry their `reasoning_content` unless a capsule sets
 /// `replay_reasoning: false`, so an unconfigured capsule sends the history Baseten produced.
@@ -98,9 +109,6 @@ const DEFAULT_REPLAY_REASONING: bool = true;
 /// The dials read from `inference.driver.config`.
 #[derive(Debug, Clone, PartialEq)]
 struct DriverConfig {
-    /// `reasoning_effort` — one of [`REASONING_EFFORT_VALUES`], lowercased. An unconfigured
-    /// capsule gets [`DEFAULT_REASONING_EFFORT`].
-    reasoning_effort: String,
     /// `replay_reasoning` — whether earlier assistant messages carry `reasoning_content`. An
     /// unconfigured capsule gets [`DEFAULT_REPLAY_REASONING`].
     replay_reasoning: bool,
@@ -109,7 +117,6 @@ struct DriverConfig {
 impl Default for DriverConfig {
     fn default() -> Self {
         DriverConfig {
-            reasoning_effort: DEFAULT_REASONING_EFFORT.to_string(),
             replay_reasoning: DEFAULT_REPLAY_REASONING,
         }
     }
@@ -119,65 +126,11 @@ impl Default for DriverConfig {
 /// `run_inner`, before any environment read other than `MURMUR_INFERENCE_DRIVER_CONFIG` itself,
 /// so a rejected config cannot reach the network.
 ///
-/// An absent config, `{}` and a whitespace-only value all yield [`DriverConfig::default`].
+/// An absent config, a blank value, `null` and `{}` all yield [`DriverConfig::default`].
 fn parse_driver_config(driver_config: Option<&str>) -> Result<DriverConfig, String> {
-    let Some(raw) = driver_config else {
-        return Ok(DriverConfig::default());
-    };
-    if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
-    }
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
-    let Some(config) = parsed.as_object() else {
-        return Err("driver: inference.driver.config must be a JSON object".to_string());
-    };
-
-    let unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
-        ));
-    }
-
-    let reasoning_effort = parse_reasoning_effort(config.get("reasoning_effort"))?;
+    let config = read_driver_config(driver_config, ACCEPTED_CONFIG_KEYS)?;
     let replay_reasoning = parse_replay_reasoning(config.get("replay_reasoning"))?;
-    Ok(DriverConfig {
-        reasoning_effort,
-        replay_reasoning,
-    })
-}
-
-/// Trimmed and matched case-insensitively; sent lowercased. The rejected value appears verbatim
-/// in the error alongside the accepted set, so a manifest holding `medium` says so.
-fn parse_reasoning_effort(value: Option<&Value>) -> Result<String, String> {
-    match value {
-        None => Ok(DEFAULT_REASONING_EFFORT.to_string()),
-        Some(Value::String(raw)) => {
-            let normalised = raw.trim().to_ascii_lowercase();
-            if REASONING_EFFORT_VALUES.contains(&normalised.as_str()) {
-                Ok(normalised)
-            } else if normalised == "none" {
-                Err(REASONING_EFFORT_NONE_REFUSAL.to_string())
-            } else {
-                Err(format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be one of {}, got \"{raw}\"",
-                    REASONING_EFFORT_VALUES.join(", ")
-                ))
-            }
-        }
-        Some(other) => Err(format!(
-            "driver: inference.driver.config 'reasoning_effort' must be a string, got {other}"
-        )),
-    }
+    Ok(DriverConfig { replay_reasoning })
 }
 
 /// Only a JSON boolean is accepted: `"false"`, `0` and `null` are refused rather than coerced.
@@ -211,6 +164,12 @@ struct MurmurRequest {
     /// non-string or blank value means "no key" and is never an error.
     #[serde(default)]
     prompt_cache_key: Value,
+    /// `inference.effort`, the provider's own word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -324,10 +283,18 @@ fn request_headers(request: &MurmurRequest, body_len: usize) -> Vec<(&'static st
 
 // ── Request translation ───────────────────────────────────────────────────────
 
-/// Every check that can be made without building a body or touching the network.
+/// Every check that can be made without building a body or touching the network, in order:
+/// the model, `max_tokens`, `thinking`'s word, the thinking and effort the model takes, then the
+/// image refusal.
 fn preflight_request(request: &MurmurRequest) -> Result<(), String> {
-    let limits = validate_model(&request.model)?;
-    validate_max_tokens(&request.model, limits, request.max_tokens)?;
+    let row = validate_model(&request.model)?;
+    validate_max_tokens(&request.model, &row.limits, request.max_tokens)?;
+    if let Some(thinking) = parse_thinking(request.thinking.as_deref())? {
+        check_thinking("driver-baseten", row.id, thinking, row.thinking)?;
+    }
+    if let Some(effort) = request.effort.as_deref() {
+        check_effort("driver-baseten", row.id, effort, row.effort)?;
+    }
     let has_image = request.messages.iter().any(|message| {
         message
             .content
@@ -415,12 +382,15 @@ fn translate_murmur_request_to_baseten(
         body.insert("tools".to_string(), Value::Array(tools));
     }
 
-    // Top-level, not nested under a `reasoning` object, and stamped on every request including
-    // the unconfigured one.
-    body.insert(
-        "reasoning_effort".to_string(),
-        Value::String(config.reasoning_effort.clone()),
-    );
+    // `inference.effort`, forwarded as written, top-level rather than nested under a
+    // `reasoning` object, and only when set: unset, Baseten runs GLM 5.3 at its own default.
+    // `inference.thinking` adds nothing: `enabled` is the only value the model takes.
+    if let Some(effort) = &request.effort {
+        body.insert(
+            "reasoning_effort".to_string(),
+            Value::String(effort.clone()),
+        );
+    }
 
     // GLM-5.3's chat template reads `clear_thinking` (default `false`) and, when it is `true`,
     // renders each earlier turn's reasoning as an empty think block. Stamped on every request so
@@ -1147,8 +1117,8 @@ mod wasm_driver {
         let murmur_request: MurmurRequest = serde_json::from_str(&raw)
             .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
-        // Model, output-cap and image checks happen inside here, pre-flight: a rejected request
-        // costs no HTTP call.
+        // Model, output-cap, effort, thinking and image checks happen inside here, pre-flight: a
+        // rejected request costs no HTTP call.
         let provider_request = build_provider_request(&murmur_request, &config)?;
 
         let body = serde_json::to_vec(&provider_request)
@@ -1470,7 +1440,7 @@ mod tests {
         UsageTokens, SESSION_AFFINITY_HEADER, SUPPORTED_MODELS,
     };
     use murmur_driver_stream::Failure;
-    use serde_json::{json, Value};
+    use serde_json::{json, Map, Value};
 
     // ── Fixtures and helpers ──────────────────────────────────────────────────
 
@@ -1516,8 +1486,24 @@ mod tests {
         parse_driver_config(Some(raw)).expect("fixture config must parse")
     }
 
-    fn effort_config(raw: &str) -> Result<DriverConfig, String> {
-        parse_driver_config(Some(&json!({ "reasoning_effort": raw }).to_string()))
+    /// `request` with `settings`' members (`effort`, `thinking`) added at the top level, where
+    /// murmur puts them.
+    fn with_settings(request: Value, settings: Value) -> MurmurRequest {
+        let mut request = request;
+        let members: Map<String, Value> = serde_json::from_value(settings).unwrap();
+        request.as_object_mut().unwrap().extend(members);
+        request_from(request)
+    }
+
+    /// The body for a one-message request on `model` carrying `settings`, with the default
+    /// config.
+    fn build(model: &str, settings: Value) -> Result<Value, String> {
+        let request = json!({
+            "model": model,
+            "max_tokens": 8192,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        });
+        build_provider_request(&with_settings(request, settings), &DriverConfig::default())
     }
 
     fn body_for(request: &MurmurRequest, config: &DriverConfig) -> Value {
@@ -1714,13 +1700,152 @@ mod tests {
         );
     }
 
-    // ── S3 — each config value is accepted or refused by name ─────────────────
+    // ── S3 — effort and thinking ──────────────────────────────────────────────
+
+    /// Each model's lists, written out from Baseten's pages independently of SUPPORTED_MODELS.
+    const EXPECTED: &[(&str, &[&str], &[&str])] =
+        &[("zai-org/GLM-5.3", &["low", "high", "max"], &["enabled"])];
 
     #[test]
-    fn absent_empty_whitespace_and_empty_object_configs_stamp_high() {
+    fn every_row_sends_each_declared_effort_and_refuses_the_rest() {
+        let ids: Vec<&str> = SUPPORTED_MODELS.iter().map(|row| row.id).collect();
+        let covered: Vec<&str> = EXPECTED.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(covered, ids, "every row of SUPPORTED_MODELS is checked");
+        for (model, effort, _) in EXPECTED {
+            for level in [
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ] {
+                let built = build(model, json!({"effort": level}));
+                if effort.contains(&level) {
+                    let body = built.unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                    assert_eq!(body["reasoning_effort"], json!(level), "{model}");
+                    assert!(
+                        body.get("reasoning").is_none(),
+                        "effort is top-level: {body}"
+                    );
+                    assert_eq!(body["chat_template_args"], json!({"clear_thinking": false}));
+                    assert_no_forbidden_key(&body);
+                } else {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}; \
+                             driver-baseten takes effort low, high, max there"
+                        ))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effort_none_is_refused_listing_the_three_tiers() {
+        assert_eq!(
+            build(MODEL, json!({"effort": "none"})).map(|_| ()),
+            Err(
+                "driver: effort none is not available on zai-org/GLM-5.3; driver-baseten \
+                 takes effort low, high, max there"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn effort_is_forwarded_as_written_so_another_spelling_is_refused() {
+        for raw in [" HIGH ", "Max", "medium", "maximum"] {
+            assert_eq!(
+                build(MODEL, json!({"effort": raw})).map(|_| ()),
+                Err(format!(
+                    "driver: effort {raw} is not available on zai-org/GLM-5.3; driver-baseten \
+                     takes effort low, high, max there"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_enabled_and_unset_send_nothing_and_an_effort_rides_alongside() {
+        let unset = build(MODEL, json!({})).unwrap();
+        assert!(unset.get("reasoning_effort").is_none(), "{unset}");
+        let enabled = build(MODEL, json!({"thinking": "enabled"})).unwrap();
+        assert_eq!(enabled, unset, "enabled adds nothing");
+        assert_no_forbidden_key(&enabled);
+        for level in ["low", "high", "max"] {
+            let body = build(MODEL, json!({"effort": level, "thinking": "enabled"})).unwrap();
+            let mut expected = unset.clone();
+            expected["reasoning_effort"] = json!(level);
+            assert_eq!(body, expected, "{level}");
+        }
+    }
+
+    #[test]
+    fn thinking_disabled_is_refused_naming_enabled() {
+        for settings in [
+            json!({"thinking": "disabled"}),
+            json!({"thinking": "disabled", "effort": "low"}),
+        ] {
+            assert_eq!(
+                build(MODEL, settings.clone()).map(|_| ()),
+                Err(
+                    "driver: thinking: disabled is not available on zai-org/GLM-5.3; \
+                     driver-baseten takes thinking enabled there"
+                        .to_string()
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_thinking_value_other_than_enabled_or_disabled_is_refused_naming_it() {
+        assert_eq!(
+            build(MODEL, json!({"thinking": "on", "effort": "medium"})).map(|_| ()),
+            Err(r#"driver: thinking must be enabled or disabled, got "on""#.to_string())
+        );
+    }
+
+    #[test]
+    fn an_unlisted_model_and_an_oversized_cap_are_refused_before_the_settings() {
+        assert!(build(
+            "zai-org/GLM-4.6",
+            json!({"thinking": "off", "effort": "none"})
+        )
+        .unwrap_err()
+        .contains("is not supported by driver-baseten"));
+        let request = with_settings(
+            json!({"model": MODEL, "max_tokens": 262_145, "messages": []}),
+            json!({"thinking": "off", "effort": "none"}),
+        );
+        assert!(build_provider_request(&request, &DriverConfig::default())
+            .unwrap_err()
+            .contains("exceeds the Baseten max_tokens ceiling"));
+    }
+
+    #[test]
+    fn the_settings_are_refused_before_an_image_block() {
+        let request = with_settings(
+            json!({"model": MODEL, "max_tokens": 1024, "messages": [
+                {"role": "user", "content": [{"type": "image", "source": {"media_type": "image/png", "data": "QUJD"}}]}
+            ]}),
+            json!({"effort": "medium"}),
+        );
+        assert!(build_provider_request(&request, &DriverConfig::default())
+            .unwrap_err()
+            .starts_with("driver: effort medium is not available"));
+    }
+
+    #[test]
+    fn absent_null_and_unset_settings_build_the_same_body() {
+        let absent = build(MODEL, json!({})).unwrap();
+        let null = build(MODEL, json!({"effort": null, "thinking": null})).unwrap();
+        assert_eq!(null, absent);
+    }
+
+    #[test]
+    fn absent_blank_null_and_empty_object_configs_build_the_default_body_with_no_effort() {
         let expected = body_for(&simple_request(), &DriverConfig::default());
-        assert_eq!(expected["reasoning_effort"], json!("high"));
-        for raw in [None, Some(""), Some("   "), Some("{}")] {
+        assert!(expected.get("reasoning_effort").is_none(), "{expected}");
+        for raw in [None, Some(""), Some("   "), Some("null"), Some("{}")] {
             let config = parse_driver_config(raw).expect("a default config must parse");
             assert_eq!(config, DriverConfig::default(), "config {raw:?}");
             assert_eq!(
@@ -1732,78 +1857,72 @@ mod tests {
     }
 
     #[test]
-    fn low_high_and_max_are_sent_lowercased_at_the_top_level() {
-        for (raw, sent) in [
-            ("low", "low"),
-            (" HIGH ", "high"),
-            ("max", "max"),
-            ("Max\t", "max"),
-        ] {
-            let body = body_for(&simple_request(), &effort_config(raw).unwrap());
-            assert_eq!(body["reasoning_effort"], json!(sent), "effort {raw:?}");
-            assert!(
-                body.get("reasoning").is_none(),
-                "effort is top-level: {body}"
-            );
-        }
-    }
-
-    #[test]
-    fn none_is_refused_with_its_own_message_in_any_case_or_padding() {
-        for raw in ["none", "NONE", " None ", "\tnone\n"] {
-            assert_eq!(
-                effort_config(raw).unwrap_err(),
-                "driver: inference.driver.config 'reasoning_effort' cannot be \"none\" on \
-                 driver-baseten: Baseten runs none at low on zai-org/GLM-5.3, which always \
-                 reasons. Set it to \"low\".",
-                "effort {raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn effort_tiers_glm_5_3_does_not_have_are_refused_with_the_raw_value_quoted() {
-        for raw in ["medium", "xhigh", "minimal", " Medium ", "maximum"] {
-            assert_eq!(
-                effort_config(raw).unwrap_err(),
-                format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be one of low, \
-                     high, max, got \"{raw}\""
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn a_non_string_reasoning_effort_is_refused() {
-        for (raw, shown) in [
-            (r#"{"reasoning_effort":3}"#, "3"),
-            (r#"{"reasoning_effort":true}"#, "true"),
-            (r#"{"reasoning_effort":null}"#, "null"),
+    fn reasoning_effort_and_thinking_in_the_config_are_refused_naming_their_manifest_fields() {
+        for (raw, key, field) in [
             (
-                r#"{"reasoning_effort":{"level":"max"}}"#,
-                r#"{"level":"max"}"#,
+                r#"{"reasoning_effort":"high"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+            (
+                r#"{"reasoning_effort":3}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+            (
+                r#"{"thinking":"enabled"}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            (
+                r#"{"thinking":"enabled","replay_reasoning":false}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            (
+                r#"{"thinking":"enabled","reasoning_effort":"max","store":false}"#,
+                "reasoning_effort",
+                "inference.effort",
             ),
         ] {
             assert_eq!(
                 parse_driver_config(Some(raw)).unwrap_err(),
                 format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be a string, got \
-                     {shown}"
-                )
+                    "driver: inference.driver.config key {key} is not read; set {field} in the \
+                     capsule's murmur.yaml instead"
+                ),
+                "config {raw}"
             );
         }
+    }
+
+    #[test]
+    fn the_config_is_refused_before_the_endpoint_and_the_request_in_run_inner() {
+        // `run_inner` is wasm-only, so its statement order is asserted from the source: a config
+        // refusal is the one reported, ahead of every settings refusal and of any request.
+        let source = include_str!("lib.rs");
+        let run_inner = &source[source.find("fn run_inner(").expect("run_inner must exist")..];
+        let config_at = run_inner
+            .find("parse_driver_config(")
+            .expect("run_inner must read the driver config");
+        let endpoint_at = run_inner
+            .find("INFERENCE_ENDPOINT_VAR")
+            .expect("run_inner must read the endpoint");
+        let build_at = run_inner
+            .find("build_provider_request(")
+            .expect("run_inner must build the body");
+        assert!(config_at < endpoint_at && endpoint_at < build_at);
     }
 
     #[test]
     fn unrecognised_config_keys_are_reported_sorted_with_the_accepted_set() {
         assert_eq!(
             parse_driver_config(Some(
-                r#"{"thinking":"enabled","chat_template_args":{},"clear_thinking":true,"reasoning_effort":"max","replay_reasoning":false}"#
+                r#"{"enable_thinking":false,"chat_template_args":{},"clear_thinking":true,"replay_reasoning":false}"#
             ))
             .unwrap_err(),
             "driver: unrecognised inference.driver.config key(s): chat_template_args, \
-             clear_thinking, thinking. Accepted keys: reasoning_effort, replay_reasoning"
+             clear_thinking, enable_thinking. Accepted keys: replay_reasoning"
         );
     }
 
@@ -1850,7 +1969,9 @@ mod tests {
 
     #[test]
     fn a_request_with_tools_becomes_the_chat_completions_body() {
-        let body = body_for(&tools_request(), &config(r#"{"reasoning_effort":"max"}"#));
+        let mut request = tools_request();
+        request.effort = Some("max".to_string());
+        let body = body_for(&request, &DriverConfig::default());
 
         let keys: Vec<&str> = body
             .as_object()
@@ -1932,7 +2053,8 @@ mod tests {
                 "messages": [{"role": "user", "content": "injected"}],
                 "reasoning_effort": "medium",
                 "chat_template_args": {"enable_thinking": false, "clear_thinking": true}
-            }
+            },
+            "effort": "high"
         }));
         let body = body_for(&request, &DriverConfig::default());
         assert_eq!(body["model"], json!(MODEL));
@@ -1962,7 +2084,10 @@ mod tests {
             body.get("tools").is_none(),
             "no tools declared means no member: {body}"
         );
-        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "unset effort: {body}"
+        );
         assert_eq!(body["chat_template_args"], json!({"clear_thinking": false}));
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
@@ -3322,10 +3447,10 @@ mod tests {
     #[test]
     fn manifest_models_block_matches_the_source_model_table() {
         let mut block = String::from("models:\n");
-        for (id, limits) in SUPPORTED_MODELS {
+        for row in SUPPORTED_MODELS {
             block.push_str(&format!(
-                "  {id}:\n    max_output_tokens: {}\n    context_window: {}\n",
-                limits.max_output_tokens, limits.context_window
+                "  {}:\n    max_output_tokens: {}\n    context_window: {}\n",
+                row.id, row.limits.max_output_tokens, row.limits.context_window
             ));
         }
         assert_eq!(
@@ -3345,6 +3470,50 @@ mod tests {
     }
 
     #[test]
+    fn every_manifest_model_declares_the_effort_and_thinking_of_its_row() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).unwrap();
+        assert!(manifest.get("inference_settings").is_none());
+        let list = |entry: &serde_norway::Value, key: &str, id: &str| -> Vec<String> {
+            entry
+                .get(key)
+                .unwrap_or_else(|| panic!("models.{id} declares no {key}"))
+                .as_sequence()
+                .unwrap_or_else(|| panic!("models.{id}.{key} is not a list"))
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let declared: Vec<(String, Vec<String>, Vec<String>)> = manifest["models"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| {
+                let id = id.as_str().unwrap();
+                (
+                    id.to_string(),
+                    list(entry, "effort", id),
+                    list(entry, "thinking", id),
+                )
+            })
+            .collect();
+        let table: Vec<(String, Vec<String>, Vec<String>)> = SUPPORTED_MODELS
+            .iter()
+            .map(|row| {
+                (
+                    row.id.to_string(),
+                    row.effort.iter().map(|e| e.to_string()).collect(),
+                    row.thinking
+                        .iter()
+                        .map(|t| t.as_str().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(declared, table);
+    }
+
+    #[test]
     fn readme_model_scope_row_states_the_source_limits() {
         let readme = include_str!("../README.md");
         let start = readme
@@ -3352,7 +3521,8 @@ mod tests {
             .expect("README must have a Model scope section");
         let section = &readme[start + 1..];
         let section = &section[..section[1..].find("\n## ").map_or(section.len(), |i| i + 1)];
-        for (id, limits) in SUPPORTED_MODELS {
+        for model in SUPPORTED_MODELS {
+            let (id, limits) = (model.id, &model.limits);
             let row = section
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{id}` |")))
@@ -3413,20 +3583,26 @@ mod tests {
     }
 
     #[test]
-    fn the_default_body_is_0_2_0_s_plus_the_chat_template_args_stamp() {
+    fn the_default_body_is_0_2_0_s_without_the_stamped_effort_plus_the_chat_template_args_stamp() {
         let body = body_for(&replay_request(), &DriverConfig::default());
         assert_eq!(
             body.to_string(),
-            BODY_AT_0_2_0.replacen('{', r#"{"chat_template_args":{"clear_thinking":false},"#, 1),
-            "the replaying body is 0.2.0's plus one member, messages byte for byte"
+            BODY_AT_0_2_0
+                .replacen(r#""reasoning_effort":"high","#, "", 1)
+                .replacen('{', r#"{"chat_template_args":{"clear_thinking":false},"#, 1),
+            "the unset body is 0.2.0's without reasoning_effort, plus one member, messages byte \
+             for byte"
         );
-        let mut without_stamp = body.clone();
-        without_stamp
-            .as_object_mut()
-            .unwrap()
-            .remove("chat_template_args");
-        assert_eq!(without_stamp.to_string(), BODY_AT_0_2_0);
         assert_no_forbidden_key(&body);
+    }
+
+    #[test]
+    fn effort_high_rebuilds_0_2_0_s_body_plus_the_chat_template_args_stamp() {
+        let mut request = replay_request();
+        request.effort = Some("high".to_string());
+        let mut body = body_for(&request, &DriverConfig::default());
+        body.as_object_mut().unwrap().remove("chat_template_args");
+        assert_eq!(body.to_string(), BODY_AT_0_2_0);
     }
 
     #[test]
@@ -3436,6 +3612,7 @@ mod tests {
             None,
             Some(""),
             Some(" \n "),
+            Some("null"),
             Some("{}"),
             Some(r#"{"replay_reasoning":true}"#),
         ] {
@@ -3529,16 +3706,17 @@ mod tests {
     }
 
     #[test]
-    fn replay_reasoning_false_combines_with_reasoning_effort() {
-        let config = config(r#"{"reasoning_effort":"max","replay_reasoning":false}"#);
+    fn replay_reasoning_false_combines_with_an_effort() {
+        let config = config(r#"{"replay_reasoning":false}"#);
         assert_eq!(
             config,
             DriverConfig {
-                reasoning_effort: "max".to_string(),
                 replay_reasoning: false,
             }
         );
-        let body = body_for(&replay_request(), &config);
+        let mut request = replay_request();
+        request.effort = Some("max".to_string());
+        let body = body_for(&request, &config);
         assert_eq!(body["reasoning_effort"], json!("max"));
         assert_eq!(body["chat_template_args"], json!({"clear_thinking": true}));
         assert!(!contains_key_anywhere(&body, "reasoning_content"), "{body}");

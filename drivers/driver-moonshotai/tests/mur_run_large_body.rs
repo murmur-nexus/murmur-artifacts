@@ -12,8 +12,12 @@
 //! out of this workspace on every run; `mur` comes from `MUR_BIN` or `PATH`, and a run that
 //! finds neither fails rather than skipping.
 //!
-//! It is `#[ignore]`d because the default `cargo test --workspace` has no `mur` to launch.
-//! `MUR_BIN=… cargo test -p driver-moonshotai --test mur_run_large_body -- --ignored` runs it.
+//! A second scenario sets `inference.effort` and `inference.thinking` and reads them back off
+//! the body the fake received, and a third puts a moved key under `inference.driver.config` and
+//! sees the run refused before any request.
+//!
+//! They are `#[ignore]`d because the default `cargo test --workspace` has no `mur` to launch.
+//! `MUR_BIN=… cargo test -p driver-moonshotai --test mur_run_large_body -- --ignored` runs them.
 //!
 //! Unix only: it spawns a host `mur` and reads Unix permission bits, so a `wasm32-wasip2` build
 //! of the test targets compiles it to nothing.
@@ -185,14 +189,37 @@ impl Staging {
 
     /// The capsule manifest: [`MODEL`] behind `endpoint`, with the fake's key.
     fn write_manifest(&self, endpoint: &str) {
+        self.write_manifest_with(endpoint, MODEL, &[], &[]);
+    }
+
+    /// The capsule manifest: `model` behind `endpoint`, with the fake's key. `inference` holds
+    /// extra `inference:` entries and `config` the `inference.driver.config` entries, `key:
+    /// value` each.
+    fn write_manifest_with(
+        &self,
+        endpoint: &str,
+        model: &str,
+        inference: &[&str],
+        config: &[&str],
+    ) {
+        let inference: String = inference.iter().map(|line| format!("  {line}\n")).collect();
+        let config = if config.is_empty() {
+            String::new()
+        } else {
+            let entries: String = config
+                .iter()
+                .map(|line| format!("      {line}\n"))
+                .collect();
+            format!("    config:\n{entries}")
+        };
         fs::write(
             self.manifest(),
             format!(
                 "name: large-body-proof\nversion: 0.1.0\nartifacts:\n\
                  \x20 - name: local/driver-moonshotai\n    version: {}\n    runtime: driver\n    \
                  gateway:\n      endpoint: {endpoint}\n      api_key: test-key\n\
-                 inference:\n  transport: http\n  model: {MODEL}\n  max_tokens: 16384\n  \
-                 driver:\n    artifact: local/driver-moonshotai\n",
+                 inference:\n  transport: http\n  model: {model}\n  max_tokens: 16384\n\
+                 {inference}  driver:\n    artifact: local/driver-moonshotai\n{config}",
                 self.version
             ),
         )
@@ -504,4 +531,90 @@ fn a_five_mib_request_body_reaches_the_provider() {
         body.to_string().contains(&marker),
         "the request body must carry the task's marker"
     );
+}
+
+/// Write a one-line task into the staging project.
+fn write_short_task(staging: &Staging) -> PathBuf {
+    let path = staging.project.path().join("short-task.md");
+    fs::write(&path, "Say hello.\n").unwrap();
+    path
+}
+
+/// `inference.effort` reaches a K3 model's body as top-level `reasoning_effort`, and
+/// `inference.thinking: disabled` reaches kimi-k2.6's as `thinking: {type: disabled}`, each
+/// unchanged, as the README's "Effort and thinking" table says.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn inference_effort_and_thinking_reach_the_provider_body() {
+    let staging = stage();
+    let task_file = write_short_task(&staging);
+    for (model, inference, member, expected) in [
+        (
+            "kimi-k3",
+            &["effort: low", "thinking: enabled"][..],
+            "reasoning_effort",
+            serde_json::json!("low"),
+        ),
+        (
+            "kimi-k2.6",
+            &["thinking: disabled"][..],
+            "thinking",
+            serde_json::json!({"type": "disabled"}),
+        ),
+    ] {
+        let provider = Provider::start();
+        staging.write_manifest_with(&provider.endpoint(), model, inference, &[]);
+        let output = run_task_file_within(&staging, &task_file, &provider, LARGE_BODY_DEADLINE);
+        let text = combined(&output);
+        assert_no_trap(&text);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "{model}: one request:\n{text}");
+        let body: Value =
+            serde_json::from_slice(&requests[0].body).expect("the request body is JSON");
+        eprintln!("{model}: {member} = {}", body[member]);
+        assert_eq!(body[member], expected, "{model}: {body}");
+        if model == "kimi-k3" {
+            assert!(body.get("thinking").is_none(), "{model}: {body}");
+        } else {
+            assert!(body.get("reasoning_effort").is_none(), "{model}: {body}");
+        }
+    }
+}
+
+/// A moved key under `inference.driver.config` is refused by the driver, naming the manifest
+/// field that replaced it, before any request reaches the provider.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn a_moved_config_key_is_refused_before_any_request() {
+    let staging = stage();
+    let task_file = write_short_task(&staging);
+    for (config, expected) in [
+        (
+            "reasoning_effort: high",
+            "driver: inference.driver.config key reasoning_effort is not read; set \
+             inference.effort in the capsule's murmur.yaml instead",
+        ),
+        (
+            "thinking: enabled",
+            "driver: inference.driver.config key thinking is not read; set \
+             inference.thinking in the capsule's murmur.yaml instead",
+        ),
+    ] {
+        let provider = Provider::start();
+        staging.write_manifest_with(&provider.endpoint(), MODEL, &[], &[config]);
+        let output = run_task_file_within(&staging, &task_file, &provider, LARGE_BODY_DEADLINE);
+        let text = combined(&output);
+        assert!(
+            !output.status.success(),
+            "{config}: the run must fail:\n{text}"
+        );
+        assert!(
+            text.contains(expected),
+            "{config}: expected {expected:?} in:\n{text}"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "{config}: no request may reach the provider"
+        );
+    }
 }

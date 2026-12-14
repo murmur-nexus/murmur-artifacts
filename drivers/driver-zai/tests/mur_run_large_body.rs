@@ -1,4 +1,5 @@
-//! A request body over 5 MiB, proved to leave driver-zai under a real `mur run`.
+//! A request body over 5 MiB, and the inference.effort / inference.thinking a capsule sets, proved
+//! to leave driver-zai under a real `mur run`.
 //!
 //! The host buffers an outgoing request body in two 1 MiB chunks, and only the send that
 //! `outgoing-handler.handle` starts drains them. A driver that writes the whole body before it
@@ -185,14 +186,20 @@ impl Staging {
 
     /// The capsule manifest: [`MODEL`] behind `endpoint`, with the fake's key.
     fn write_manifest(&self, endpoint: &str) {
+        self.write_manifest_with(endpoint, "");
+    }
+
+    /// [`Self::write_manifest`] with `settings`, extra `inference:` lines each indented two
+    /// spaces and ending in a newline, such as `  effort: low\n`.
+    fn write_manifest_with(&self, endpoint: &str, settings: &str) {
         fs::write(
             self.manifest(),
             format!(
                 "name: large-body-proof\nversion: 0.1.0\nartifacts:\n\
                  \x20 - name: local/driver-zai\n    version: {}\n    runtime: driver\n    \
                  gateway:\n      endpoint: {endpoint}\n      api_key: test-key\n\
-                 inference:\n  transport: http\n  model: {MODEL}\n  max_tokens: 16384\n  \
-                 driver:\n    artifact: local/driver-zai\n",
+                 inference:\n  transport: http\n  model: {MODEL}\n  max_tokens: 16384\n\
+                 {settings}  driver:\n    artifact: local/driver-zai\n",
                 self.version
             ),
         )
@@ -503,5 +510,47 @@ fn a_five_mib_request_body_reaches_the_provider() {
     assert!(
         body.to_string().contains(&marker),
         "the request body must carry the task's marker"
+    );
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "an unset inference.effort sends no reasoning_effort"
+    );
+    assert_eq!(
+        body["thinking"],
+        serde_json::json!({"type": "enabled", "clear_thinking": false}),
+        "the thinking object is sent whatever the settings say"
+    );
+}
+
+/// `inference.effort` and `inference.thinking`, set in the capsule, reach Z.ai as the
+/// top-level `reasoning_effort` beside the `thinking` object the driver always sends.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn a_set_effort_and_thinking_reach_the_provider_body() {
+    let staging = stage();
+    let provider = Provider::start();
+    staging.write_manifest_with(&provider.endpoint(), "  effort: low\n  thinking: enabled\n");
+    let task_file = staging.project.path().join("task.md");
+    fs::write(&task_file, "Say hello.\n").unwrap();
+
+    let output = run_task_file_within(&staging, &task_file, &provider, LARGE_BODY_DEADLINE);
+    let text = combined(&output);
+    let requests = provider.requests();
+    assert!(
+        !output.status.success(),
+        "the fake's 400 must fail the run:\n{text}"
+    );
+    assert_no_trap(&text);
+    assert_eq!(requests.len(), 1, "one request, never retried:\n{text}");
+
+    let body: Value = serde_json::from_slice(&requests[0].body).expect("the request body is JSON");
+    eprintln!(
+        "reasoning_effort: {}; thinking: {}",
+        body["reasoning_effort"], body["thinking"]
+    );
+    assert_eq!(body["reasoning_effort"], serde_json::json!("low"));
+    assert_eq!(
+        body["thinking"],
+        serde_json::json!({"type": "enabled", "clear_thinking": false})
     );
 }

@@ -32,7 +32,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-zai
-    version: "0.12.0"
+    version: "0.13.0"
     runtime: driver
     gateway:
       endpoint: https://api.z.ai/api/paas/v4
@@ -41,10 +41,9 @@ artifacts:
 inference:
   transport: http
   model: glm-5.3
+  effort: high
   driver:
     artifact: murmur/driver-zai
-    config:
-      reasoning_effort: high
 ```
 
 The Coding Plan base, `https://api.z.ai/api/coding/paas/v4`, works as
@@ -57,7 +56,14 @@ The Coding Plan base, `https://api.z.ai/api/coding/paas/v4`, works as
 | `gateway.endpoint` | yes | — |
 | `gateway.api_key` | yes, unless the entry declares `keyless: true` | — without either, the launch fails with `E-CAP-018` |
 | `inference.max_tokens` | no | from the host; ceiling `131072` |
+| `inference.effort` | no | unset: no `reasoning_effort` is sent, and Z.ai thinks at `max` — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset; `enabled` is the only value — see [Effort and thinking](#effort-and-thinking) |
 | `inference.driver.config` | no | `{}` — see below |
+
+`inference.effort` and `inference.thinking` need murmur 0.16.0 or later, the first release
+that sends them and reads the `effort:` / `thinking:` lists in this driver's `models:` block.
+An older `mur` refuses this driver's manifest with `E-BLD-005` at `mur build` and `E-REG-011`
+at `mur install`.
 
 ## Model scope
 
@@ -101,54 +107,85 @@ Whether the runtime reads that block depends on the murmur release:
 
 ## Config keys
 
-`inference.driver.config` accepts exactly three keys. Every other key,
+`inference.driver.config` accepts exactly one key. Every other key,
 `clear_thinking` included, is refused by name on the first inference call,
-before any HTTP request is dispatched. String values are trimmed and matched
-case-insensitively.
+before any HTTP request is dispatched. An absent config, a blank one, `null`
+and `{}` all read as no keys.
 
 | Key | Required | Default | Accepted values | Provider body field |
 |---|---|---|---|---|
-| `reasoning_effort` | no | `max` | `low`, `high`, `max` | top-level `reasoning_effort` |
 | `replay_reasoning` | no | `true` | `true`, `false`, as a JSON boolean only | `thinking.clear_thinking`, sent as the opposite value |
-| `thinking` | no | `enabled` | `enabled` | `thinking.type`, always `enabled` |
 
 `replay_reasoning` decides whether earlier turns' reasoning goes back to Z.ai;
 [Reasoning across turns](#reasoning-across-turns) gives what each setting sends
 and costs. A string such as `"false"`, a number or `null` is refused rather
 than read as a boolean.
 
-## How Z.ai expresses effort
+`reasoning_effort` and `thinking` are not config keys: a capsule sets
+`inference.effort` and `inference.thinking` instead, and the driver refuses
+either key in `inference.driver.config` naming the field that replaced it.
+
+## Effort and thinking
+
+`inference.effort` and `inference.thinking` are set in the capsule's
+`murmur.yaml` beside `inference.model`. `mur` checks each against the lists this
+driver's `models:` block declares and refuses a value the list does not hold at
+launch with `E-RUN-070`; the driver checks the same lists again before any
+request.
+
+| Model | `effort` | `thinking` |
+|---|---|---|
+| `glm-5.3` | `low`, `high`, `max` | `enabled` |
+
+Sources, read 2026-12-14: Z.ai's GLM-5.3 guide, its Deep Thinking guide and its
+chat-completions API reference, and Z.ai's answers on both the standard and the
+Coding Plan endpoint.
 
 | Fact | What the driver does |
 |---|---|
-| `glm-5.3` takes `reasoning_effort` of `low`, `high` or `max`, and defaults to `max` | accepts those three, sent lowercased and top-level on the body |
-| Z.ai answers `reasoning_effort: "medium"` on `glm-5.3` with HTTP 400 code `1210` ("please use low, high, or max"), on both the standard and the Coding Plan endpoint | refuses `medium` by name, with the accepted set, before any HTTP call. It never maps `medium` onto another tier |
+| `glm-5.3` takes `reasoning_effort` of `low`, `high` or `max`, and defaults to `max` | declares those three, in that order |
+| Z.ai answers `reasoning_effort: "medium"` on `glm-5.3` with HTTP 400 code `1210` ("please use low, high, or max"), on both endpoints | does not declare `medium`, and never maps it onto another tier |
 | Z.ai's general reference lists `medium` for its text models, but only for GLM-5.2, where it maps to `high`. Its Deep Thinking guide says Coding Plan requests map `medium` to `high` | the nearest tier to `medium` is `high`; a capsule that wants it writes `high` |
 | Amazon Bedrock lists `medium` and `xhigh` for GLM 5.3 | not applicable: that is Bedrock's API, not Z.ai's |
+| `glm-5.3` always reasons. Z.ai requires `thinking.type` to be `enabled` and answers `"thinking": {"type": "disabled"}` with HTTP 400 code `1210`, "This model always engages in thinking and cannot be disabled" | declares `thinking: [enabled]` only; `disabled` is refused |
 
-`xhigh`, `minimal`, `none` and every other value are refused the same way as
-`medium`, with the rejected value quoted back alongside the accepted set.
+What each setting sends:
 
-**`max` is the expensive end, and it is what an operator gets by saying
-nothing.** That is Z.ai's own default, kept rather than substituted with a
-cheaper tier. It is stamped explicitly on every request, including the
-unconfigured one, so the effective value is visible in a recorded request and
-cannot drift when Z.ai changes its default.
-
-## Why `thinking` accepts only `enabled`
-
-`glm-5.3` always reasons. Z.ai requires `thinking.type` to be `enabled` and
-answers `"thinking": {"type": "disabled"}` with HTTP 400 code `1210`, "This model
-always engages in thinking and cannot be disabled". So:
-
-| Value | Result |
+| Setting | Body |
 |---|---|
-| `enabled` | accepted; the body is the same as without the key |
-| `disabled` | refused with its own message, naming the key, the value and `glm-5.3` |
-| any other string | refused: `'thinking' must be "enabled"` |
-| a non-string | refused: `'thinking' must be a string` |
+| `effort: E` | top-level `"reasoning_effort": E`, the word unchanged |
+| effort unset | no `reasoning_effort`; Z.ai applies its own default, `max` |
+| `thinking: enabled` | nothing beyond the `thinking` object below |
+| thinking unset | the same body as `enabled` |
+| always | `"thinking": {"type": "enabled", "clear_thinking": <not replay_reasoning>}` |
 
-The key is spelled `thinking`, matching `driver-anthropic` and `driver-deepseek`.
+The `thinking` object is the one member sent whatever the settings say.
+`clear_thinking`, the opposite of `replay_reasoning`, sits inside it and cannot
+be sent without its `type`, and its default differs between Z.ai's standard and
+Coding Plan endpoints (see [Reasoning across turns](#reasoning-across-turns)),
+so the driver stamps it on every request. `enabled` is Z.ai's own default and
+the only value `glm-5.3` takes.
+
+An `inference.params` key the body already holds, `thinking` and a set
+`reasoning_effort` included, does not override it.
+
+The checks run in this order, and the first failure is returned before any
+HTTP call: the config, the request, the model and `max_tokens`, the `thinking`
+word, the thinking setting, the effort, then the image refusal.
+
+| Check | Refusal |
+|---|---|
+| `reasoning_effort` in `inference.driver.config` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` in `inference.driver.config` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| a `thinking` other than `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<v>"` |
+| `thinking: disabled` | `driver: thinking: disabled is not available on glm-5.3; driver-zai takes thinking enabled there` |
+| an effort other than `low`, `high`, `max` | `driver: effort <E> is not available on glm-5.3; driver-zai takes effort low, high, max there` |
+
+`mur` refuses the last two at launch first, for example:
+
+```text
+error[E-RUN-070]: inference.effort is 'medium', which driver murmur/driver-zai@0.13.0 does not take for model 'glm-5.3'; it takes: low, high, max
+```
 
 ## Reasoning across turns
 
@@ -362,7 +399,8 @@ it. Z.ai reports no cache-write count and bills no cache write, so
 ## Compaction with `hook-compact`
 
 `hook-compact`'s summary call has no tools and runs with thinking on, like
-every request. At `reasoning_effort: high` or `max` a summary call can take
+every request. At `inference.effort: high` or `max`, or with it unset (Z.ai
+then thinks at `max`), a summary call can take
 longer than the 30-second default hook deadline. The task then fails with
 `E-RUN-040` "hook 'hook-compact' on-compaction exceeded its 30s execution
 deadline". A capsule that compacts on `glm-5.3` raises the deadline:
@@ -389,11 +427,14 @@ any request is sent.
 
 | Check | Refusal |
 |---|---|
-| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_effort, replay_reasoning, thinking` |
+| `reasoning_effort` or `thinking` in the config, the first present in sorted order | `driver: inference.driver.config key <key> is not read; set <inference.effort \| inference.thinking> in the capsule's murmur.yaml instead` |
+| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: replay_reasoning` |
+| a config that is not JSON, or not an object | `driver: inference.driver.config is not valid JSON: <err>` / `driver: inference.driver.config must be a JSON object` |
 | a `replay_reasoning` that is not a JSON boolean, `"false"` and `null` included | `driver: inference.driver.config 'replay_reasoning' must be a boolean, got <json>` |
 | any other `inference.driver.config` value | the config-key messages above |
 | `inference.model` | `driver: model '<m>' is not supported by driver-zai. Supported models: glm-5.3.` |
 | `inference.max_tokens` | `driver: inference.max_tokens <n> exceeds the Z.ai max_tokens ceiling of 131072 for glm-5.3` |
+| `inference.thinking` / `inference.effort` | the texts under [Effort and thinking](#effort-and-thinking) |
 | an `image` block | `driver: model 'glm-5.3' is text-only, so driver-zai refuses an image block` |
 | a `tool` message with no `tool_call_id` | `driver: tool message is missing required field 'tool_call_id'` |
 | an unknown message role | `driver: unsupported message role '<role>'` |
