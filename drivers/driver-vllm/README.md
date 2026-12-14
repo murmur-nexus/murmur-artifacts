@@ -165,9 +165,8 @@ the wire carries:
 and a model trained to continue after `<<` (Minitaur) sees exactly that.
 Thinking blocks are left out, and `inference.effort` and `inference.thinking`
 are refused: the surface has no chat template and no `reasoning_effort`. Tool
-definitions are not sent: the runtime offers
-every capsule at least the `session-status` tool, and on this surface the model
-cannot see or call it. A history that holds a tool call or a tool result is
+definitions are not sent, so on this surface the model cannot see or call any
+tool the capsule has. A history that holds a tool call or a tool result is
 refused before any request, `<index>` counting the request's messages from 0:
 
 ```text
@@ -254,9 +253,14 @@ the answer is not constrained; check one response by hand.
 
 The driver reads `inference.effort` and `inference.thinking` from the top level
 of each request, where murmur puts them. It needs a `mur` that sends them:
-murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
-`mur` refuses `murmur.yaml`'s `inference_settings:` block (`E-BLD-005` at build,
-`E-REG-011` at install).
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). As of
+2026-12-14 murmur 0.16.0 is not released, so build `mur` from murmur's `main`.
+
+**An older `mur` does not refuse this driver.** It skips the
+`inference_settings:` block it does not know, builds, installs and runs the
+driver, and drops the capsule's `inference.effort` and `inference.thinking`
+without a word: the request carries neither member. Check `mur --version` before
+relying on either setting.
 
 The driver lists no models, so `murmur.yaml` declares the values it takes on any
 model under a top-level `inference_settings:`, and murmur refuses any other
@@ -537,11 +541,12 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 | `--served-model-name <id>` | `inference.model: <id>` |
 | `--api-key <key>` | `gateway.api_key: ${VLLM_API_KEY}` in place of `keyless: true`; vLLM then requires `Authorization: Bearer <key>`, which murmur attaches from `upstream_auth:` |
 | `--max-model-len <n>` | `context.max_tokens: <n>` |
-| `--enable-auto-tool-choice --tool-call-parser <parser>` | the chat surface on a recent vLLM, because the runtime always sends tools (`session-status` at least); see below |
+| `--enable-auto-tool-choice --tool-call-parser <parser>` | the chat surface on a recent vLLM when the capsule has any tool; see below |
 | `--enable-prompt-tokens-details` | `usage.cached_tokens` is reported |
 
-The runtime's request carries `tools` and no `tool_choice`, which vLLM reads as
-`tool_choice: "auto"`. vLLM's tool-calling docs
+A capsule with tools (a declared tool, or `session-status` through
+`capabilities.session_status.read: true`) sends `tools` and no `tool_choice`,
+which vLLM reads as `tool_choice: "auto"`. vLLM's tool-calling docs
 (<https://docs.vllm.ai/en/latest/features/tool_calling/>, read 2026-11-26) call
 `--enable-auto-tool-choice` mandatory for auto tool choice, and say vLLM loads
 the parser named by `--tool-call-parser` only when that flag is set; the server

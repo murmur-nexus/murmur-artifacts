@@ -234,8 +234,9 @@ impl Staging {
         self.project.path().join("murmur.yaml")
     }
 
-    /// The capsule manifest: `capsule.model` behind the endpoint, with content tracing on so the
-    /// session's request and response blobs are kept.
+    /// The capsule manifest: `capsule.model` behind the endpoint, granted `session-status` so the
+    /// runtime has a tool to offer, with content tracing on so the session's request and response
+    /// blobs are kept.
     fn write_manifest(&self, endpoint: &str, capsule: &Capsule) {
         let config = if capsule.config.is_empty() {
             " {}\n".to_string()
@@ -264,7 +265,8 @@ impl Staging {
                  runtime: driver\n    gateway:\n      endpoint: {endpoint}\n      {auth}\n\
                  inference:\n  transport: http\n  model: \"{}\"\n  max_tokens: {OUTPUT_CAP}\n\
                  {inference}  driver:\n    artifact: local/driver-vllm\n    config:{config}\
-                 context:\n  max_tokens: {CONTEXT_WINDOW}\ntrace:\n  capture: content\n",
+                 context:\n  max_tokens: {CONTEXT_WINDOW}\n\
+                 capabilities:\n  session_status:\n    read: true\ntrace:\n  capture: content\n",
                 self.version, capsule.model
             ),
         )

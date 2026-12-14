@@ -64,6 +64,8 @@ The Coding Plan base, `https://api.z.ai/api/coding/paas/v4`, works as
 that sends them and reads the `effort:` / `thinking:` lists in this driver's `models:` block.
 An older `mur` refuses this driver's manifest with `E-BLD-005` at `mur build` and `E-REG-011`
 at `mur install`.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 ## Model scope
 

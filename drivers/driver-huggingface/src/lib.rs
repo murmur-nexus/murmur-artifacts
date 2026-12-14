@@ -66,7 +66,7 @@ const REASONING_OFF: &str = "none";
 /// same numbers and the same `effort` / `thinking` lists for each entry, in the same order.
 const SUPPORTED_MODELS: &[ModelEntry] = &[
     // Groq's model page: context window 131,072, max output tokens 65,536. Groq's reasoning
-    // guide: `low`, `medium`, `high` for GPT-OSS, default `medium`, and no way to turn reasoning
+    // guide: `low`, `medium`, `high` for GPT-OSS, no default named, and no way to turn reasoning
     // off; reasoning in `message.reasoning`; nothing on sending it back.
     ModelEntry {
         id: "openai/gpt-oss-120b:groq",

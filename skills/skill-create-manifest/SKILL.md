@@ -620,7 +620,8 @@ driver's `driver.config` keys are in its row in §10.
 `murmur/driver-xai` 0.5.0, `murmur/driver-moonshotai` 0.22.0, `murmur/driver-zai` 0.13.0,
 `murmur/driver-baseten` 0.11.0, `murmur/driver-huggingface` 0.5.0 and `murmur/driver-vllm` 0.3.0,
 and so the examples here that use them, need murmur 0.16.0 or later, the first release after v0.15.0:
-an older `mur` refuses their manifests.
+an older `mur` refuses their manifests. `driver-vllm` is the exception: an older `mur` installs and
+runs it, and silently drops `inference.effort` and `inference.thinking`.
 
 ---
 

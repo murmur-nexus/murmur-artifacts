@@ -177,6 +177,8 @@ of each request, where murmur puts them. It needs a `mur` that sends them:
 murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
 `mur` refuses the `effort:` and `thinking:` lists on `murmur.yaml`'s `models:`
 entries, with `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 Each model in `murmur.yaml`'s `models:` declares the values it takes, and murmur
 refuses any other value at launch with `E-RUN-070`. Read 2026-12-14 from

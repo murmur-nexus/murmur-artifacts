@@ -87,7 +87,7 @@ The drivers that read `inference.effort` and `inference.thinking` share one:
 
 | Crate | What it holds | Used as |
 |---|---|---|
-| `libs/murmur-driver-settings` | The strict read of `inference.driver.config`, which refuses a moved key (`reasoning_effort`, `thinking`) naming its manifest field and any key a driver does not accept, and the checks of a request's `effort` and `thinking` against a model's declared lists, with their refusal texts | a dependency of `driver-anthropic`, `driver-openai` and `driver-deepseek`. It depends only on `serde_json` |
+| `libs/murmur-driver-settings` | The strict read of `inference.driver.config`, which refuses a moved key (`reasoning_effort`, `thinking`) naming its manifest field and any key a driver does not accept, and the checks of a request's `effort` and `thinking` against a model's declared lists, with their refusal texts | a dependency of every `transport: http` driver. It depends only on `serde_json` |
 
 A shared crate whose artifacts each need only part of it puts each part behind a cargo feature, so
 an artifact compiles only what it calls. `libs/murmur-file-tools` has one feature per file tool,
@@ -180,14 +180,14 @@ agrees with the driver's README and with any `SUPPORTED_MODELS` or `MODEL_ROUTES
 | Driver | Add |
 |---|---|
 | `driver-anthropic` | a `models:` entry and a row in the README's "Model limits" table |
-| `driver-baseten` | a `SUPPORTED_MODELS` entry with its limits and a `models:` entry; its README states the limits under "Model scope" |
+| `driver-baseten` | a `SUPPORTED_MODELS` entry with its limits and its `effort` and `thinking` lists, and a `models:` entry with the same; its README states the limits under "Model scope" and the lists under "Effort and thinking" |
 | `driver-openai` | a `MODEL_ROUTES` row with its endpoint, a `models:` entry, a "Model limits" row and an "Endpoints" row |
 | `driver-deepseek` | the id in `SUPPORTED_MODELS`, a `models:` entry and a "Model limits" row |
-| `driver-huggingface` | a `SUPPORTED_MODELS` entry with its limits, reasoning field, effort values and replay support, and a quoted `models:` entry; its README states the limits under "Model scope" |
+| `driver-huggingface` | a `SUPPORTED_MODELS` entry with its limits, reasoning field, effort and thinking lists and replay support, and a quoted `models:` entry with the same `effort` and `thinking`; its README states the limits under "Model scope" and the lists under "Effort and thinking" |
 | `driver-vllm` | nothing: it has no model table and passes any model id through to the server unchanged; the capsule sets `inference.max_tokens` and `context.max_tokens` |
-| `driver-moonshotai` | a `SUPPORTED_MODELS` entry with its limits and its `ThinkingControl`, a `models:` entry and a "Model limits" row |
-| `driver-xai` | a `SUPPORTED_MODELS` entry with its limits and its `EffortRule` (`Effort { values, default }` or `NoEffort`, from the model's page at `https://docs.x.ai/developers/models/<id>.md`), a `models:` entry and a "Model limits" row citing the source and the date read |
-| `driver-zai` | a `SUPPORTED_MODELS` entry with its limits and a `models:` entry; its README states the limits under "Model scope" |
+| `driver-moonshotai` | a `SUPPORTED_MODELS` entry with its limits and its `ThinkingControl`, which fixes its `effort` and `thinking` lists, a `models:` entry with the same lists, a "Model limits" row and a row in the README's "Effort and thinking" table |
+| `driver-xai` | a `SUPPORTED_MODELS` entry with its limits and its `effort` and `thinking` lists (from the model's page at `https://docs.x.ai/developers/models/<id>.md`), a `models:` entry with the same lists, a "Model limits" row citing the source and the date read, and a row in the README's "Effort and thinking" table |
+| `driver-zai` | a `SUPPORTED_MODELS` entry with its limits and its `effort` and `thinking` lists, and a `models:` entry with the same; its README states the limits under "Model scope" and the lists under "Effort and thinking" |
 | `driver-claude-code` | a `MODEL_SETTINGS` row with its effort and thinking lists, measured against `claude` with `drivers/harness-settings/probe.sh`, and a `models:` entry with the same lists and the limits from `driver-anthropic`'s `murmur.yaml`; a row in the README's "Effort and thinking" table |
 | `driver-grok-build` | a `MODEL_SETTINGS` row with its effort list, measured against `grok` with `drivers/harness-settings/probe.sh`, and a `models:` entry with the same list and the limits from `driver-xai`'s `murmur.yaml`; a row in the README's "Effort and thinking" table |
 

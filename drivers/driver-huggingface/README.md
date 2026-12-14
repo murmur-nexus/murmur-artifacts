@@ -52,6 +52,8 @@ inference:
 This version needs murmur 0.16.0 or later. Its `murmur.yaml` declares `effort`
 and `thinking` on each `models:` entry, which an older `mur` refuses with
 `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 `HF_TOKEN` is a fine-grained Hugging Face token with the "Make calls to
 Inference Providers" permission. The router bills the calls to the token's
@@ -181,6 +183,8 @@ or leave either key out.
 This version needs murmur 0.16.0 or later, the first release that reads
 `effort` and `thinking` under `models:`. An older `mur` refuses the manifest
 with `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 ## Config keys
 
@@ -210,7 +214,7 @@ there.
 | | `openai/gpt-oss-120b:groq` | `Qwen/Qwen3.8-27B:cerebras` |
 |---|---|---|
 | Field reasoning arrives in | `message.reasoning`, `delta.reasoning` on a stream | `message.reasoning`, `delta.reasoning` on a stream |
-| Effort values, backend default | `low`, `medium`, `high`; `medium` | `low`, `medium`, `high`, and `none` as `thinking: disabled`; `high` |
+| Effort values, backend default | `low`, `medium`, `high`; Groq's pages name none | `low`, `medium`, `high`, and `none` as `thinking: disabled`; `high` |
 | Reasoning sent back on earlier turns | never; `replay_reasoning` is refused | as `reasoning` on each earlier assistant message, unless `replay_reasoning: false` |
 | Source | Groq's reasoning guide | Cerebras's reasoning guide |
 | Confirmed by a live call | not yet: docs, not yet confirmed live | not yet: docs, not yet confirmed live |

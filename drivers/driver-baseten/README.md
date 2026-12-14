@@ -171,6 +171,8 @@ Version 0.11.0 needs murmur 0.16.0 or later, the first release that sends
 `effort` and `thinking` to a driver and reads them under `models:`. An older
 `mur` refuses this `murmur.yaml` with `E-BLD-005` at `mur build` and
 `E-REG-011` at `mur install`.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 ## Reasoning across turns
 

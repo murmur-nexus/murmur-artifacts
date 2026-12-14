@@ -65,6 +65,8 @@ inference:
 This release needs murmur 0.16.0 or later, the first that reads `effort` and
 `thinking` under `models:`. An older `mur` refuses the driver's manifest with
 `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 A capsule needs neither `inference.max_tokens` nor `context.max_tokens`:
 murmur takes both from the driver's `models:` table.
