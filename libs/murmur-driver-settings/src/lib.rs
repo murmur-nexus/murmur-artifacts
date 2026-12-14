@@ -1,13 +1,19 @@
 //! How a driver reads `inference.effort`, `inference.thinking` and the keys of
-//! `inference.driver.config` it does not take, with the refusal texts.
+//! `inference.driver.config`, with the refusal texts. Every driver that links this crate refuses a
+//! moved key, an unknown key or an undeclared value in the same words.
 //!
-//! A process driver calls [`refuse_unread_keys`] on its config object and [`check`] on its launch
-//! request, so the drivers refuse a moved key, an unknown key or an undeclared value in the same
-//! words. murmur checks each written value against the lists the driver's `murmur.yaml` declares;
-//! the driver checks the same lists again, because a stale `mur` reaches it too.
+//! | Driver kind | `inference.driver.config` | `effort` and `thinking` |
+//! |---|---|---|
+//! | HTTP | [`read_driver_config`] on `MURMUR_INFERENCE_DRIVER_CONFIG` | [`parse_thinking`], [`check_effort`], [`check_thinking`] on the inference request's top-level members |
+//! | process | [`refuse_unread_keys`] on its config object | [`check`] on its launch request |
+//!
+//! murmur checks each written `inference.effort` / `inference.thinking` against the lists the
+//! driver's `murmur.yaml` declares for the model, one key at a time. The driver checks the same
+//! lists again, because a stale `mur` reaches it too, and it alone refuses a combination of the
+//! two.
 //!
 //! Every refusal is an `Err(String)` starting `driver: `, which the driver returns before it
-//! plans anything.
+//! sends a request or plans a launch.
 
 use serde_json::{Map, Value};
 
@@ -21,6 +27,28 @@ pub const MOVED_KEYS: &[(&str, &str)] = &[
     ("reasoning_effort", "inference.effort"),
     ("thinking", "inference.thinking"),
 ];
+
+/// `inference.driver.config` as a JSON object, holding only keys in `accepted`.
+///
+/// `None`, a blank string, `null` and `{}` give an empty map. Otherwise the config must be a JSON
+/// object, and its keys are held to `accepted` by [`refuse_unread_keys`].
+pub fn read_driver_config(
+    raw: Option<&str>,
+    accepted: &[&str],
+) -> Result<Map<String, Value>, String> {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(Map::new());
+    };
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
+    let config = match parsed {
+        Value::Null => return Ok(Map::new()),
+        Value::Object(config) => config,
+        _ => return Err("driver: inference.driver.config must be a JSON object".to_string()),
+    };
+    refuse_unread_keys(&config, accepted)?;
+    Ok(config)
+}
 
 /// Refuses a config object holding a key outside `accepted`: a key in [`MOVED_KEYS`] is refused
 /// naming its replacement (the first present, in sorted order), then any other such key is listed
@@ -188,6 +216,43 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const ACCEPTED: &[&str] = &["store", "beta"];
+
+    #[test]
+    fn an_absent_blank_null_or_empty_config_is_an_empty_map() {
+        for raw in [None, Some(""), Some("  \n"), Some("null"), Some("{}")] {
+            assert_eq!(read_driver_config(raw, ACCEPTED), Ok(Map::new()), "{raw:?}");
+            assert_eq!(read_driver_config(raw, &[]), Ok(Map::new()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn an_accepted_key_comes_back_with_its_value() {
+        let config = read_driver_config(Some(r#"{"store":true,"beta":["a"]}"#), ACCEPTED).unwrap();
+        assert_eq!(Value::Object(config), json!({"store": true, "beta": ["a"]}));
+    }
+
+    #[test]
+    fn a_config_that_is_not_json_is_refused_with_the_parse_error() {
+        let err = read_driver_config(Some("not json"), ACCEPTED).unwrap_err();
+        let parse = serde_json::from_str::<Value>("not json").unwrap_err();
+        assert_eq!(
+            err,
+            format!("driver: inference.driver.config is not valid JSON: {parse}")
+        );
+    }
+
+    #[test]
+    fn a_config_that_is_not_an_object_is_refused() {
+        for raw in ["[]", "\"thinking\"", "3", "true"] {
+            assert_eq!(
+                read_driver_config(Some(raw), ACCEPTED),
+                Err("driver: inference.driver.config must be a JSON object".to_string()),
+                "{raw}"
+            );
+        }
+    }
+
     fn refused(config: Value, accepted: &[&str]) -> Result<(), String> {
         refuse_unread_keys(config.as_object().expect("an object"), accepted)
     }
@@ -212,6 +277,52 @@ mod tests {
         assert!(refused(json!({"thinking": "enabled"}), &["thinking"])
             .unwrap_err()
             .contains("set inference.thinking"));
+    }
+
+    #[test]
+    fn each_moved_key_is_refused_naming_its_replacement() {
+        assert_eq!(
+            read_driver_config(Some(r#"{"reasoning_effort":"high"}"#), ACCEPTED),
+            Err(
+                "driver: inference.driver.config key reasoning_effort is not read; set \
+                 inference.effort in the capsule's murmur.yaml instead"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            read_driver_config(Some(r#"{"thinking":"enabled"}"#), ACCEPTED),
+            Err(
+                "driver: inference.driver.config key thinking is not read; set \
+                 inference.thinking in the capsule's murmur.yaml instead"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn the_first_moved_key_in_sorted_order_is_named_before_any_unknown_key() {
+        assert_eq!(
+            read_driver_config(
+                Some(r#"{"zzz":1,"thinking":"enabled","reasoning_effort":"high","aaa":2}"#),
+                ACCEPTED
+            ),
+            Err(
+                "driver: inference.driver.config key reasoning_effort is not read; set \
+                 inference.effort in the capsule's murmur.yaml instead"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_driver_that_reads_no_key_says_none() {
+        assert_eq!(
+            read_driver_config(Some(r#"{"store":true}"#), &[]),
+            Err(
+                "driver: unrecognised inference.driver.config key(s): store. Accepted keys: none"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

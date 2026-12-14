@@ -4,12 +4,12 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 
-# Internal-only shared library: how the process drivers hold a launch request's `effort` and
-# `thinking` to what they declare, and refuse the `inference.driver.config` keys they do not
-# read. It exists so the drivers cannot word or order those refusals differently. Each driver
-# keeps its own tables and its own mapping to flags. Depends on serde_json alone, so it
-# cross-compiles to wasm32-wasip2 cleanly. NOT an artifact: it has no murmur.yaml, so nothing
-# publishes it.
+# Internal-only shared library: how a driver reads `effort`, `thinking` and the keys of
+# `inference.driver.config`, with the refusal texts. driver-anthropic, driver-openai,
+# driver-deepseek and the three process drivers (claude-code, codex-cli, grok-build) link it, so
+# none of them can word or order those refusals differently. Each driver keeps its own tables and
+# its own mapping. Depends on serde_json alone, so it cross-compiles to wasm32-wasip2 cleanly. NOT
+# an artifact: it has no murmur.yaml, so nothing publishes it.
 
 [lib]
 name = "murmur_driver_settings"

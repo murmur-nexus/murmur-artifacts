@@ -4,6 +4,9 @@
 
 use computer::{computer_plan, ComputerPlan};
 use murmur_driver_image::{largest_fit, prepare_source, Action, ImageReport, Rule, SizeRule};
+use murmur_driver_settings::{
+    check_effort, check_thinking, parse_thinking, read_driver_config, Thinking,
+};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -74,23 +77,99 @@ const GPT_5_2_2048_PX: ImageRule = ImageRule {
     patch_budget: 6144,
 };
 
+/// How one model takes `inference.effort` and `inference.thinking`, from its page at
+/// `https://developers.openai.com/api/docs/models/<id>.md`, read 2026-12-14.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reasoning {
+    /// The `reasoning.effort` values its page lists, without `none` (which `thinking: disabled`
+    /// sends), in `murmur.yaml`'s order.
+    effort: &'static [&'static str],
+    /// The `thinking` values it takes, in `murmur.yaml`'s order: `enabled` when its page lists
+    /// reasoning token support, `disabled` when its page lists effort `none`.
+    thinking: &'static [Thinking],
+    /// Whether its default effort is `none`, so it reasons only when an effort is set.
+    default_none: bool,
+}
+
+const EFFORT_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORT_TO_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
+const BOTH: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+const ENABLED_ONLY: &[Thinking] = &[Thinking::Enabled];
+
+/// Reasons at every level up to `max` and cannot stop: `none` is a 400.
+const ALWAYS_TO_MAX: Reasoning = Reasoning {
+    effort: EFFORT_TO_MAX,
+    thinking: ENABLED_ONLY,
+    default_none: false,
+};
+/// Reasons at every level up to `max`, and stops at `none`.
+const STOPS_TO_MAX: Reasoning = Reasoning {
+    effort: EFFORT_TO_MAX,
+    thinking: BOTH,
+    default_none: false,
+};
+/// Reasons up to `xhigh` and stops at `none`; reasons by default.
+const STOPS_TO_XHIGH: Reasoning = Reasoning {
+    effort: EFFORT_TO_XHIGH,
+    thinking: BOTH,
+    default_none: false,
+};
+/// Reasons up to `xhigh` and stops at `none`, its default: it reasons only at a set effort.
+const OFF_BY_DEFAULT: Reasoning = Reasoning {
+    effort: EFFORT_TO_XHIGH,
+    thinking: BOTH,
+    default_none: true,
+};
+/// The pro models: `medium` to `xhigh`, no `none`.
+const PRO: Reasoning = Reasoning {
+    effort: &["medium", "high", "xhigh"],
+    thinking: ENABLED_ONLY,
+    default_none: false,
+};
+/// The open-weight models: `low` to `high`, no `none`.
+const OPEN_WEIGHT: Reasoning = Reasoning {
+    effort: &["low", "medium", "high"],
+    thinking: ENABLED_ONLY,
+    default_none: false,
+};
+/// Reasons, but its page lists no effort levels.
+const REASONS_NO_EFFORT: Reasoning = Reasoning {
+    effort: &[],
+    thinking: ENABLED_ONLY,
+    default_none: false,
+};
+/// Not a reasoning model: takes neither setting.
+const NO_REASONING: Reasoning = Reasoning {
+    effort: &[],
+    thinking: &[],
+    default_none: false,
+};
+
 /// One model this driver accepts: the surface it is sent to, how it takes images (`None`: its
 /// model page lists no image input), and whether its page lists `computer_use` under "Supported
-/// tools", read 2026-11-01 from `https://developers.openai.com/api/docs/models/<id>.md`.
+/// tools", read 2026-11-01 from `https://developers.openai.com/api/docs/models/<id>.md`; and how
+/// it takes effort and thinking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ModelRoute {
     id: &'static str,
     surface: ApiSurface,
     images: Option<ImageRule>,
     computer: bool,
+    reasoning: Reasoning,
 }
 
-const fn responses(id: &'static str, images: Option<ImageRule>, computer: bool) -> ModelRoute {
+const fn responses(
+    id: &'static str,
+    images: Option<ImageRule>,
+    computer: bool,
+    reasoning: Reasoning,
+) -> ModelRoute {
     ModelRoute {
         id,
         surface: ApiSurface::Responses,
         images,
         computer,
+        reasoning,
     }
 }
 
@@ -102,28 +181,29 @@ const fn responses(id: &'static str, images: Option<ImageRule>, computer: bool) 
 /// model id. `murmur.yaml`'s `models:` block, README.md's "Model limits", "Endpoints" and "Images"
 /// tables hold the same ids, and tests keep all of them in step.
 const MODEL_ROUTES: &[ModelRoute] = &[
-    responses("gpt-6-astra", Some(ORIGINAL_65535_PX), true),
-    responses("gpt-6.1-sol", Some(HIGH_2048_PX), true),
-    responses("gpt-6-luna", Some(HIGH_2048_PX), true),
-    responses("gpt-5.6-cyber", Some(HIGH_2048_PX), true),
-    responses("gpt-oss-120b", None, false),
-    responses("gpt-oss-20b", None, false),
-    responses("gpt-6-sol", Some(HIGH_2048_PX), true),
-    responses("gpt-5.6-sol", Some(ORIGINAL_65535_PX), true),
-    responses("gpt-5.6-terra", Some(ORIGINAL_65535_PX), true),
-    responses("gpt-5.6-luna", Some(ORIGINAL_65535_PX), true),
-    responses("gpt-5.5", Some(ORIGINAL_6000_PX), true),
-    responses("gpt-5.5-pro", Some(HIGH_2048_PX), false),
-    responses("gpt-5.4", Some(HIGH_2048_PX), true),
-    responses("gpt-5.4-pro", Some(HIGH_2048_PX), true),
-    responses("gpt-5.4-mini", Some(HIGH_2048_PX), true),
-    responses("gpt-5.2", Some(GPT_5_2_2048_PX), false),
-    responses("gpt-5.2-pro", Some(HIGH_2048_PX), false),
+    responses("gpt-6-astra", Some(ORIGINAL_65535_PX), true, ALWAYS_TO_MAX),
+    responses("gpt-6.1-sol", Some(HIGH_2048_PX), true, ALWAYS_TO_MAX),
+    responses("gpt-6-luna", Some(HIGH_2048_PX), true, STOPS_TO_MAX),
+    responses("gpt-5.6-cyber", Some(HIGH_2048_PX), true, REASONS_NO_EFFORT),
+    responses("gpt-oss-120b", None, false, OPEN_WEIGHT),
+    responses("gpt-oss-20b", None, false, OPEN_WEIGHT),
+    responses("gpt-6-sol", Some(HIGH_2048_PX), true, STOPS_TO_MAX),
+    responses("gpt-5.6-sol", Some(ORIGINAL_65535_PX), true, STOPS_TO_MAX),
+    responses("gpt-5.6-terra", Some(ORIGINAL_65535_PX), true, STOPS_TO_MAX),
+    responses("gpt-5.6-luna", Some(ORIGINAL_65535_PX), true, STOPS_TO_MAX),
+    responses("gpt-5.5", Some(ORIGINAL_6000_PX), true, STOPS_TO_XHIGH),
+    responses("gpt-5.5-pro", Some(HIGH_2048_PX), false, PRO),
+    responses("gpt-5.4", Some(HIGH_2048_PX), true, OFF_BY_DEFAULT),
+    responses("gpt-5.4-pro", Some(HIGH_2048_PX), true, PRO),
+    responses("gpt-5.4-mini", Some(HIGH_2048_PX), true, OFF_BY_DEFAULT),
+    responses("gpt-5.2", Some(GPT_5_2_2048_PX), false, OFF_BY_DEFAULT),
+    responses("gpt-5.2-pro", Some(HIGH_2048_PX), false, PRO),
     ModelRoute {
         id: "chat-latest",
         surface: ApiSurface::ChatCompletions,
         images: Some(HIGH_2048_PX),
         computer: false,
+        reasoning: NO_REASONING,
     },
 ];
 
@@ -178,6 +258,12 @@ struct MurmurRequest {
     /// "no key" and forwards nothing (see `prompt_cache_key`).
     #[serde(default)]
     prompt_cache_key: Value,
+    /// `inference.effort`, the provider's own word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,7 +458,15 @@ fn build_request_body(
     // A model outside MODEL_ROUTES is refused here, before a body is built: it costs no HTTP
     // call.
     let surface = route(&request.model)?;
-    let images = model_route(&request.model).and_then(|route| route.images);
+    let row = model_route(&request.model);
+    let images = row.and_then(|route| route.images);
+    // The effort and thinking refusals come next, before anything else about the request.
+    check_reasoning(
+        &request.model,
+        row.map_or(NO_REASONING, |route| route.reasoning),
+        request.effort.as_deref(),
+        parse_thinking(request.thinking.as_deref())?,
+    )?;
     let computer = computer_plan(&request.model, &request.tools);
     let runs = match computer {
         Some(_) => computer_runs(&request.messages),
@@ -483,10 +577,9 @@ fn store_opt_in(driver_config: Option<&str>) -> bool {
 
 // ── The `inference.driver.config` vocabulary ──────────────────────────────────
 //
-// The manifest object the host serializes into `MURMUR_INFERENCE_DRIVER_CONFIG` is this
-// driver's whole operator surface: `MurmurRequest.params` is a per-request channel no manifest
-// field populates today, so a dial that does not travel on this block does not reach the
-// provider at all.
+// The manifest object the host serializes into `MURMUR_INFERENCE_DRIVER_CONFIG` holds this
+// driver's own dials. `inference.effort` and `inference.thinking` travel on the request instead,
+// as its top-level `effort` and `thinking`, where murmur checks them against `murmur.yaml`.
 //
 // Every key here is read. A key that is not is a hard error on the first inference call, before
 // any HTTP request is dispatched — a declared setting that is parsed and ignored is a defect,
@@ -494,75 +587,26 @@ fn store_opt_in(driver_config: Option<&str>) -> bool {
 // park a setting meant for something else: the host delivers it to every WASM and shell tool in
 // the session as well, and a per-artifact setting belongs on `artifacts[].config` instead.
 
-/// Every key `inference.driver.config` accepts on this driver, sorted so the error message
-/// listing them is stable. `store` is in the set but is read by `store_opt_in`, which keeps its
-/// lenient parse; the remaining keys are validated here.
-const ACCEPTED_CONFIG_KEYS: &[&str] = &["reasoning_effort", "store", "thinking", "verbosity"];
+/// Every key `inference.driver.config` accepts on this driver. `store` is read by
+/// `store_opt_in`, which keeps its lenient parse; `verbosity` is validated here.
+const ACCEPTED_CONFIG_KEYS: &[&str] = &["store", "verbosity"];
 
-/// The reasoning/verbosity dials read from `inference.driver.config`. `store` is deliberately
-/// absent: it is a retention grant rather than a provider dial, and `store_opt_in` remains its
-/// only reader.
+/// The provider dial read from `inference.driver.config`. `store` is deliberately absent: it is a
+/// retention grant rather than a provider dial, and `store_opt_in` remains its only reader.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DriverConfig {
-    /// `thinking: enabled` — ask the provider for a reasoning summary. Default disabled, which
-    /// is what an unconfigured capsule sent before this key existed.
-    thinking: bool,
-    /// `reasoning_effort` — forwarded verbatim. Only the provider knows which tiers exist, so a
-    /// tier OpenAI ships tomorrow works without rebuilding this artifact.
-    reasoning_effort: Option<String>,
-    /// `verbosity` — forwarded verbatim, for the same reason.
+    /// `verbosity` — forwarded verbatim. Only the provider knows which values exist, so a value
+    /// OpenAI ships tomorrow works without rebuilding this artifact.
     verbosity: Option<String>,
 }
 
-/// Reads the driver-config JSON into the dial set, rejecting any key this driver does not
-/// implement and any ill-typed value on a key whose meaning it does implement.
-///
-/// Strict where it can be: the key vocabulary is this driver's own, as is the value vocabulary
-/// of `thinking`. Lenient where only the provider can judge: `reasoning_effort` and `verbosity`
-/// are type-checked and then forwarded verbatim.
+/// Reads the driver-config JSON into the dial set: a config that is not a JSON object, a key
+/// that moved to `inference.effort` / `inference.thinking`, a key outside
+/// [`ACCEPTED_CONFIG_KEYS`], or a `verbosity` that is not a string is refused.
 fn parse_driver_config(driver_config: Option<&str>) -> Result<DriverConfig, String> {
-    let Some(raw) = driver_config else {
-        return Ok(DriverConfig::default());
-    };
-    if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
-    }
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
-    let Some(config) = parsed.as_object() else {
-        return Err("driver: inference.driver.config must be a JSON object".to_string());
-    };
-
-    let unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
-        ));
-    }
-
-    let thinking = match config.get("thinking") {
-        None => false,
-        Some(Value::String(value)) if value.trim().eq_ignore_ascii_case("enabled") => true,
-        Some(Value::String(value)) if value.trim().eq_ignore_ascii_case("disabled") => false,
-        Some(other) => {
-            return Err(format!(
-                "driver: inference.driver.config 'thinking' must be \"enabled\" or \"disabled\", got {other}"
-            ))
-        }
-    };
-
+    let config = read_driver_config(driver_config, ACCEPTED_CONFIG_KEYS)?;
     Ok(DriverConfig {
-        thinking,
-        reasoning_effort: verbatim_string_key(config, "reasoning_effort")?,
-        verbosity: verbatim_string_key(config, "verbosity")?,
+        verbosity: verbatim_string_key(&config, "verbosity")?,
     })
 }
 
@@ -582,18 +626,80 @@ fn verbatim_string_key(config: &Map<String, Value>, key: &str) -> Result<Option<
     }
 }
 
+// ── Effort and thinking ───────────────────────────────────────────────────────
+
+/// Refuses an `effort` / `thinking` the model's [`Reasoning`] row does not take, then a
+/// combination OpenAI would answer with HTTP 400: an effort with `thinking: disabled`, which is
+/// itself effort `none`, and `thinking: enabled` with no effort on a model that does not reason
+/// at its default effort.
+fn check_reasoning(
+    model: &str,
+    reasoning: Reasoning,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+) -> Result<(), String> {
+    if let Some(thinking) = thinking {
+        check_thinking("driver-openai", model, thinking, reasoning.thinking)?;
+    }
+    if let Some(effort) = effort {
+        check_effort("driver-openai", model, effort, reasoning.effort)?;
+    }
+    match (thinking, effort) {
+        (Some(Thinking::Disabled), Some(effort)) => Err(format!(
+            "driver: inference.effort {effort} needs reasoning, and inference.thinking is \
+             disabled on {model}; remove one of them"
+        )),
+        (Some(Thinking::Enabled), None) if reasoning.default_none => Err(format!(
+            "driver: thinking: enabled on {model} needs inference.effort, because {model} does \
+             not reason at its default effort (none); set inference.effort to one of {}",
+            reasoning.effort.join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The body field `effort` and `thinking` land in on `surface`, or `None` with both unset. On
+/// Responses, `reasoning` holds the effort and, for `enabled`, `summary: "auto"`; `disabled` is
+/// effort `none`. On Chat Completions, `reasoning_effort` holds the effort or `none`; it returns
+/// no reasoning, so `enabled` adds nothing there.
+fn reasoning_field(
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+    surface: ApiSurface,
+) -> Option<(&'static str, Value)> {
+    let effort = match thinking {
+        Some(Thinking::Disabled) => Some("none"),
+        _ => effort,
+    };
+    match surface {
+        ApiSurface::Responses => {
+            let mut reasoning = Map::new();
+            if let Some(effort) = effort {
+                reasoning.insert("effort".to_string(), Value::String(effort.to_string()));
+            }
+            if thinking == Some(Thinking::Enabled) {
+                // "auto" lets the provider pick the best summary granularity it will give this
+                // account.
+                reasoning.insert("summary".to_string(), Value::String("auto".to_string()));
+            }
+            (!reasoning.is_empty()).then_some(("reasoning", Value::Object(reasoning)))
+        }
+        ApiSurface::ChatCompletions => {
+            effort.map(|effort| ("reasoning_effort", Value::String(effort.to_string())))
+        }
+    }
+}
+
 // ── Provider-field incompatibility ────────────────────────────────────────────
 
 /// Fields this driver keeps off Chat Completions. `reasoning` and `text` are Responses-only
-/// containers: `reasoning` holds the effort and summary dials, `text` holds `verbosity`.
-/// `reasoning_effort` is a reasoning model's dial, and the one model routed to Chat
-/// Completions, `chat-latest`, documents no reasoning.
-const CHAT_COMPLETIONS_UNSUPPORTED_FIELDS: &[&str] = &["reasoning", "text", "reasoning_effort"];
+/// containers: `reasoning` holds the effort and summary, `text` holds `verbosity`.
+const CHAT_COMPLETIONS_UNSUPPORTED_FIELDS: &[&str] = &["reasoning", "text"];
 
 /// Whether a provider request field may appear in the body on this API surface. The one
 /// incompatibility rule in this driver: the `params` pass-through loop on each surface and the
-/// config-derived dials all ask this, so a field is refused in exactly one place and the answer
-/// cannot drift between the two channels.
+/// dials all ask this, so a field is refused in exactly one place and the answer cannot drift
+/// between the two channels.
 fn provider_field_supported(field: &str, surface: ApiSurface) -> bool {
     match surface {
         // The Responses surface has no unsupported-field row: every `MODEL_ROUTES` row routed
@@ -603,64 +709,50 @@ fn provider_field_supported(field: &str, surface: ApiSurface) -> bool {
     }
 }
 
-/// The provider request fields the config dials ask for on `surface`, before the
-/// incompatibility filter. Each entry's name is the exact body field the dial lands in, which
-/// is also what `provider_field_supported` is asked about — so the table below and the filter
-/// speak the same vocabulary.
-///
-/// Chat Completions returns no reasoning content, so `thinking` contributes nothing there and
-/// is accepted with no effect.
-fn config_dial_fields(config: &DriverConfig, surface: ApiSurface) -> Vec<(&'static str, Value)> {
+/// The provider request fields the dials ask for on `surface`, before the incompatibility
+/// filter: the request's effort and thinking ([`reasoning_field`]) and the config's `verbosity`.
+/// Each entry's name is the exact body field the dial lands in, which is also what
+/// `provider_field_supported` is asked about — so the table below and the filter speak the same
+/// vocabulary.
+fn dial_fields(
+    config: &DriverConfig,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+    surface: ApiSurface,
+) -> Vec<(&'static str, Value)> {
     let mut fields = Vec::new();
-    match surface {
-        ApiSurface::Responses => {
-            let mut reasoning = Map::new();
-            if let Some(effort) = config.reasoning_effort.as_ref() {
-                reasoning.insert("effort".to_string(), Value::String(effort.clone()));
-            }
-            if config.thinking {
-                // "auto" lets the provider pick the best summary granularity it will give this
-                // account, rather than exposing a second spelling of one concept as a key.
-                reasoning.insert("summary".to_string(), Value::String("auto".to_string()));
-            }
-            if !reasoning.is_empty() {
-                fields.push(("reasoning", Value::Object(reasoning)));
-            }
-            if let Some(verbosity) = config.verbosity.as_ref() {
-                fields.push(("text", json!({ "verbosity": verbosity })));
-            }
-        }
-        ApiSurface::ChatCompletions => {
-            if let Some(effort) = config.reasoning_effort.as_ref() {
-                fields.push(("reasoning_effort", Value::String(effort.clone())));
-            }
-            if let Some(verbosity) = config.verbosity.as_ref() {
-                fields.push(("text", json!({ "verbosity": verbosity })));
-            }
-        }
+    fields.extend(reasoning_field(effort, thinking, surface));
+    if let Some(verbosity) = config.verbosity.as_ref() {
+        fields.push(("text", json!({ "verbosity": verbosity })));
     }
     fields
 }
 
-/// Stamps the config-derived dials onto a translated body, dropping each field the surface does
-/// not accept. Applied after translation and before `stamp_streaming_flags`, so a dial
-/// overwrites a same-named `params` key rather than losing to it — the same precedence the
-/// host-supplied `prompt_cache_key` has. A `reasoning` object arriving through
-/// `params` is replaced wholesale, never merged.
-fn apply_config_dials(body: &mut Value, config: &DriverConfig, surface: ApiSurface) {
+/// Stamps the dials onto a translated body, dropping each field the surface does not accept.
+/// Applied after translation and before `stamp_streaming_flags`, so a dial overwrites a
+/// same-named `params` key rather than losing to it — the same precedence the host-supplied
+/// `prompt_cache_key` has. A `reasoning` object arriving through `params` is replaced
+/// wholesale, never merged.
+fn apply_dials(
+    body: &mut Value,
+    config: &DriverConfig,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+    surface: ApiSurface,
+) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    for (field, value) in config_dial_fields(config, surface) {
+    for (field, value) in dial_fields(config, effort, thinking, surface) {
         if provider_field_supported(field, surface) {
             obj.insert(field.to_string(), value);
         }
     }
 }
 
-/// The complete provider request body for one murmur request: translation, then the
-/// config-derived dials, then the streaming flags. `run_inner` and the tests both build a body
-/// through this one path, so a test asserts on the bytes that go on the wire.
+/// The complete provider request body for one murmur request: translation, then the dials,
+/// then the streaming flags. `run_inner` and the tests both build a body through this one path,
+/// so a test asserts on the bytes that go on the wire.
 fn build_provider_request(
     request: &MurmurRequest,
     config: &DriverConfig,
@@ -668,11 +760,18 @@ fn build_provider_request(
     surface: ApiSurface,
     computer: Option<&ComputerPlan>,
 ) -> Result<Value, String> {
+    let thinking = parse_thinking(request.thinking.as_deref())?;
     let mut body = match surface {
         ApiSurface::ChatCompletions => translate_murmur_request_to_openai(request)?,
         ApiSurface::Responses => translate_responses_request(request, store, computer)?,
     };
-    apply_config_dials(&mut body, config, surface);
+    apply_dials(
+        &mut body,
+        config,
+        request.effort.as_deref(),
+        thinking,
+        surface,
+    );
     stamp_streaming_flags(&mut body, surface);
     Ok(body)
 }
@@ -3206,15 +3305,16 @@ mod wasm_driver {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_provider_request, parse_driver_config, parse_openai_sse_body,
-        parse_responses_sse_body, process_responses_sse_line, provider_field_supported, route,
-        stamp_streaming_flags, store_opt_in, translate_murmur_request_to_openai,
-        translate_murmur_request_to_responses, translate_openai_response_to_murmur,
-        translate_responses_to_murmur, ApiSurface, DriverConfig, MurmurRequest, ToolCallState,
-        UsageTokens, MODEL_ROUTES,
+        build_provider_request, build_request_body, parse_driver_config, parse_openai_sse_body,
+        parse_responses_sse_body, process_responses_sse_line, provider_field_supported,
+        reasoning_field, route, stamp_streaming_flags, store_opt_in,
+        translate_murmur_request_to_openai, translate_murmur_request_to_responses,
+        translate_openai_response_to_murmur, translate_responses_to_murmur, ApiSurface,
+        DriverConfig, MurmurRequest, ToolCallState, UsageTokens, MODEL_ROUTES,
     };
+    use murmur_driver_settings::Thinking;
     use murmur_driver_stream::Failure;
-    use serde_json::{json, Value};
+    use serde_json::{json, Map, Value};
     use std::collections::HashMap;
 
     #[test]
@@ -3650,16 +3750,20 @@ mod tests {
         .unwrap();
 
         // Neither the retention grant, a continuation id nor the dials change the tool shape.
-        for (store, continuation, raw_config) in [
-            (false, None, "{}"),
-            (true, Some("resp_1"), r#"{"store":true}"#),
+        for (store, continuation, raw_config, effort, thinking) in [
+            (false, None, "{}", None, None),
+            (true, Some("resp_1"), r#"{"store":true}"#, None, None),
             (
                 false,
                 None,
-                r#"{"thinking":"enabled","reasoning_effort":"high","verbosity":"low"}"#,
+                r#"{"verbosity":"low"}"#,
+                Some("high"),
+                Some("enabled"),
             ),
         ] {
             request.continuation_id = continuation.map(str::to_string);
+            request.effort = effort.map(str::to_string);
+            request.thinking = thinking.map(str::to_string);
             let body = build_provider_request(
                 &request,
                 &config(raw_config),
@@ -4717,7 +4821,7 @@ mod tests {
         assert!(responses.get("stream_options").is_none());
     }
 
-    // ── `inference.driver.config` vocabulary ──────────────────────────────────
+    // ── `inference.driver.config` vocabulary, effort and thinking ─────────────
 
     /// The body `run_inner` would put on the wire: route, translate, stamp the dials, stamp
     /// the streaming flags. Tests assert on this rather than on a bare translation.
@@ -4730,29 +4834,50 @@ mod tests {
         parse_driver_config(Some(raw)).unwrap()
     }
 
-    fn request(model: &str) -> MurmurRequest {
-        serde_json::from_value(json!({
+    /// A request on `model`; `settings` holds its top-level `effort` / `thinking` members.
+    fn request_with(model: &str, settings: Value) -> MurmurRequest {
+        let mut request = json!({
             "model": model,
             "max_tokens": 1024,
             "system": "You are a careful assistant.",
             "messages": [{"role": "user", "content": [{"type": "text", "text": "Why is the sky blue?"}]}]
-        }))
-        .unwrap()
+        });
+        let members: Map<String, Value> = serde_json::from_value(settings).unwrap();
+        request.as_object_mut().unwrap().extend(members);
+        serde_json::from_value(request).unwrap()
+    }
+
+    fn request(model: &str) -> MurmurRequest {
+        request_with(model, json!({}))
+    }
+
+    /// The body `build_request_body` builds — routing and the settings checks included — or its
+    /// refusal.
+    fn settings_body(model: &str, settings: Value) -> Result<Value, String> {
+        build_request_body(
+            request_with(model, settings),
+            &DriverConfig::default(),
+            false,
+        )
+        .map(|built| built.body)
     }
 
     #[test]
     fn responses_body_with_reasoning_dials_matches_golden_fixture() {
         let body = provider_body(
-            &request("gpt-5.6-luna"),
-            &config(r#"{"thinking":"enabled","reasoning_effort":"high"}"#),
+            &request_with(
+                "gpt-5.6-luna",
+                json!({"effort": "high", "thinking": "enabled"}),
+            ),
+            &DriverConfig::default(),
             false,
         );
         assert_eq!(
             format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
             include_str!("../tests/fixtures/responses_reasoning_effort_high.json"),
         );
-        // The effort dial nests under `reasoning` on this surface; the Chat Completions
-        // spelling must not leak onto it.
+        // The effort nests under `reasoning` on this surface; the Chat Completions spelling
+        // must not leak onto it.
         assert!(body.get("reasoning_effort").is_none());
     }
 
@@ -4806,7 +4931,7 @@ mod tests {
         assert_eq!(
             err,
             "driver: unrecognised inference.driver.config key(s): reasoning_efort. \
-             Accepted keys: reasoning_effort, store, thinking, verbosity"
+             Accepted keys: store, verbosity"
         );
     }
 
@@ -4821,91 +4946,353 @@ mod tests {
         assert_eq!(
             err,
             "driver: unrecognised inference.driver.config key(s): beta_features, \
-             thinking_budget_tokens. Accepted keys: reasoning_effort, store, thinking, verbosity"
+             thinking_budget_tokens. Accepted keys: store, verbosity"
         );
     }
 
     #[test]
-    fn thinking_accepts_only_enabled_or_disabled() {
-        assert!(config(r#"{"thinking":"enabled"}"#).thinking);
-        assert!(config(r#"{"thinking":"  ENABLED "}"#).thinking);
-        assert!(!config(r#"{"thinking":"disabled"}"#).thinking);
-        assert!(!config(r#"{}"#).thinking);
-
-        let err = parse_driver_config(Some(r#"{"thinking":"on"}"#))
-            .expect_err("an unrecognised thinking value must not be accepted");
-        assert_eq!(
-            err,
-            "driver: inference.driver.config 'thinking' must be \"enabled\" or \"disabled\", \
-             got \"on\""
-        );
+    fn each_moved_config_key_is_refused_naming_its_manifest_field() {
+        for (raw, key, field) in [
+            (
+                r#"{"thinking":"enabled"}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            (
+                r#"{"reasoning_effort":"high"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+            (
+                r#"{"store":true,"reasoning_effort":"high","thinking":"enabled"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+        ] {
+            assert_eq!(
+                parse_driver_config(Some(raw)),
+                Err(format!(
+                    "driver: inference.driver.config key {key} is not read; set {field} in the \
+                     capsule's murmur.yaml instead"
+                ))
+            );
+        }
     }
 
     #[test]
-    fn reasoning_effort_is_type_checked_then_forwarded_verbatim() {
-        let err = parse_driver_config(Some(r#"{"reasoning_effort":3}"#))
-            .expect_err("a non-string effort must not be accepted");
-        assert_eq!(
-            err,
-            "driver: inference.driver.config 'reasoning_effort' must be a string, got 3"
-        );
-
-        // A tier this driver has never heard of is the provider's business, not its own.
-        let body = provider_body(
-            &request("gpt-5.6-luna"),
-            &config(r#"{"reasoning_effort":"xhigh"}"#),
-            false,
-        );
-        assert_eq!(body["reasoning"], json!({"effort": "xhigh"}));
+    fn the_remaining_config_keys_build() {
+        let raw = r#"{"store":true,"verbosity":"low"}"#;
+        let parsed = config(raw);
+        assert!(store_opt_in(Some(raw)));
+        let built = build_request_body(request("gpt-5.6-luna"), &parsed, true)
+            .unwrap()
+            .body;
+        assert_eq!(built["text"], json!({"verbosity": "low"}));
+        assert_eq!(built["store"], json!(true));
     }
 
     #[test]
-    fn verbosity_is_type_checked_the_same_way() {
+    fn verbosity_is_type_checked_then_forwarded_verbatim() {
         let err = parse_driver_config(Some(r#"{"verbosity":true}"#))
             .expect_err("a non-string verbosity must not be accepted");
         assert_eq!(
             err,
             "driver: inference.driver.config 'verbosity' must be a string, got true"
         );
+        let body = provider_body(
+            &request("gpt-5.6-luna"),
+            &config(r#"{"verbosity":"terse-ish"}"#),
+            false,
+        );
+        assert_eq!(body["text"], json!({"verbosity": "terse-ish"}));
+    }
+
+    /// Every row's effort and thinking lists, written out from the model pages independently of
+    /// MODEL_ROUTES: (id, effort, thinking, default effort is `none`).
+    fn expected_reasoning() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>, bool)> {
+        let to_max = vec!["low", "medium", "high", "xhigh", "max"];
+        let to_xhigh = vec!["low", "medium", "high", "xhigh"];
+        let pro = vec!["medium", "high", "xhigh"];
+        let oss = vec!["low", "medium", "high"];
+        let both = vec!["enabled", "disabled"];
+        let on = vec!["enabled"];
+        vec![
+            ("gpt-6-astra", to_max.clone(), on.clone(), false),
+            ("gpt-6.1-sol", to_max.clone(), on.clone(), false),
+            ("gpt-6-luna", to_max.clone(), both.clone(), false),
+            ("gpt-5.6-cyber", vec![], on.clone(), false),
+            ("gpt-oss-120b", oss.clone(), on.clone(), false),
+            ("gpt-oss-20b", oss.clone(), on.clone(), false),
+            ("gpt-6-sol", to_max.clone(), both.clone(), false),
+            ("gpt-5.6-sol", to_max.clone(), both.clone(), false),
+            ("gpt-5.6-terra", to_max.clone(), both.clone(), false),
+            ("gpt-5.6-luna", to_max.clone(), both.clone(), false),
+            ("gpt-5.5", to_xhigh.clone(), both.clone(), false),
+            ("gpt-5.5-pro", pro.clone(), on.clone(), false),
+            ("gpt-5.4", to_xhigh.clone(), both.clone(), true),
+            ("gpt-5.4-pro", pro.clone(), on.clone(), false),
+            ("gpt-5.4-mini", to_xhigh.clone(), both.clone(), true),
+            ("gpt-5.2", to_xhigh.clone(), both.clone(), true),
+            ("gpt-5.2-pro", pro, on, false),
+            ("chat-latest", vec![], vec![], false),
+        ]
     }
 
     #[test]
-    fn chat_completions_drops_the_effort_dial_through_the_incompatibility_predicate() {
+    fn every_row_sends_each_declared_effort_and_refuses_the_rest() {
+        let expected = expected_reasoning();
+        let ids: Vec<&str> = expected.iter().map(|(id, ..)| *id).collect();
+        let table: Vec<&str> = super::MODEL_ROUTES.iter().map(|row| row.id).collect();
+        assert_eq!(ids, table, "every row of MODEL_ROUTES is checked");
+
+        for (model, effort, _, _) in &expected {
+            for level in ["minimal", "none", "low", "medium", "high", "xhigh", "max"] {
+                let built = settings_body(model, json!({"effort": level}));
+                if effort.contains(&level) {
+                    let body = built.unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                    assert_eq!(body["reasoning"], json!({"effort": level}), "{model}");
+                } else if effort.is_empty() {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}, which takes no \
+                             effort; remove inference.effort"
+                        ))
+                    );
+                } else {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}; driver-openai \
+                             takes effort {} there",
+                            effort.join(", ")
+                        ))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_row_sends_the_table_shape_for_enabled_disabled_and_unset() {
+        for (model, effort, thinking, default_none) in expected_reasoning() {
+            for setting in ["enabled", "disabled"] {
+                let built = settings_body(model, json!({"thinking": setting}));
+                if !thinking.contains(&setting) {
+                    let takes = if thinking.is_empty() {
+                        format!(
+                            "driver: thinking: {setting} is not available on {model}, which \
+                             takes no thinking setting; remove inference.thinking"
+                        )
+                    } else {
+                        format!(
+                            "driver: thinking: {setting} is not available on {model}; \
+                             driver-openai takes thinking {} there",
+                            thinking.join(", ")
+                        )
+                    };
+                    assert_eq!(built.map(|_| ()), Err(takes), "{model} {setting}");
+                } else if setting == "enabled" && default_none {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: thinking: enabled on {model} needs inference.effort, \
+                             because {model} does not reason at its default effort (none); set \
+                             inference.effort to one of {}",
+                            effort.join(", ")
+                        ))
+                    );
+                } else {
+                    let body = built.unwrap_or_else(|err| panic!("{model} {setting}: {err}"));
+                    let reasoning = match setting {
+                        "enabled" => json!({"summary": "auto"}),
+                        _ => json!({"effort": "none"}),
+                    };
+                    assert_eq!(body["reasoning"], reasoning, "{model} {setting}");
+                }
+            }
+            let unset = settings_body(model, json!({})).unwrap();
+            assert!(unset.get("reasoning").is_none(), "{model}");
+            assert!(unset.get("reasoning_effort").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn enabled_with_an_effort_sends_both_in_one_reasoning_object() {
+        for (model, effort, thinking, _) in expected_reasoning() {
+            if !thinking.contains(&"enabled") {
+                continue;
+            }
+            for level in effort {
+                let body = settings_body(model, json!({"effort": level, "thinking": "enabled"}))
+                    .unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                assert_eq!(
+                    body["reasoning"],
+                    json!({"effort": level, "summary": "auto"}),
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_with_an_effort_is_refused() {
+        for model in ["gpt-5.6-luna", "gpt-5.4", "gpt-5.5"] {
+            assert_eq!(
+                settings_body(model, json!({"effort": "low", "thinking": "disabled"})).map(|_| ()),
+                Err(format!(
+                    "driver: inference.effort low needs reasoning, and inference.thinking is \
+                     disabled on {model}; remove one of them"
+                ))
+            );
+        }
+        assert_eq!(
+            settings_body(
+                "gpt-5.6-luna",
+                json!({"effort": "high", "thinking": "disabled"})
+            )
+            .map(|_| ()),
+            Err(
+                "driver: inference.effort high needs reasoning, and inference.thinking is \
+                 disabled on gpt-5.6-luna; remove one of them"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_settings_refusal_names_an_undeclared_value_before_a_combination() {
+        // `max` is not gpt-5.5's, so that is what the refusal says, not the combination.
+        assert_eq!(
+            settings_body("gpt-5.5", json!({"effort": "max", "thinking": "disabled"})).map(|_| ()),
+            Err(
+                "driver: effort max is not available on gpt-5.5; driver-openai takes effort \
+                 low, medium, high, xhigh there"
+                    .to_string()
+            )
+        );
+        // `disabled` is not gpt-6-astra's, which is checked before the effort.
+        assert_eq!(
+            settings_body(
+                "gpt-6-astra",
+                json!({"effort": "none", "thinking": "disabled"})
+            )
+            .map(|_| ()),
+            Err(
+                "driver: thinking: disabled is not available on gpt-6-astra; driver-openai \
+                 takes thinking enabled there"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_thinking_value_other_than_enabled_or_disabled_is_refused_naming_it() {
+        assert_eq!(
+            settings_body("gpt-5.6-luna", json!({"thinking": "adaptive"})).map(|_| ()),
+            Err(r#"driver: thinking must be enabled or disabled, got "adaptive""#.to_string())
+        );
+    }
+
+    #[test]
+    fn an_unlisted_model_is_refused_before_its_settings() {
+        let err =
+            settings_body("gpt-4o", json!({"effort": "high", "thinking": "adaptive"})).unwrap_err();
+        assert!(
+            err.starts_with("driver: model 'gpt-4o' is not supported by driver-openai."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_chat_completions_arm_sends_reasoning_effort_and_nothing_for_enabled() {
+        let chat = ApiSurface::ChatCompletions;
+        assert_eq!(
+            reasoning_field(Some("low"), None, chat),
+            Some(("reasoning_effort", json!("low")))
+        );
+        assert_eq!(
+            reasoning_field(None, Some(Thinking::Disabled), chat),
+            Some(("reasoning_effort", json!("none")))
+        );
+        assert_eq!(reasoning_field(None, Some(Thinking::Enabled), chat), None);
+        assert_eq!(
+            reasoning_field(Some("high"), Some(Thinking::Enabled), chat),
+            Some(("reasoning_effort", json!("high")))
+        );
+        assert_eq!(reasoning_field(None, None, chat), None);
+
+        let responses = ApiSurface::Responses;
+        assert_eq!(
+            reasoning_field(None, Some(Thinking::Disabled), responses),
+            Some(("reasoning", json!({"effort": "none"})))
+        );
+        assert_eq!(reasoning_field(None, None, responses), None);
+
+        // Through the whole body path, on the one Chat Completions model, with the settings
+        // supplied directly: `reasoning_effort` survives the surface filter, `text` does not.
+        let mut chat_request = request("chat-latest");
+        chat_request.effort = Some("low".to_string());
+        let body = build_provider_request(
+            &chat_request,
+            &config(r#"{"verbosity":"low"}"#),
+            false,
+            ApiSurface::ChatCompletions,
+            None,
+        )
+        .unwrap();
+        assert_eq!(body["reasoning_effort"], json!("low"));
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("text").is_none());
+    }
+
+    #[test]
+    fn chat_completions_keeps_the_responses_containers_off_through_the_incompatibility_predicate() {
         let body = provider_body(
             &request("chat-latest"),
-            &config(r#"{"thinking":"enabled","reasoning_effort":"high","verbosity":"low"}"#),
+            &config(r#"{"verbosity":"low"}"#),
             false,
         );
-        assert!(body.get("reasoning_effort").is_none());
-        // Chat Completions defines neither container, so `thinking` and `verbosity` ask for
-        // nothing here.
+        // Chat Completions defines neither container, so `verbosity` asks for nothing here.
         assert!(body.get("reasoning").is_none());
         assert!(body.get("text").is_none());
         assert!(body.get("verbosity").is_none());
         // Dropped by the one predicate both the dials and the `params` loop consult.
-        for field in ["reasoning_effort", "reasoning", "text"] {
+        for field in ["reasoning", "text"] {
             assert!(!provider_field_supported(
                 field,
                 ApiSurface::ChatCompletions
             ));
             assert!(provider_field_supported(field, ApiSurface::Responses));
         }
+        assert!(provider_field_supported(
+            "reasoning_effort",
+            ApiSurface::ChatCompletions
+        ));
     }
 
     #[test]
     fn an_unconfigured_capsule_sends_what_it_sent_before_the_dials_existed() {
-        for raw in [None, Some("{}")] {
+        for raw in [None, Some("{}"), Some("null"), Some("  ")] {
             let parsed = parse_driver_config(raw).unwrap();
             assert_eq!(parsed, DriverConfig::default());
 
-            let responses = provider_body(&request("gpt-5.6-luna"), &parsed, false);
-            assert!(responses.get("reasoning").is_none());
-            assert!(responses.get("text").is_none());
-            assert_eq!(responses["store"], false);
-
-            let chat = provider_body(&request("chat-latest"), &parsed, false);
-            assert!(chat.get("reasoning_effort").is_none());
-            assert!(chat.get("text").is_none());
+            for model in ["gpt-5.6-luna", "chat-latest"] {
+                let absent = provider_body(&request(model), &parsed, false);
+                let null = provider_body(
+                    &request_with(model, json!({"effort": null, "thinking": null})),
+                    &parsed,
+                    false,
+                );
+                assert_eq!(null, absent, "{model}");
+                assert!(absent.get("reasoning").is_none());
+                assert!(absent.get("reasoning_effort").is_none());
+                assert!(absent.get("text").is_none());
+            }
+            assert_eq!(
+                provider_body(&request("gpt-5.6-luna"), &parsed, false)["store"],
+                false
+            );
         }
     }
 
@@ -4918,28 +5305,78 @@ mod tests {
     }
 
     #[test]
-    fn a_config_dial_overwrites_a_same_named_params_key_wholesale() {
-        let request: MurmurRequest = serde_json::from_value(json!({
-            "model": "gpt-5.6-luna",
-            "max_tokens": 256,
-            "messages": [],
-            "params": {"reasoning": {"effort": "low", "generate_summary": "concise"}}
-        }))
-        .unwrap();
-        let body = provider_body(&request, &config(r#"{"reasoning_effort":"high"}"#), false);
+    fn a_set_reasoning_overwrites_a_same_named_params_key_wholesale() {
+        let request = request_with(
+            "gpt-5.6-luna",
+            json!({
+                "effort": "high",
+                "params": {"reasoning": {"effort": "low", "generate_summary": "concise"}}
+            }),
+        );
+        let body = provider_body(&request, &DriverConfig::default(), false);
         assert_eq!(body["reasoning"], json!({"effort": "high"}));
     }
 
     #[test]
     fn malformed_or_non_object_config_is_an_error_not_a_silent_default() {
-        assert!(parse_driver_config(Some("not json")).is_err());
-        assert!(parse_driver_config(Some("[]")).is_err());
+        assert!(parse_driver_config(Some("not json"))
+            .unwrap_err()
+            .starts_with("driver: inference.driver.config is not valid JSON: "));
+        assert_eq!(
+            parse_driver_config(Some("[]")),
+            Err("driver: inference.driver.config must be a JSON object".to_string())
+        );
         // An unset variable and a variable the host set to nothing both mean "no config".
         assert_eq!(parse_driver_config(None).unwrap(), DriverConfig::default());
         assert_eq!(
             parse_driver_config(Some("  ")).unwrap(),
             DriverConfig::default()
         );
+    }
+
+    #[test]
+    fn every_manifest_model_declares_the_effort_and_thinking_of_its_route() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).unwrap();
+        assert!(manifest.get("inference_settings").is_none());
+        let list = |entry: &serde_norway::Value, key: &str, id: &str| -> Vec<String> {
+            entry
+                .get(key)
+                .unwrap_or_else(|| panic!("models.{id} declares no {key}"))
+                .as_sequence()
+                .unwrap_or_else(|| panic!("models.{id}.{key} is not a list"))
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let declared: Vec<(String, Vec<String>, Vec<String>)> = manifest["models"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| {
+                let id = id.as_str().unwrap();
+                (
+                    id.to_string(),
+                    list(entry, "effort", id),
+                    list(entry, "thinking", id),
+                )
+            })
+            .collect();
+        let table: Vec<(String, Vec<String>, Vec<String>)> = super::MODEL_ROUTES
+            .iter()
+            .map(|row| {
+                (
+                    row.id.to_string(),
+                    row.reasoning.effort.iter().map(|e| e.to_string()).collect(),
+                    row.reasoning
+                        .thinking
+                        .iter()
+                        .map(|t| t.as_str().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(declared, table);
     }
 
     #[test]
@@ -5355,6 +5792,12 @@ mod tests {
             // Optional to murmur; required of every entry here, and checked below.
             #[serde(default)]
             vision: Option<bool>,
+            // Checked against MODEL_ROUTES by
+            // every_manifest_model_declares_the_effort_and_thinking_of_its_route.
+            #[serde(default)]
+            effort: Option<Vec<String>>,
+            #[serde(default)]
+            thinking: Option<Vec<String>>,
         }
 
         // Parsed with the crate murmur parses the bundled manifest with.
@@ -5414,12 +5857,16 @@ mod tests {
                     panic!("README.md row '{id}': '{cell}' is not an integer or none")
                 })),
             };
-            // The Images table documents `vision`; this table only the numbers.
+            // The Images table documents `vision` and the "Effort and thinking" table `effort` and
+            // `thinking`; this table only the numbers.
+            let declared = models.get(id);
             let limits = Limits {
                 max_output_tokens: number(out),
                 context_window: number(ctx),
                 max_input_tokens: ceiling,
-                vision: models.get(id).and_then(|declared| declared.vision),
+                vision: declared.and_then(|declared| declared.vision),
+                effort: declared.and_then(|declared| declared.effort.clone()),
+                thinking: declared.and_then(|declared| declared.thinking.clone()),
             };
             assert!(
                 documented.insert(id.to_string(), limits).is_none(),

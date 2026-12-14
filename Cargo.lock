@@ -620,6 +620,7 @@ dependencies = [
  "murmur-driver-computer",
  "murmur-driver-env",
  "murmur-driver-image",
+ "murmur-driver-settings",
  "murmur-driver-stream",
  "murmur-wasi-http",
  "serde",
@@ -671,6 +672,7 @@ name = "driver-deepseek"
 version = "0.0.0"
 dependencies = [
  "murmur-driver-env",
+ "murmur-driver-settings",
  "murmur-driver-stream",
  "murmur-wasi-http",
  "serde",
@@ -729,6 +731,7 @@ dependencies = [
  "murmur-driver-computer",
  "murmur-driver-env",
  "murmur-driver-image",
+ "murmur-driver-settings",
  "murmur-driver-stream",
  "murmur-wasi-http",
  "serde",

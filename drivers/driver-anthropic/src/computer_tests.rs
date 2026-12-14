@@ -3,7 +3,7 @@
 
 use super::computer::{beta_header, computer_version, ComputerVersion, MODEL_COMPUTER_TOOLS};
 use super::{
-    anthropic_image_size, build_provider_body, parse_beta_features, process_anthropic_sse_line,
+    anthropic_image_size, build_provider_body, process_anthropic_sse_line,
     translate_anthropic_response, AnthropicSseState, ProviderBody, RecordedSignal,
     MODEL_IMAGE_TIERS,
 };
@@ -112,7 +112,7 @@ fn s1_sonnet_4_6_gets_computer_20251124_at_the_sent_size_with_its_beta() {
     assert_eq!(plan.scale.sent(), sent);
     assert_eq!(plan.scale.display(), (1440, 900));
     assert_eq!(
-        beta_header(parse_beta_features(config), Some(&plan)),
+        beta_header(built.beta_features, Some(&plan)),
         Some("foo,computer-use-2025-11-24".into())
     );
     // Configured already: not repeated.

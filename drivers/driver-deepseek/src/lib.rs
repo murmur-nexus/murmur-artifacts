@@ -2,59 +2,93 @@
 // or from cfg(test). Suppress dead_code noise in plain host library builds.
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
-use std::collections::HashMap;
-
+use murmur_driver_settings::{
+    check_effort, check_thinking, parse_thinking, read_driver_config, Thinking,
+};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-// ── Model validation ──────────────────────────────────────────────────────────
+// ── Models, effort and thinking ───────────────────────────────────────────────
 
-/// The DeepSeek models this driver accepts. murmur.yaml's `models:` block and
-/// README.md's "Model limits" table hold the same ids.
-const SUPPORTED_MODELS: &[&str] = &["deepseek-flash", "deepseek-v4-pro"];
+/// How one DeepSeek model takes `inference.effort` and `inference.thinking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModelSettings {
+    id: &'static str,
+    /// The `reasoning_effort` values it takes, in `murmur.yaml`'s order.
+    effort: &'static [&'static str],
+    /// The `thinking.type` values it takes.
+    thinking: &'static [Thinking],
+}
 
-fn validate_model(model: &str) -> Result<(), String> {
-    if !SUPPORTED_MODELS.contains(&model) {
-        return Err(format!(
-            "driver: model '{model}' is not supported by driver-deepseek. \
-             Supported models: {}.",
-            SUPPORTED_MODELS.join(", ")
-        ));
+/// DeepSeek's own effort levels. `none` is `thinking: disabled`; `minimal`, `medium`, `xhigh` and
+/// `ultra` are compatibility aliases DeepSeek maps onto these, so they are not declared.
+const DEEPSEEK_EFFORT: &[&str] = &["low", "high", "max"];
+const BOTH: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+
+/// The DeepSeek models this driver accepts, in `murmur.yaml`'s order, from
+/// `https://api-docs.deepseek.com/guides/thinking_mode` and
+/// `https://api-docs.deepseek.com/api/create-chat-completion`, read 2026-12-14. murmur.yaml's
+/// `models:` block and README.md's "Model limits" and "Effort and thinking" tables hold the same
+/// ids, and tests keep them in step.
+const MODELS: &[ModelSettings] = &[
+    ModelSettings {
+        id: "deepseek-flash",
+        effort: DEEPSEEK_EFFORT,
+        thinking: BOTH,
+    },
+    ModelSettings {
+        id: "deepseek-v4-pro",
+        effort: DEEPSEEK_EFFORT,
+        thinking: BOTH,
+    },
+];
+
+/// `model`'s row of [`MODELS`], or the refusal of a model this driver does not serve.
+fn validate_model(model: &str) -> Result<&'static ModelSettings, String> {
+    MODELS.iter().find(|row| row.id == model).ok_or_else(|| {
+        format!(
+            "driver: model '{model}' is not supported by driver-deepseek. Supported models: {}.",
+            MODELS
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+/// Refuses an `effort` / `thinking` the model does not take, then `thinking: disabled` with an
+/// effort: DeepSeek's `thinking` decides the mode over `reasoning_effort`, so the effort would
+/// be dropped.
+fn check_settings(
+    row: &ModelSettings,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+) -> Result<(), String> {
+    let model = row.id;
+    if let Some(thinking) = thinking {
+        check_thinking("driver-deepseek", model, thinking, row.thinking)?;
+    }
+    if let Some(effort) = effort {
+        check_effort("driver-deepseek", model, effort, row.effort)?;
+        if thinking == Some(Thinking::Disabled) {
+            return Err(format!(
+                "driver: inference.effort {effort} needs thinking, and inference.thinking is \
+                 disabled on {model}; remove one of them"
+            ));
+        }
     }
     Ok(())
 }
 
-// ── Thinking mode config ──────────────────────────────────────────────────────
-
-struct ThinkingConfig {
-    /// "enabled" | "disabled" — default "enabled"
-    thinking: String,
-    /// "high" | "max" — default "high"
-    reasoning_effort: String,
+/// `inference.driver.config` takes no key on this driver: it is read only to refuse one.
+fn read_config(raw: Option<&str>) -> Result<(), String> {
+    read_driver_config(raw, &[]).map(|_| ())
 }
 
-impl ThinkingConfig {
-    fn from_config(config: &HashMap<String, String>) -> Self {
-        ThinkingConfig {
-            thinking: config
-                .get("thinking")
-                .cloned()
-                .unwrap_or_else(|| "enabled".to_string()),
-            reasoning_effort: config
-                .get("reasoning_effort")
-                .cloned()
-                .unwrap_or_else(|| "high".to_string()),
-        }
-    }
-
-    fn is_thinking_enabled(&self) -> bool {
-        self.thinking == "enabled"
-    }
-}
-
-// Parameters stripped from the request when thinking is enabled.
-// DeepSeek ignores them silently, but we omit them explicitly.
+// Parameters stripped from the request unless thinking is disabled: thinking mode, DeepSeek's
+// default, ignores them silently, and the driver omits them explicitly.
 const THINKING_STRIPPED_PARAMS: &[&str] = &[
     "temperature",
     "top_p",
@@ -80,6 +114,12 @@ struct MurmurRequest {
     tools: Vec<MurmurTool>,
     #[serde(default)]
     params: Map<String, Value>,
+    /// `inference.effort`, the provider's own word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,9 +186,10 @@ fn thinking_text(content: &[MurmurContentBlock]) -> Option<String> {
 
 // ── Request translation ───────────────────────────────────────────────────────
 
+/// The DeepSeek body for `request`, whose `thinking` is already parsed as `thinking`.
 fn translate_murmur_request_to_deepseek(
     request: &MurmurRequest,
-    thinking: &ThinkingConfig,
+    thinking: Option<Thinking>,
 ) -> Result<Value, String> {
     let mut messages = Vec::new();
 
@@ -201,22 +242,25 @@ fn translate_murmur_request_to_deepseek(
         body.insert("tools".to_string(), Value::Array(tools));
     }
 
-    // DeepSeek thinking extension
-    body.insert("thinking".to_string(), json!({"type": thinking.thinking}));
-
-    if thinking.is_thinking_enabled() {
+    // Each member only when set: unset, DeepSeek thinks at effort `high`.
+    if let Some(thinking) = thinking {
+        body.insert("thinking".to_string(), json!({"type": thinking.as_str()}));
+    }
+    if let Some(effort) = &request.effort {
         body.insert(
             "reasoning_effort".to_string(),
-            Value::String(thinking.reasoning_effort.clone()),
+            Value::String(effort.clone()),
         );
     }
 
-    // Pass through inference params, stripping thinking-incompatible fields when enabled.
+    // Pass through inference params, stripping thinking-incompatible fields unless thinking is
+    // disabled.
+    let thinks = thinking != Some(Thinking::Disabled);
     for (key, value) in &request.params {
         if body.contains_key(key) {
             continue;
         }
-        if thinking.is_thinking_enabled() && THINKING_STRIPPED_PARAMS.contains(&key.as_str()) {
+        if thinks && THINKING_STRIPPED_PARAMS.contains(&key.as_str()) {
             continue;
         }
         body.insert(key.clone(), value.clone());
@@ -426,13 +470,13 @@ fn stamp_streaming_flags(body: &mut Value) {
     }
 }
 
-/// The body `run_inner` posts for `request`: the model is checked against `SUPPORTED_MODELS`
-/// before anything is translated, so an unlisted model is refused without a request.
-fn build_provider_request(
-    request: &MurmurRequest,
-    thinking: &ThinkingConfig,
-) -> Result<Value, String> {
-    validate_model(&request.model)?;
+/// The body `run_inner` posts for `request`: the model is checked against [`MODELS`], then its
+/// effort and thinking against the model's row, before anything is translated, so a refusal
+/// costs no request.
+fn build_provider_request(request: &MurmurRequest) -> Result<Value, String> {
+    let row = validate_model(&request.model)?;
+    let thinking = parse_thinking(request.thinking.as_deref())?;
+    check_settings(row, request.effort.as_deref(), thinking)?;
     let mut provider_request = translate_murmur_request_to_deepseek(request, thinking)?;
     stamp_streaming_flags(&mut provider_request);
     Ok(provider_request)
@@ -866,7 +910,6 @@ fn parse_deepseek_sse_body_with_signals<F: FnMut(&str), G: FnMut(&str)>(
     (result, signals)
 }
 
-#[allow(dead_code)]
 fn error_payload(message: &str) -> Value {
     json!({
         "stop_reason": "error",
@@ -880,12 +923,12 @@ fn error_payload(message: &str) -> Value {
 mod wasm_driver {
     use super::{
         assemble_deepseek_streaming_response, build_provider_request, error_payload,
-        process_deepseek_sse_line, status_failure, translate_deepseek_response_to_murmur, Failure,
-        MurmurRequest, ThinkingConfig, ToolCallSignal, ToolCallState, UsageTokens,
+        process_deepseek_sse_line, read_config, status_failure,
+        translate_deepseek_response_to_murmur, Failure, MurmurRequest, ToolCallSignal,
+        ToolCallState, UsageTokens,
     };
     use murmur_wasi_http::{write_body, BodyWrite};
     use serde_json::Value;
-    use std::collections::HashMap;
 
     wit_bindgen::generate!({
         path: "../../wit/guest",
@@ -950,20 +993,19 @@ mod wasm_driver {
     }
 
     fn run_inner(input: exports::murmur::tool::run::ToolInput) -> Result<Value, Failure> {
+        // Refused before every other step, including the endpoint lookup, so a capsule whose
+        // config is wrong learns that, and no request is sent.
+        read_config(
+            std::env::var("MURMUR_INFERENCE_DRIVER_CONFIG")
+                .ok()
+                .as_deref(),
+        )?;
+
         let endpoint = murmur_driver_env::require_endpoint(
             std::env::var(murmur_driver_env::INFERENCE_ENDPOINT_VAR)
                 .ok()
                 .as_deref(),
         )?;
-
-        let driver_config_str = std::env::var("MURMUR_INFERENCE_DRIVER_CONFIG").unwrap_or_default();
-        let driver_config: HashMap<String, String> =
-            serde_json::from_str::<serde_json::Map<String, Value>>(&driver_config_str)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-                .collect();
-        let thinking = ThinkingConfig::from_config(&driver_config);
 
         let raw = input
             .data
@@ -972,8 +1014,8 @@ mod wasm_driver {
         let murmur_request: MurmurRequest = serde_json::from_str(&raw)
             .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
-        // Model validation runs first, so no HTTP call is made for a refused model.
-        let provider_request = build_provider_request(&murmur_request, &thinking)?;
+        // Model and settings validation run first, so no HTTP call is made for a refusal.
+        let provider_request = build_provider_request(&murmur_request)?;
 
         let body = serde_json::to_vec(&provider_request)
             .map_err(|err| format!("driver: failed to encode request body: {err}"))?;
@@ -1267,25 +1309,19 @@ mod wasm_driver {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_deepseek_sse_body, stamp_streaming_flags, translate_deepseek_response_to_murmur,
-        translate_murmur_request_to_deepseek, validate_model, Failure, MurmurRequest,
-        ThinkingConfig,
+        build_provider_request, parse_deepseek_sse_body, read_config, stamp_streaming_flags,
+        translate_deepseek_response_to_murmur, translate_murmur_request_to_deepseek,
+        validate_model, Failure, MurmurRequest, MODELS,
     };
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
+    use murmur_driver_settings::Thinking;
+    use serde_json::{json, Map, Value};
 
-    fn thinking_enabled() -> ThinkingConfig {
-        ThinkingConfig {
-            thinking: "enabled".to_string(),
-            reasoning_effort: "high".to_string(),
-        }
+    fn thinking_enabled() -> Option<Thinking> {
+        Some(Thinking::Enabled)
     }
 
-    fn thinking_disabled() -> ThinkingConfig {
-        ThinkingConfig {
-            thinking: "disabled".to_string(),
-            reasoning_effort: "high".to_string(),
-        }
+    fn thinking_disabled() -> Option<Thinking> {
+        Some(Thinking::Disabled)
     }
 
     // ── validate_model ────────────────────────────────────────────────────────
@@ -1327,35 +1363,276 @@ mod tests {
         .unwrap();
         validate_model(&request.model).unwrap();
 
-        let body = translate_murmur_request_to_deepseek(&request, &thinking_enabled()).unwrap();
+        let body = translate_murmur_request_to_deepseek(&request, thinking_enabled()).unwrap();
         assert_eq!(body["model"], "deepseek-flash");
     }
 
-    // ── ThinkingConfig ────────────────────────────────────────────────────────
+    // ── Effort and thinking ───────────────────────────────────────────────────
+
+    /// A request on `model`; `settings` holds its top-level `effort` / `thinking` members.
+    fn request_with(model: &str, settings: Value) -> MurmurRequest {
+        let mut request = json!({
+            "model": model,
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "params": {"temperature": 0.7, "top_p": 0.9, "stop": ["END"]}
+        });
+        let members: Map<String, Value> = serde_json::from_value(settings).unwrap();
+        request.as_object_mut().unwrap().extend(members);
+        serde_json::from_value(request).unwrap()
+    }
+
+    fn build(model: &str, settings: Value) -> Result<Value, String> {
+        build_provider_request(&request_with(model, settings))
+    }
+
+    /// Both models' lists, written out from DeepSeek's pages independently of MODELS.
+    const EXPECTED: &[(&str, &[&str], &[&str])] = &[
+        (
+            "deepseek-flash",
+            &["low", "high", "max"],
+            &["enabled", "disabled"],
+        ),
+        (
+            "deepseek-v4-pro",
+            &["low", "high", "max"],
+            &["enabled", "disabled"],
+        ),
+    ];
 
     #[test]
-    fn thinking_config_defaults() {
-        let cfg = ThinkingConfig::from_config(&HashMap::new());
-        assert_eq!(
-            cfg.thinking, "enabled",
-            "thinking should default to 'enabled'"
-        );
-        assert_eq!(
-            cfg.reasoning_effort, "high",
-            "reasoning_effort should default to 'high'"
-        );
-        assert!(cfg.is_thinking_enabled());
+    fn every_row_sends_each_declared_effort_and_refuses_the_rest() {
+        let ids: Vec<&str> = MODELS.iter().map(|row| row.id).collect();
+        let covered: Vec<&str> = EXPECTED.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(covered, ids, "every row of MODELS is checked");
+        for (model, effort, _) in EXPECTED {
+            for level in [
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ] {
+                let built = build(model, json!({"effort": level}));
+                if effort.contains(&level) {
+                    let body = built.unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                    assert_eq!(body["reasoning_effort"], json!(level), "{model}");
+                    assert!(body.get("thinking").is_none(), "{model} {level}");
+                } else {
+                    assert_eq!(
+                        built.map(|_| ()),
+                        Err(format!(
+                            "driver: effort {level} is not available on {model}; \
+                             driver-deepseek takes effort low, high, max there"
+                        ))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn thinking_config_explicit_disabled() {
-        let mut map = HashMap::new();
-        map.insert("thinking".to_string(), "disabled".to_string());
-        map.insert("reasoning_effort".to_string(), "max".to_string());
-        let cfg = ThinkingConfig::from_config(&map);
-        assert_eq!(cfg.thinking, "disabled");
-        assert_eq!(cfg.reasoning_effort, "max");
-        assert!(!cfg.is_thinking_enabled());
+    fn every_row_sends_the_thinking_type_for_enabled_disabled_and_unset() {
+        for (model, _, thinking) in EXPECTED {
+            for setting in *thinking {
+                let body = build(model, json!({"thinking": setting}))
+                    .unwrap_or_else(|err| panic!("{model} {setting}: {err}"));
+                assert_eq!(body["thinking"], json!({"type": setting}), "{model}");
+                assert!(body.get("reasoning_effort").is_none(), "{model} {setting}");
+            }
+            let unset = build(model, json!({})).unwrap();
+            assert!(unset.get("thinking").is_none(), "{model}: {unset}");
+            assert!(unset.get("reasoning_effort").is_none(), "{model}: {unset}");
+        }
+    }
+
+    #[test]
+    fn enabled_with_an_effort_sends_both_members() {
+        for (model, effort, _) in EXPECTED {
+            for level in *effort {
+                let body = build(model, json!({"effort": level, "thinking": "enabled"}))
+                    .unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                assert_eq!(body["thinking"], json!({"type": "enabled"}), "{model}");
+                assert_eq!(body["reasoning_effort"], json!(level), "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_params_are_stripped_unless_thinking_is_disabled() {
+        for settings in [
+            json!({}),
+            json!({"thinking": "enabled"}),
+            json!({"effort": "low"}),
+        ] {
+            let body = build("deepseek-flash", settings.clone()).unwrap();
+            assert!(body.get("temperature").is_none(), "{settings}");
+            assert!(body.get("top_p").is_none(), "{settings}");
+            assert_eq!(body["stop"], json!(["END"]), "{settings}");
+        }
+        let body = build("deepseek-flash", json!({"thinking": "disabled"})).unwrap();
+        assert_eq!(body["temperature"], json!(0.7));
+        assert_eq!(body["top_p"], json!(0.9));
+    }
+
+    #[test]
+    fn absent_null_and_unset_settings_build_the_same_body() {
+        for (model, ..) in EXPECTED {
+            let absent = build(model, json!({})).unwrap();
+            let null = build(model, json!({"effort": null, "thinking": null})).unwrap();
+            assert_eq!(null, absent, "{model}");
+        }
+        for raw in [None, Some(""), Some("null"), Some("{}")] {
+            assert_eq!(read_config(raw), Ok(()), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_with_an_effort_is_refused() {
+        for (model, effort, _) in EXPECTED {
+            for level in *effort {
+                assert_eq!(
+                    build(model, json!({"effort": level, "thinking": "disabled"})).map(|_| ()),
+                    Err(format!(
+                        "driver: inference.effort {level} needs thinking, and inference.thinking \
+                         is disabled on {model}; remove one of them"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_undeclared_effort_is_named_before_the_combination() {
+        assert_eq!(
+            build(
+                "deepseek-flash",
+                json!({"effort": "medium", "thinking": "disabled"})
+            )
+            .map(|_| ()),
+            Err(
+                "driver: effort medium is not available on deepseek-flash; driver-deepseek \
+                 takes effort low, high, max there"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_thinking_value_other_than_enabled_or_disabled_is_refused_naming_it() {
+        assert_eq!(
+            build("deepseek-flash", json!({"thinking": "adaptive"})).map(|_| ()),
+            Err(r#"driver: thinking must be enabled or disabled, got "adaptive""#.to_string())
+        );
+    }
+
+    #[test]
+    fn an_unlisted_model_is_refused_before_its_settings() {
+        assert_eq!(
+            build(
+                "deepseek-chat",
+                json!({"effort": "ultra", "thinking": "adaptive"})
+            )
+            .map(|_| ()),
+            Err(
+                "driver: model 'deepseek-chat' is not supported by driver-deepseek. Supported \
+                 models: deepseek-flash, deepseek-v4-pro."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn every_config_key_is_refused_and_each_moved_one_names_its_manifest_field() {
+        assert_eq!(
+            read_config(Some(r#"{"thinking":"enabled"}"#)),
+            Err(
+                "driver: inference.driver.config key thinking is not read; set \
+                 inference.thinking in the capsule's murmur.yaml instead"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            read_config(Some(r#"{"reasoning_effort":"high"}"#)),
+            Err(
+                "driver: inference.driver.config key reasoning_effort is not read; set \
+                 inference.effort in the capsule's murmur.yaml instead"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            read_config(Some(r#"{"temperature":0.2}"#)),
+            Err(
+                "driver: unrecognised inference.driver.config key(s): temperature. Accepted \
+                 keys: none"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            read_config(Some(r#"["thinking"]"#)),
+            Err("driver: inference.driver.config must be a JSON object".to_string())
+        );
+        assert!(read_config(Some("thinking: enabled"))
+            .unwrap_err()
+            .starts_with("driver: inference.driver.config is not valid JSON: "));
+    }
+
+    #[test]
+    fn the_config_is_refused_before_the_endpoint_and_the_request_in_run_inner() {
+        // `run_inner` is wasm-only, so its statement order is asserted from the source: a config
+        // refusal is the one reported, ahead of every settings refusal and of any request.
+        let source = include_str!("lib.rs");
+        let run_inner = &source[source.find("fn run_inner(").expect("run_inner must exist")..];
+        let config_at = run_inner
+            .find("read_config(")
+            .expect("run_inner must read the driver config");
+        let endpoint_at = run_inner
+            .find("INFERENCE_ENDPOINT_VAR")
+            .expect("run_inner must read the endpoint");
+        let build_at = run_inner
+            .find("build_provider_request(")
+            .expect("run_inner must build the body");
+        assert!(config_at < endpoint_at && endpoint_at < build_at);
+    }
+
+    #[test]
+    fn every_manifest_model_declares_the_effort_and_thinking_of_its_row() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).unwrap();
+        assert!(manifest.get("inference_settings").is_none());
+        let list = |entry: &serde_norway::Value, key: &str, id: &str| -> Vec<String> {
+            entry
+                .get(key)
+                .unwrap_or_else(|| panic!("models.{id} declares no {key}"))
+                .as_sequence()
+                .unwrap_or_else(|| panic!("models.{id}.{key} is not a list"))
+                .iter()
+                .map(|value| value.as_str().unwrap().to_string())
+                .collect()
+        };
+        let declared: Vec<(String, Vec<String>, Vec<String>)> = manifest["models"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| {
+                let id = id.as_str().unwrap();
+                (
+                    id.to_string(),
+                    list(entry, "effort", id),
+                    list(entry, "thinking", id),
+                )
+            })
+            .collect();
+        let table: Vec<(String, Vec<String>, Vec<String>)> = MODELS
+            .iter()
+            .map(|row| {
+                (
+                    row.id.to_string(),
+                    row.effort.iter().map(|e| e.to_string()).collect(),
+                    row.thinking
+                        .iter()
+                        .map(|t| t.as_str().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(declared, table);
     }
 
     // ── Request serialisation ─────────────────────────────────────────────────
@@ -1375,7 +1652,11 @@ mod tests {
         }))
         .unwrap();
 
-        let body = translate_murmur_request_to_deepseek(&request, &thinking_enabled()).unwrap();
+        let body = translate_murmur_request_to_deepseek(&request, thinking_enabled()).unwrap();
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "an unset effort sends no reasoning_effort"
+        );
 
         // Verify stripped fields are absent
         assert!(
@@ -1395,9 +1676,8 @@ mod tests {
             "frequency_penalty must be absent when thinking is enabled"
         );
 
-        // Verify thinking fields are present
+        // Verify the thinking field is present
         assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["reasoning_effort"], "high");
     }
 
     #[test]
@@ -1413,7 +1693,7 @@ mod tests {
         }))
         .unwrap();
 
-        let body = translate_murmur_request_to_deepseek(&request, &thinking_disabled()).unwrap();
+        let body = translate_murmur_request_to_deepseek(&request, thinking_disabled()).unwrap();
 
         // Temperature should pass through when thinking is disabled
         assert_eq!(
@@ -1431,18 +1711,20 @@ mod tests {
     }
 
     #[test]
-    fn request_contains_thinking_block_always() {
+    fn request_carries_the_thinking_block_only_when_set() {
         let request: MurmurRequest = serde_json::from_value(
             json!({"model": "deepseek-v4-pro", "max_tokens": 1024, "messages": []}),
         )
         .unwrap();
 
-        let enabled = translate_murmur_request_to_deepseek(&request, &thinking_enabled()).unwrap();
+        let enabled = translate_murmur_request_to_deepseek(&request, thinking_enabled()).unwrap();
         assert_eq!(enabled["thinking"]["type"], "enabled");
 
-        let disabled =
-            translate_murmur_request_to_deepseek(&request, &thinking_disabled()).unwrap();
+        let disabled = translate_murmur_request_to_deepseek(&request, thinking_disabled()).unwrap();
         assert_eq!(disabled["thinking"]["type"], "disabled");
+
+        let unset = translate_murmur_request_to_deepseek(&request, None).unwrap();
+        assert!(unset.get("thinking").is_none());
     }
 
     // ── Response translation ──────────────────────────────────────────────────
@@ -1555,7 +1837,7 @@ mod tests {
         }))
         .unwrap();
 
-        let body = translate_murmur_request_to_deepseek(&request, &thinking_enabled()).unwrap();
+        let body = translate_murmur_request_to_deepseek(&request, thinking_enabled()).unwrap();
         let messages = body["messages"].as_array().unwrap();
 
         // messages[0] = user, messages[1] = assistant (tool-call), messages[2] = tool
@@ -1643,7 +1925,7 @@ mod tests {
         .unwrap();
 
         let translated =
-            translate_murmur_request_to_deepseek(&request, &thinking_disabled()).unwrap();
+            translate_murmur_request_to_deepseek(&request, thinking_disabled()).unwrap();
 
         let serialized = serde_json::to_string(&translated).unwrap();
         assert!(
@@ -1921,7 +2203,7 @@ mod tests {
     fn declared_model_scope_matches_the_code() {
         // murmur reads `serves_only_listed_models` to decide whether a capsule naming a model
         // outside `models:` is refused at launch. build_provider_request starts with
-        // validate_model, which refuses every id outside SUPPORTED_MODELS before anything is
+        // validate_model, which refuses every id outside MODELS before anything is
         // translated.
         // Every listed id is built first, so a refusal of the unlisted id is about the model and
         // not about the fixture.
@@ -1952,8 +2234,7 @@ mod tests {
                 "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
             }))
             .expect("fixture must deserialize as a murmur request");
-            super::build_provider_request(&request, &ThinkingConfig::from_config(&HashMap::new()))
-                .map(|_| ())
+            super::build_provider_request(&request).map(|_| ())
         };
 
         for model in scope.models.keys() {
@@ -2000,6 +2281,12 @@ mod tests {
             context_window: u32,
             #[serde(default)]
             max_input_tokens: Option<u32>,
+            // Checked against MODELS by
+            // every_manifest_model_declares_the_effort_and_thinking_of_its_row.
+            #[serde(default)]
+            effort: Option<Vec<String>>,
+            #[serde(default)]
+            thinking: Option<Vec<String>>,
         }
 
         // Parsed with the crate murmur parses the bundled manifest with.
@@ -2008,7 +2295,7 @@ mod tests {
         assert_eq!(
             manifest.serves_only_listed_models,
             Some(true),
-            "drivers/driver-deepseek/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside SUPPORTED_MODELS; drop the key in the same change if that check ever loosens"
+            "drivers/driver-deepseek/murmur.yaml must declare serves_only_listed_models: true: validate_model() refuses every model outside MODELS; drop the key in the same change if that check ever loosens"
         );
         let models = manifest.models;
         assert!(!models.is_empty(), "murmur.yaml's models: block is empty");
@@ -2053,10 +2340,15 @@ mod tests {
                     panic!("README.md row '{id}': '{cell}' is not an integer or none")
                 })),
             };
+            // The "Effort and thinking" table documents `effort` and `thinking`; this table only
+            // the numbers.
+            let declared = models.get(id);
             let limits = Limits {
                 max_output_tokens: number(out),
                 context_window: number(ctx),
                 max_input_tokens: ceiling,
+                effort: declared.and_then(|declared| declared.effort.clone()),
+                thinking: declared.and_then(|declared| declared.thinking.clone()),
             };
             assert!(
                 documented.insert(id.to_string(), limits).is_none(),
@@ -2064,8 +2356,8 @@ mod tests {
             );
         }
 
-        // The accepted set is SUPPORTED_MODELS.
-        let accepted: Vec<&str> = super::SUPPORTED_MODELS.to_vec();
+        // The accepted set is MODELS.
+        let accepted: Vec<&str> = MODELS.iter().map(|row| row.id).collect();
 
         for id in &accepted {
             assert!(

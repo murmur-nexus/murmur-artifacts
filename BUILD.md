@@ -83,6 +83,12 @@ The tools that run programs through `murmur:process` share two of them:
 | `libs/murmur-process-host` | The `Processes`, `Conn` and `Clock` traits a tool's call logic is written against, and `is_not_found` for murmur's text for a program missing from `PATH` | a dependency. Each tool still implements the traits over its own `wit_bindgen` import |
 | `libs/murmur-process-test-host` | The Wasmtime test host: it runs a tool's compiled component with a `murmur:process` host that starts real programs | a dev-dependency only. It is empty on `wasm32`, so the workspace wasm build compiles it without Wasmtime |
 
+The drivers that read `inference.effort` and `inference.thinking` share one:
+
+| Crate | What it holds | Used as |
+|---|---|---|
+| `libs/murmur-driver-settings` | The strict read of `inference.driver.config`, which refuses a moved key (`reasoning_effort`, `thinking`) naming its manifest field and any key a driver does not accept, and the checks of a request's `effort` and `thinking` against a model's declared lists, with their refusal texts | a dependency of `driver-anthropic`, `driver-openai` and `driver-deepseek`. It depends only on `serde_json` |
+
 A shared crate whose artifacts each need only part of it puts each part behind a cargo feature, so
 an artifact compiles only what it calls. `libs/murmur-file-tools` has one feature per file tool,
 `read`, `write`, `edit` and `find`, all on by default so its own tests cover every tool. Each tool

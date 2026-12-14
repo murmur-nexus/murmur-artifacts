@@ -4,6 +4,7 @@
 
 use computer::{computer_plan, ComputerPlan};
 use murmur_driver_image::{largest_fit, prepare_source, Action, ImageReport, Rule, SizeRule};
+use murmur_driver_settings::{check_effort, parse_thinking, read_driver_config, Thinking};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -43,10 +44,9 @@ fn classify_model(model: &str) -> ModelFamily {
     ModelFamily::Claude3
 }
 
-// Reads `beta_features` from the driver config JSON and returns a comma-separated
-// string suitable for the `anthropic-beta` header. Accepts a single string or a list.
-fn parse_beta_features(config_json: &str) -> Option<String> {
-    let config: Value = serde_json::from_str(config_json).ok()?;
+// Reads `beta_features` from the parsed driver config and returns a comma-separated string
+// suitable for the `anthropic-beta` header. Accepts a single string or a list.
+fn parse_beta_features(config: &Map<String, Value>) -> Option<String> {
     match config.get("beta_features")? {
         Value::String(s) => {
             let trimmed = s.trim();
@@ -74,7 +74,11 @@ fn parse_beta_features(config_json: &str) -> Option<String> {
     }
 }
 
-// ── Thinking ──────────────────────────────────────────────────────────────────
+/// Every key `inference.driver.config` takes on this driver. Any other key, and a config that is
+/// not a JSON object, refuses the run (`murmur_driver_settings::read_driver_config`).
+const ACCEPTED_CONFIG_KEYS: &[&str] = &["beta_features", "thinking_budget_tokens"];
+
+// ── Effort and thinking ───────────────────────────────────────────────────────
 
 // Sampling parameters Anthropic rejects on a request that sends a thinking on-shape. Dropped
 // from the passthrough `params` in that case.
@@ -104,66 +108,97 @@ enum OffShape {
     Refuse,
 }
 
-/// How one model takes the `thinking` request field.
+/// How one model takes the request's `effort` and `thinking`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ModelThinking {
+struct ModelSettings {
     /// The shape `thinking: enabled` sends.
     on: OnShape,
     /// The shape `thinking: disabled` sends, or a refusal.
     off: OffShape,
     /// Whether the model thinks on a request that carries no `thinking` field.
     default_on: bool,
+    /// The `output_config.effort` values the model takes, in `murmur.yaml`'s order.
+    effort: &'static [&'static str],
+    /// Whether the off-shape is a 400 at effort `xhigh` or `max`.
+    off_needs_high_or_below: bool,
 }
 
-const fn thinks(on: OnShape, off: OffShape, default_on: bool) -> ModelThinking {
-    ModelThinking {
-        on,
-        off,
-        default_on,
+impl ModelSettings {
+    /// The `thinking` values `murmur.yaml` declares for the model: `disabled` unless it always
+    /// thinks. Only the drift test reads it; the request path checks `OffShape` directly.
+    #[cfg(test)]
+    fn thinking(self) -> &'static [Thinking] {
+        match self.off {
+            OffShape::Refuse => &[Thinking::Enabled],
+            OffShape::Disabled | OffShape::BetweenTools => &[Thinking::Enabled, Thinking::Disabled],
+        }
     }
 }
 
-/// The thinking shapes of every model `murmur.yaml` declares, each id exactly once and in its
-/// order; a test keeps the two in step. Read from the Messages API thinking reference (the
-/// model-migration guide's per-model thinking table) on 2026-12-13. Looked up by exact id: a
-/// model outside the table takes no `thinking` setting, and nothing is guessed from a name.
+const fn row(
+    on: OnShape,
+    off: OffShape,
+    default_on: bool,
+    effort: &'static [&'static str],
+    off_needs_high_or_below: bool,
+) -> ModelSettings {
+    ModelSettings {
+        on,
+        off,
+        default_on,
+        effort,
+        off_needs_high_or_below,
+    }
+}
+
+const EFFORT_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const EFFORT_NO_XHIGH: &[&str] = &["low", "medium", "high", "max"];
+const EFFORT_TO_HIGH: &[&str] = &["low", "medium", "high"];
+const NO_EFFORT: &[&str] = &[];
+
+/// The effort and thinking each model `murmur.yaml` declares takes, each id exactly once and in
+/// its order; tests keep the two in step. Thinking shapes from the per-model table "Thinking
+/// support, defaults, and rejected configurations by model" in Anthropic's thinking
+/// troubleshooting page, effort levels from its effort page, both read on 2026-12-14. Looked up
+/// by exact id: a model outside the table takes no setting, and nothing is guessed from a name.
 #[rustfmt::skip]
-const MODEL_THINKING: &[(&str, ModelThinking)] = &[
+const MODEL_SETTINGS: &[(&str, ModelSettings)] = &[
     // Always thinks: `disabled` and `budget_tokens` are 400s.
-    ("claude-fable-5-1", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
-    // `disabled` and `budget_tokens` are 400s at every effort.
-    ("claude-opus-5-5", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
-    // `disabled` is a 400; `between_tools` is its off-shape.
-    ("claude-sonnet-5-5", thinks(OnShape::Adaptive, OffShape::BetweenTools, true)),
+    ("claude-fable-5-1", row(OnShape::Adaptive, OffShape::Refuse, true, EFFORT_TO_MAX, false)),
+    // `disabled` and `budget_tokens` are 400s at every effort; the default effort is `medium`.
+    ("claude-opus-5-5", row(OnShape::Adaptive, OffShape::Refuse, true, EFFORT_TO_MAX, false)),
+    // `disabled` is a 400; `between_tools` is its off-shape, a 400 above effort `high`.
+    ("claude-sonnet-5-5", row(OnShape::Adaptive, OffShape::BetweenTools, true, EFFORT_TO_MAX, true)),
     // `disabled` is accepted at effort `high` or below; the default effort is `medium`.
-    ("claude-haiku-5-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
+    ("claude-haiku-5-5", row(OnShape::Adaptive, OffShape::Disabled, true, EFFORT_TO_MAX, true)),
     // Always thinks: `disabled` and `budget_tokens` are 400s.
-    ("claude-fable-5", thinks(OnShape::Adaptive, OffShape::Refuse, true)),
+    ("claude-fable-5", row(OnShape::Adaptive, OffShape::Refuse, true, EFFORT_TO_MAX, false)),
     // `disabled` is accepted at effort `high` or below; the default effort is `high`.
-    ("claude-opus-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
-    ("claude-sonnet-5", thinks(OnShape::Adaptive, OffShape::Disabled, true)),
-    ("claude-opus-4-8", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
-    ("claude-opus-4-7", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
-    // `budget_tokens` is deprecated here; adaptive is the on-shape.
-    ("claude-opus-4-6", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
-    ("claude-sonnet-4-6", thinks(OnShape::Adaptive, OffShape::Disabled, false)),
-    ("claude-opus-4-5-20251101", thinks(OnShape::Budget, OffShape::Disabled, false)),
-    ("claude-opus-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
-    ("claude-sonnet-4-5-20250929", thinks(OnShape::Budget, OffShape::Disabled, false)),
-    ("claude-sonnet-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
-    ("claude-haiku-4-5-20251001", thinks(OnShape::Budget, OffShape::Disabled, false)),
-    ("claude-haiku-4-5", thinks(OnShape::Budget, OffShape::Disabled, false)),
+    ("claude-opus-5", row(OnShape::Adaptive, OffShape::Disabled, true, EFFORT_TO_MAX, true)),
+    ("claude-sonnet-5", row(OnShape::Adaptive, OffShape::Disabled, true, EFFORT_TO_MAX, false)),
+    ("claude-opus-4-8", row(OnShape::Adaptive, OffShape::Disabled, false, EFFORT_TO_MAX, false)),
+    ("claude-opus-4-7", row(OnShape::Adaptive, OffShape::Disabled, false, EFFORT_TO_MAX, false)),
+    // `budget_tokens` is deprecated here; adaptive is the on-shape. No `xhigh`.
+    ("claude-opus-4-6", row(OnShape::Adaptive, OffShape::Disabled, false, EFFORT_NO_XHIGH, false)),
+    ("claude-sonnet-4-6", row(OnShape::Adaptive, OffShape::Disabled, false, EFFORT_NO_XHIGH, false)),
+    // The only budget-thinking model that takes effort.
+    ("claude-opus-4-5-20251101", row(OnShape::Budget, OffShape::Disabled, false, EFFORT_TO_HIGH, false)),
+    ("claude-opus-4-5", row(OnShape::Budget, OffShape::Disabled, false, EFFORT_TO_HIGH, false)),
+    ("claude-sonnet-4-5-20250929", row(OnShape::Budget, OffShape::Disabled, false, NO_EFFORT, false)),
+    ("claude-sonnet-4-5", row(OnShape::Budget, OffShape::Disabled, false, NO_EFFORT, false)),
+    ("claude-haiku-4-5-20251001", row(OnShape::Budget, OffShape::Disabled, false, NO_EFFORT, false)),
+    ("claude-haiku-4-5", row(OnShape::Budget, OffShape::Disabled, false, NO_EFFORT, false)),
 ];
 
-/// `model`'s row of [`MODEL_THINKING`], by exact id.
-fn model_thinking(model: &str) -> Option<ModelThinking> {
-    MODEL_THINKING
+/// `model`'s row of [`MODEL_SETTINGS`], by exact id.
+fn model_settings(model: &str) -> Option<ModelSettings> {
+    MODEL_SETTINGS
         .iter()
         .find(|(id, _)| *id == model)
         .map(|(_, row)| *row)
 }
 
-/// What one request sends and replays for thinking.
+/// What one request sends and replays for effort and thinking.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct ThinkingPlan {
     /// The body's `thinking` member, or `None` to leave it out.
@@ -172,58 +207,32 @@ struct ThinkingPlan {
     replay: bool,
     /// Whether [`THINKING_STRIPPED_PARAMS`] are dropped from the passthrough `params`.
     strip_sampling: bool,
+    /// The body's `output_config.effort`, or `None` to leave `output_config` as `params` has it.
+    effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThinkingSetting {
-    Enabled,
-    Disabled,
-}
-
-impl ThinkingSetting {
-    fn as_str(self) -> &'static str {
-        match self {
-            ThinkingSetting::Enabled => "enabled",
-            ThinkingSetting::Disabled => "disabled",
-        }
-    }
-}
-
-/// The thinking plan for one request on `model`, from `thinking` and `thinking_budget_tokens` in
-/// `inference.driver.config` (`driver_config`, JSON). An `Err` refuses the run before any
-/// request is sent.
+/// The plan for one request on `model`, from the request's `thinking` and `effort` and from
+/// `thinking_budget_tokens` in the parsed `inference.driver.config`. An `Err` refuses the run
+/// before any request is sent.
 ///
-/// `thinking` takes `enabled` or `disabled` (trimmed, any case); absent, `null`, or a config that
-/// is not JSON leaves it unset, which sends no `thinking` member on any model. A set value sends
-/// the shape `model`'s [`MODEL_THINKING`] row gives, and is refused on a model outside the table.
+/// Unset, `thinking` sends no `thinking` member and `effort` no `output_config.effort`, on any
+/// model. A set value is refused on a model outside [`MODEL_SETTINGS`]; on a listed one,
+/// `thinking` sends the shape its row gives and `effort` must be in its row's list.
 /// `thinking_budget_tokens` sizes a budget row's `enabled` shape (default
 /// [`DEFAULT_THINKING_BUDGET_TOKENS`], capped below `max_tokens`), and is refused on an adaptive
 /// row, where no budget can take effect.
+///
+/// The checks run in this order: a budget on an adaptive row, a set `thinking` then a set
+/// `effort` on an unlisted model, `disabled` on a row that always thinks, an undeclared effort,
+/// and `disabled` above effort `high` on a row whose off-shape needs `high` or below.
 fn plan_thinking(
     model: &str,
     max_tokens: u32,
-    driver_config: Option<&str>,
+    config: &Map<String, Value>,
+    thinking: Option<Thinking>,
+    effort: Option<&str>,
 ) -> Result<ThinkingPlan, String> {
-    let config = driver_config
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .unwrap_or(Value::Null);
-
-    let setting = match config.get("thinking") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(raw)) if raw.trim().eq_ignore_ascii_case("enabled") => {
-            Some(ThinkingSetting::Enabled)
-        }
-        Some(Value::String(raw)) if raw.trim().eq_ignore_ascii_case("disabled") => {
-            Some(ThinkingSetting::Disabled)
-        }
-        Some(other) => {
-            return Err(format!(
-                "driver: thinking must be enabled or disabled, got {other}"
-            ))
-        }
-    };
-
-    let row = model_thinking(model);
+    let row = model_settings(model);
     let budget_key = config.get("thinking_budget_tokens");
     if budget_key.is_some() && row.is_some_and(|row| row.on == OnShape::Adaptive) {
         return Err(format!(
@@ -232,57 +241,85 @@ fn plan_thinking(
         ));
     }
 
-    let Some(setting) = setting else {
-        return Ok(ThinkingPlan {
-            field: None,
-            replay: row.is_some_and(|row| row.default_on),
-            strip_sampling: false,
-        });
-    };
     let Some(row) = row else {
-        return Err(format!(
-            "driver: thinking: {} is not available on {model}, which is not in driver-anthropic's \
-             thinking table; remove thinking from inference.driver.config",
-            setting.as_str()
-        ));
+        let unlisted = |key: &str, value: &str| {
+            format!(
+                "driver: {key} {value} is not available on {model}, which is not in \
+                 driver-anthropic's model table; remove inference.{key}"
+            )
+        };
+        if let Some(thinking) = thinking {
+            return Err(unlisted("thinking", thinking.as_str()));
+        }
+        if let Some(effort) = effort {
+            return Err(unlisted("effort", effort));
+        }
+        return Ok(ThinkingPlan::default());
     };
 
-    match (setting, row.on, row.off) {
-        (ThinkingSetting::Enabled, OnShape::Adaptive, _) => Ok(ThinkingPlan {
-            field: Some(json!({"type": "adaptive"})),
-            replay: true,
-            strip_sampling: true,
+    // The `thinking` member and its replay and strip rules, or `None` with `thinking` unset.
+    let shape = match thinking {
+        None => None,
+        Some(Thinking::Enabled) => Some(match row.on {
+            OnShape::Adaptive => (json!({"type": "adaptive"}), true, true),
+            OnShape::Budget => {
+                let budget = budget_key
+                    .and_then(Value::as_u64)
+                    .map_or(DEFAULT_THINKING_BUDGET_TOKENS, |v| {
+                        u32::try_from(v).unwrap_or(u32::MAX)
+                    })
+                    .min(max_tokens.saturating_sub(1))
+                    .max(1);
+                (
+                    json!({"type": "enabled", "budget_tokens": budget}),
+                    true,
+                    true,
+                )
+            }
         }),
-        (ThinkingSetting::Enabled, OnShape::Budget, _) => {
-            let budget = budget_key
-                .and_then(Value::as_u64)
-                .map_or(DEFAULT_THINKING_BUDGET_TOKENS, |v| {
-                    u32::try_from(v).unwrap_or(u32::MAX)
-                })
-                .min(max_tokens.saturating_sub(1))
-                .max(1);
-            Ok(ThinkingPlan {
-                field: Some(json!({"type": "enabled", "budget_tokens": budget})),
-                replay: true,
-                strip_sampling: true,
-            })
+        Some(Thinking::Disabled) => Some(match row.off {
+            OffShape::Disabled => (json!({"type": "disabled"}), false, false),
+            // Anthropic: the progress-update thinking blocks go back unchanged on the next
+            // request.
+            OffShape::BetweenTools => (json!({"type": "between_tools"}), true, false),
+            OffShape::Refuse => {
+                return Err(format!(
+                    "driver: thinking: disabled is not available on {model}, which always \
+                     thinks; remove inference.thinking"
+                ))
+            }
+        }),
+    };
+
+    if let Some(effort) = effort {
+        check_effort("driver-anthropic", model, effort, row.effort)?;
+        if thinking == Some(Thinking::Disabled)
+            && row.off_needs_high_or_below
+            && matches!(effort, "xhigh" | "max")
+        {
+            return Err(format!(
+                "driver: thinking: disabled is not available on {model} at effort {effort}; \
+                 {model} takes thinking: disabled only at effort high or below — lower \
+                 inference.effort or remove inference.thinking"
+            ));
         }
-        (ThinkingSetting::Disabled, _, OffShape::Disabled) => Ok(ThinkingPlan {
-            field: Some(json!({"type": "disabled"})),
-            replay: false,
-            strip_sampling: false,
-        }),
-        // Anthropic: the progress-update thinking blocks go back unchanged on the next request.
-        (ThinkingSetting::Disabled, _, OffShape::BetweenTools) => Ok(ThinkingPlan {
-            field: Some(json!({"type": "between_tools"})),
-            replay: true,
-            strip_sampling: false,
-        }),
-        (ThinkingSetting::Disabled, _, OffShape::Refuse) => Err(format!(
-            "driver: thinking: disabled is not available on {model}, which always thinks; remove \
-             thinking from inference.driver.config"
-        )),
     }
+
+    let effort = effort.map(str::to_string);
+    Ok(match shape {
+        None => ThinkingPlan {
+            field: None,
+            replay: row.default_on,
+            strip_sampling: false,
+            effort,
+        },
+        Some((field, replay, strip_sampling)) => ThinkingPlan {
+            field: Some(field),
+            replay,
+            strip_sampling,
+            effort,
+        },
+    })
 }
 
 // ── Prompt caching ────────────────────────────────────────────────────────────
@@ -417,6 +454,12 @@ struct MurmurRequest {
     tools: Vec<MurmurTool>,
     #[serde(default)]
     params: Map<String, Value>,
+    /// `inference.effort`, the provider's own word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -649,6 +692,8 @@ struct ProviderBody {
     /// How the request offers its computer tool, or `None` in function mode. `run_inner` adds
     /// its beta header and maps the response's computer calls through it.
     computer: Option<ComputerPlan>,
+    /// The `anthropic-beta` features `inference.driver.config` asks for, comma-separated.
+    beta_features: Option<String>,
 }
 
 /// The provider body for one request — `tool-input.data` as `raw`, under the given
@@ -659,14 +704,17 @@ fn build_provider_body(
     driver_config: Option<&str>,
     artifact_config: Option<&str>,
 ) -> Result<ProviderBody, String> {
+    // The config refusals come first, then the effort and thinking refusals, so a refused run
+    // reports them and nothing else.
+    let config = read_driver_config(driver_config, ACCEPTED_CONFIG_KEYS)?;
     let mut murmur_request: MurmurRequest = serde_json::from_str(raw)
         .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
-
-    // The thinking refusals come first, so a refused run reports them and nothing else.
     let thinking = plan_thinking(
         &murmur_request.model,
         murmur_request.max_tokens,
-        driver_config,
+        &config,
+        parse_thinking(murmur_request.thinking.as_deref())?,
+        murmur_request.effort.as_deref(),
     )?;
     let family = classify_model(&murmur_request.model);
     // Prompt caching is GA — it needs no `anthropic-beta` header, only the markers.
@@ -688,6 +736,7 @@ fn build_provider_body(
         body,
         images,
         computer,
+        beta_features: parse_beta_features(&config),
     })
 }
 
@@ -846,6 +895,17 @@ fn translate_murmur_request(
 
     if let Some(field) = &thinking.field {
         body.insert("thinking".to_string(), field.clone());
+    }
+
+    // A set effort joins whatever else `params` put in `output_config`; unset, `params`' own
+    // `output_config` passes through below untouched.
+    if let Some(effort) = &thinking.effort {
+        let mut output_config = match request.params.get("output_config") {
+            Some(Value::Object(members)) => members.clone(),
+            _ => Map::new(),
+        };
+        output_config.insert("effort".to_string(), Value::String(effort.clone()));
+        body.insert("output_config".to_string(), Value::Object(output_config));
     }
 
     // Claude 4+ rejects requests that send both temperature and top_p; drop top_p in that case.
@@ -1793,8 +1853,8 @@ fn error_payload(message: &str) -> Value {
 mod wasm_driver {
     use super::{
         assemble_anthropic_streaming_response, build_provider_body, computer::beta_header,
-        error_payload, parse_beta_features, process_anthropic_sse_bytes, status_failure,
-        translate_anthropic_response, AnthropicSseState, Failure, ProviderBody, ToolCallSignal,
+        error_payload, process_anthropic_sse_bytes, status_failure, translate_anthropic_response,
+        AnthropicSseState, Failure, ProviderBody, ToolCallSignal,
     };
     use murmur_driver_image::attach_image_report;
     use murmur_wasi_http::{write_body, BodyWrite};
@@ -1885,6 +1945,7 @@ mod wasm_driver {
             body: provider_request,
             images,
             computer,
+            beta_features,
         } = build_provider_body(&raw, driver_config.as_deref(), artifact_config.as_deref())?;
         drop(raw);
 
@@ -1895,10 +1956,7 @@ mod wasm_driver {
         let url = format!("{}/v1/messages", endpoint.trim_end_matches('/'));
 
         // One header: the configured betas, then the computer tool's when its version needs one.
-        let beta_features = beta_header(
-            driver_config.as_deref().and_then(parse_beta_features),
-            computer.as_ref(),
-        );
+        let beta_features = beta_header(beta_features, computer.as_ref());
 
         let mut headers = vec![
             ("content-type", "application/json".to_string()),
@@ -2165,6 +2223,7 @@ mod tests {
             field: Some(json!({"type": "adaptive"})),
             replay: true,
             strip_sampling: true,
+            effort: None,
         }
     }
 
@@ -3508,7 +3567,7 @@ mod tests {
     fn parse_beta_features_from_string() {
         let config = r#"{"beta_features": "interleaved-thinking-2025-05-14"}"#;
         assert_eq!(
-            parse_beta_features(config),
+            parse_beta_features(&serde_json::from_str(config).unwrap()),
             Some("interleaved-thinking-2025-05-14".to_string())
         );
     }
@@ -3518,17 +3577,29 @@ mod tests {
         let config =
             r#"{"beta_features": ["interleaved-thinking-2025-05-14", "fine-tuning-2024-01-01"]}"#;
         assert_eq!(
-            parse_beta_features(config),
+            parse_beta_features(&serde_json::from_str(config).unwrap()),
             Some("interleaved-thinking-2025-05-14,fine-tuning-2024-01-01".to_string())
         );
     }
 
     #[test]
     fn parse_beta_features_absent_returns_none() {
-        assert_eq!(parse_beta_features(r#"{"temperature": 0.5}"#), None);
-        assert_eq!(parse_beta_features(r#"{}"#), None);
-        assert_eq!(parse_beta_features(r#"{"beta_features": ""}"#), None);
-        assert_eq!(parse_beta_features(r#"{"beta_features": []}"#), None);
+        assert_eq!(
+            parse_beta_features(&serde_json::from_str(r#"{"temperature": 0.5}"#).unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_beta_features(&serde_json::from_str(r#"{}"#).unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_beta_features(&serde_json::from_str(r#"{"beta_features": ""}"#).unwrap()),
+            None
+        );
+        assert_eq!(
+            parse_beta_features(&serde_json::from_str(r#"{"beta_features": []}"#).unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -4341,6 +4412,11 @@ mod tests {
             // Optional to murmur; required of every entry here, and checked below.
             #[serde(default)]
             vision: Option<bool>,
+            // Checked against MODEL_SETTINGS by thinking_tests.rs.
+            #[serde(default)]
+            effort: Option<Vec<String>>,
+            #[serde(default)]
+            thinking: Option<Vec<String>>,
         }
 
         // Parsed with the crate murmur parses the bundled manifest with.
@@ -4395,12 +4471,16 @@ mod tests {
                     panic!("README.md row '{id}': '{cell}' is not an integer or none")
                 })),
             };
-            // The Images table documents `vision`; this table only the numbers.
+            // The Images table documents `vision` and the "Effort and thinking" table `effort` and
+            // `thinking`; this table only the numbers.
+            let declared = models.get(id);
             let limits = Limits {
                 max_output_tokens: number(out),
                 context_window: number(ctx),
                 max_input_tokens: ceiling,
-                vision: models.get(id).and_then(|declared| declared.vision),
+                vision: declared.and_then(|declared| declared.vision),
+                effort: declared.and_then(|declared| declared.effort.clone()),
+                thinking: declared.and_then(|declared| declared.thinking.clone()),
             };
             assert!(
                 documented.insert(id.to_string(), limits).is_none(),

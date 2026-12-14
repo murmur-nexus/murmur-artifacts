@@ -1,7 +1,12 @@
 name: driver-deepseek
-version: 0.22.0
+version: 0.23.0
 runtime: driver
-description: "DeepSeek inference driver — deepseek-flash and deepseek-v4-pro with thinking mode"
+description: |
+  DeepSeek inference driver for deepseek-flash and deepseek-v4-pro. Sends inference.thinking as
+  `thinking: {type: enabled|disabled}` and inference.effort as `reasoning_effort`, refusing a
+  value the model does not take, and an effort with thinking disabled, before any request; with
+  both unset it sends neither, and DeepSeek thinks at effort high. inference.driver.config takes
+  no key: any key, or a config that is not a JSON object, refuses the run.
 requires_files:
   - driver_deepseek.wasm
 
@@ -21,10 +26,15 @@ auth:
 serves_only_listed_models: true
 
 # The limits of each model this driver serves, from the provider's documentation; README.md cites each number.
+# `effort` and `thinking` are the inference.effort and inference.thinking values the model takes; README.md's "Effort and thinking" table cites each list.
 models:
   deepseek-flash:
     max_output_tokens: 393216
     context_window: 1048576
+    effort: [low, high, max]
+    thinking: [enabled, disabled]
   deepseek-v4-pro:
     max_output_tokens: 393216
     context_window: 1048576
+    effort: [low, high, max]
+    thinking: [enabled, disabled]
