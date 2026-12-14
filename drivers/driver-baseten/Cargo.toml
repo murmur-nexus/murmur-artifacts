@@ -13,6 +13,7 @@ serde_json.workspace = true
 sha2.workspace = true
 wit-bindgen.workspace = true
 murmur-driver-env = { path = "../../libs/murmur-driver-env" }
+murmur-driver-settings = { path = "../../libs/murmur-driver-settings" }
 murmur-driver-stream = { path = "../../libs/murmur-driver-stream" }
 murmur-wasi-http = { path = "../../libs/murmur-wasi-http" }
 
