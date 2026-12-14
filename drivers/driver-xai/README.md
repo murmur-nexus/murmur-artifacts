@@ -36,7 +36,7 @@ by a process driver. This driver is the API-key case.
 ```yaml
 artifacts:
   - name: murmur/driver-xai
-    version: "0.4.0"
+    version: "0.5.0"
     runtime: driver
     gateway:
       endpoint: https://api.x.ai/v1
@@ -45,10 +45,9 @@ artifacts:
 inference:
   transport: http
   model: grok-4.7
+  effort: medium
   driver:
     artifact: murmur/driver-xai
-    config:
-      reasoning_effort: medium
 ```
 
 | Field | Required | Default |
@@ -59,7 +58,15 @@ inference:
 | `gateway.api_key` | yes | — without it, the launch fails with `E-CAP-018` |
 | `inference.max_tokens` | no | `128000`, the model's `max_output_tokens` from `models:`; that number is also the ceiling |
 | `context.max_tokens` | no | the model's `context_window` from `models:` |
+| `inference.effort` | no | unset: no `reasoning` member, and xAI reasons at its own default — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset; `enabled` is the only value, and changes nothing — see [Effort and thinking](#effort-and-thinking) |
 | `inference.driver.config` | no | `{}` — see [Config keys](#config-keys) |
+
+This release needs murmur 0.16.0 or later, the first that reads `effort` and
+`thinking` under `models:`. An older `mur` refuses the driver's manifest with
+`E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 A capsule needs neither `inference.max_tokens` nor `context.max_tokens`:
 murmur takes both from the driver's `models:` table.
@@ -69,11 +76,11 @@ murmur takes both from the driver's `models:` table.
 The driver accepts three models, each from its xAI model page
 (`https://docs.x.ai/developers/models/<id>.md`, read 2026-11-12 UTC):
 
-| Model | Why | `reasoning_effort` |
+| Model | Why | `inference.effort` |
 |---|---|---|
-| `grok-4.7` | xAI's frontier model for coding, agents and knowledge work. Function calling: Yes. Streams reasoning summaries, and always returns encrypted reasoning | `low`, `medium`, `high`, `xhigh`; default `high` |
-| `grok-4.6` | Same price, window and effort set as 4.7. Function calling: Yes. xAI documents no reasoning summaries for it | `low`, `medium`, `high`, `xhigh`; default `high` |
-| `grok-build-0.1` | xAI's coding model, at half the price. Function calling: Yes. Reasoning: Yes, but its page lists no effort values | refused |
+| `grok-4.7` | xAI's frontier model for coding, agents and knowledge work. Function calling: Yes. Streams reasoning summaries, and always returns encrypted reasoning | `low`, `medium`, `high`, `xhigh` |
+| `grok-4.6` | Same price, window and effort set as 4.7. Function calling: Yes. xAI documents no reasoning summaries for it | `low`, `medium`, `high`, `xhigh` |
+| `grok-build-0.1` | xAI's coding model, at half the price. Function calling: Yes. Reasoning: Yes, but its page lists no effort values | none |
 
 The model is checked by exact string before a request body is built, so an
 unsupported model costs no HTTP call. Every other id is refused with
@@ -81,10 +88,10 @@ unsupported model costs no HTTP call. Every other id is refused with
 grok-4.7, grok-4.6, grok-build-0.1.`
 
 `SUPPORTED_MODELS` in `src/lib.rs` is the one place the crate branches on a
-model id. Each entry holds the id, its `ModelLimits` and its `EffortRule`:
-`Effort { values, default }` or `NoEffort`. Adding a model means one entry
-there, one entry under `models:` in `murmur.yaml`, and one row in the table
-below.
+model id. Each entry holds the id, its `ModelLimits` and the effort and
+thinking values it takes (`murmur_driver_settings::Declared`). Adding a model
+means one entry there, one entry under `models:` in `murmur.yaml` with its
+`effort` and `thinking` lists, and one row in the tables below.
 
 What each entry does that only a real call can settle:
 
@@ -150,45 +157,87 @@ Each is refused on the first inference call with the message in
 reads `models:` a capsule that sets neither `inference.max_tokens` nor
 `context.max_tokens` is refused at launch with `E-RUN-052` first.
 
+## Effort and thinking
+
+`inference.effort` and `inference.thinking` are set at the top level of the
+capsule's `inference:` block. murmur sends each as a top-level string of the
+inference request, and checks it at launch against the lists `murmur.yaml`
+declares for the model; the driver checks the same lists again, because an
+older `mur` reaches it too.
+
+| Model | `effort` | `thinking` |
+|---|---|---|
+| `grok-4.7` | `low`, `medium`, `high`, `xhigh` | `enabled` |
+| `grok-4.6` | `low`, `medium`, `high`, `xhigh` | `enabled` |
+| `grok-build-0.1` | none | `enabled` |
+
+Sources, read 2026-12-14 (each `docs.x.ai` address now redirects to the same
+path on `docs.grok.com`):
+
+- the effort lists: each model's page,
+  <https://docs.x.ai/developers/models/grok-4.7.md> and
+  <https://docs.x.ai/developers/models/grok-4.6.md>, which list
+  `low`, `medium`, `high`, `xhigh` with `high` as the default;
+- `grok-build-0.1`: its page,
+  <https://docs.x.ai/developers/models/grok-build-0.1.md>, listed no effort
+  values when this driver added the model, and answered 404 on 2026-12-14, so
+  the model keeps `effort: []`;
+- `thinking: [enabled]`: the reasoning guide,
+  <https://docs.x.ai/developers/model-capabilities/text/reasoning.md>, says
+  reasoning "cannot be disabled" on these models and that `"none"` (available
+  only on `grok-4.3`) returns `400`, so `enabled` is the only setting, and
+  `disabled` is refused.
+
+What the body carries:
+
+| Setting | Body |
+|---|---|
+| `effort: <E>` | `"reasoning": {"effort": "<E>"}`, the word unchanged |
+| `thinking: enabled` | nothing: the model reasons anyway |
+| both unset | no `reasoning` member; xAI reasons at its own default |
+
+`reasoning` and `reasoning_effort` in `params` are never forwarded (see
+[Fixed parameters](#fixed-parameters)), so nothing but `inference.effort` sets
+the effort.
+
+The driver checks, in this order, after the model and the output cap:
+`thinking` is a setting, the model takes it, the model takes the effort. Each
+refusal comes before any request:
+
+| Check | Message |
+|---|---|
+| `thinking` not a setting | `driver: thinking must be enabled or disabled, got "<value>"` |
+| `thinking: disabled` | `driver: thinking: disabled is not available on <model>; driver-xai takes thinking enabled there` |
+| An effort `grok-4.7` / `grok-4.6` does not take | `driver: effort <E> is not available on <model>; driver-xai takes effort low, medium, high, xhigh there` |
+| Any effort on `grok-build-0.1` | `driver: effort <E> is not available on grok-build-0.1, which takes no effort; remove inference.effort` |
+
+A `mur` that reads the declarations (murmur 0.16.0 or later) refuses the same
+values at launch first, with `E-RUN-070`, for example:
+
+```text
+error[E-RUN-070]: inference.thinking is 'disabled', which driver <driver> does not take for model 'grok-4.7'; it takes: enabled
+```
+
 ## Config keys
 
-`inference.driver.config` accepts exactly two keys. Every other key is refused
-by name on the first inference call, before any HTTP request is dispatched:
-`driver: unrecognised inference.driver.config key(s): <keys>. Accepted keys:
-reasoning_effort, response_format`.
+`inference.driver.config` accepts one key, `response_format`. `null`, `{}` and
+an absent config all mean no key. Every other key is refused by name on the
+first inference call, before any HTTP request is dispatched:
 
-| Key | Required | Accepted values | `grok-4.7`, `grok-4.6` | `grok-build-0.1` | Provider body field |
-|---|---|---|---|---|---|
-| `reasoning_effort` | no | a string, trimmed and lowercased | `low`, `medium`, `high`, `xhigh`; default `high` | refused | `reasoning.effort` |
-| `response_format` | no | `{type: json_schema, json_schema: {name, schema, strict?}}` | absent unless set | absent unless set | `text.format` |
+- `reasoning_effort` and `thinking`, which `inference.effort` and
+  `inference.thinking` replaced, name their replacement:
+  `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead`
+  (and the same for `thinking` / `inference.thinking`);
+- any other key: `driver: unrecognised inference.driver.config key(s): <keys>.
+  Accepted keys: response_format`.
 
-There is no `thinking`, `store` or `replay_reasoning` key:
+| Key | Required | Accepted values | Default | Provider body field |
+|---|---|---|---|---|
+| `response_format` | no | `{type: json_schema, json_schema: {name, schema, strict?}}` | absent unless set | `text.format` |
 
-- reasoning cannot be disabled on xAI's reasoning models (reasoning guide,
-  <https://docs.x.ai/developers/model-capabilities/text/reasoning.md>);
-- storage is always off (`store: false`);
-- the encrypted reasoning always goes back (see
-  [Preserved reasoning across turns](#preserved-reasoning-across-turns)).
-
-### `reasoning_effort`
-
-The effort in force, configured or the model's default, is sent as
-`reasoning: {"effort": "<value>"}` on every request to a `grok-4.x` model, so a
-recorded request always shows it. A value the model does not take is refused,
-quoting the value as written:
-
-```text
-driver: inference.driver.config 'reasoning_effort' must be one of low, medium, high, xhigh for model 'grok-4.7', got "max"
-```
-
-On `grok-build-0.1`, whose page lists no effort values, any value is refused:
-
-```text
-driver: inference.driver.config 'reasoning_effort' is not accepted for model 'grok-build-0.1': xAI documents no reasoning effort for it. Remove the key.
-```
-
-A value that is not a string is refused with
-`driver: inference.driver.config 'reasoning_effort' must be a string, got <value>`.
+There is no `store` or `replay_reasoning` key: storage is always off
+(`store: false`), and the encrypted reasoning always goes back (see
+[Preserved reasoning across turns](#preserved-reasoning-across-turns)).
 
 ### `response_format`
 
@@ -235,7 +284,7 @@ These `params` members are never sent (`PROVIDER_REFUSED_PARAMS`):
 | `frequency_penalty`, `presence_penalty`, `stop` | The reasoning guide says they return an error on reasoning models, and every model here reasons |
 | `max_completion_tokens`, `max_tokens` | The cap goes out once, as `max_output_tokens` |
 | `previous_response_id` | Needs a stored response, and cannot be combined with `instructions` |
-| `reasoning`, `reasoning_effort` | The effort comes from `reasoning_effort` in the config and the model's effort rule only |
+| `reasoning`, `reasoning_effort` | The effort comes from `inference.effort` only |
 | `search_parameters` | xAI's legacy server-side live search, a surface this driver declines |
 
 A `params` member the driver already sets on the body is never overridden.
@@ -473,8 +522,8 @@ Refusals before any request is sent, in the order they are checked:
 |---|---|
 | Config is not JSON | `driver: inference.driver.config is not valid JSON: <error>` |
 | Config is not an object | `driver: inference.driver.config must be a JSON object` |
-| Unknown config key | `driver: unrecognised inference.driver.config key(s): <keys>. Accepted keys: reasoning_effort, response_format` |
-| `reasoning_effort` not a string | `driver: inference.driver.config 'reasoning_effort' must be a string, got <value>` |
+| Moved config key | `driver: inference.driver.config key <reasoning_effort \| thinking> is not read; set <inference.effort \| inference.thinking> in the capsule's murmur.yaml instead` |
+| Unknown config key | `driver: unrecognised inference.driver.config key(s): <keys>. Accepted keys: response_format` |
 | `response_format` not an object | `driver: inference.driver.config 'response_format' must be a JSON object, got <value>` |
 | `response_format.type` | `driver: inference.driver.config 'response_format.type' must be "json_schema", got <value>` |
 | `response_format` extra member | `driver: inference.driver.config 'response_format' has unrecognised member(s): <members>. Accepted members: json_schema, type` |
@@ -490,8 +539,10 @@ Refusals before any request is sent, in the order they are checked:
 | Request data unreadable | `driver: failed to parse tool-input.data: <error>` |
 | Model | `driver: model '<id>' is not supported by driver-xai. Supported models: grok-4.7, grok-4.6, grok-build-0.1.` |
 | Cap | `driver: inference.max_tokens <n> exceeds driver-xai's max_output_tokens ceiling of <c> for model '<id>'` |
-| Effort the model does not take | `driver: inference.driver.config 'reasoning_effort' must be one of low, medium, high, xhigh for model '<id>', got "<value>"` |
-| Effort on `grok-build-0.1` | `driver: inference.driver.config 'reasoning_effort' is not accepted for model 'grok-build-0.1': xAI documents no reasoning effort for it. Remove the key.` |
+| `thinking` not a setting | `driver: thinking must be enabled or disabled, got "<value>"` |
+| `thinking: disabled` | `driver: thinking: disabled is not available on <id>; driver-xai takes thinking enabled there` |
+| Effort the model does not take | `driver: effort <E> is not available on <id>; driver-xai takes effort low, medium, high, xhigh there` |
+| Effort on `grok-build-0.1` | `driver: effort <E> is not available on grok-build-0.1, which takes no effort; remove inference.effort` |
 | Image block, in any message | `driver: driver-xai sends text only and refuses an image block` |
 | Tool turn without its call id | `driver: tool message is missing required field 'tool_call_id'` |
 | Any other role | `driver: unsupported message role '<role>'` |

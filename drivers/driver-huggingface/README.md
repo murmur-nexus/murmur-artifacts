@@ -35,7 +35,7 @@ first.
 ```yaml
 artifacts:
   - name: murmur/driver-huggingface
-    version: "0.4.0"
+    version: "0.5.0"
     runtime: driver
     gateway:
       endpoint: https://router.huggingface.co/v1
@@ -44,11 +44,16 @@ artifacts:
 inference:
   transport: http
   model: "Qwen/Qwen3.8-27B:cerebras"
+  effort: medium
   driver:
     artifact: murmur/driver-huggingface
-    config:
-      reasoning_effort: medium
 ```
+
+This version needs murmur 0.16.0 or later. Its `murmur.yaml` declares `effort`
+and `thinking` on each `models:` entry, which an older `mur` refuses with
+`E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
 
 `HF_TOKEN` is a fine-grained Hugging Face token with the "Make calls to
 Inference Providers" permission. The router bills the calls to the token's
@@ -65,6 +70,8 @@ reader from reading it as anything but one string.
 | `gateway.api_key` | yes, unless the entry declares `keyless: true` | — without either, the launch fails with `E-CAP-018` |
 | `inference.max_tokens` | no | the model's `max_output_tokens`, from `models:` |
 | `context.max_tokens` | no | the model's `context_window`, from `models:` |
+| `inference.effort` | no | unset: no `reasoning_effort` is sent — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset: the backend reasons — see [Effort and thinking](#effort-and-thinking) |
 | `inference.driver.config` | no | `{}` — see [Config keys](#config-keys) |
 
 ## Model scope
@@ -132,24 +139,67 @@ compacts against one input budget per call,
 An `inference.max_tokens` the capsule sets changes the `window − output cap`
 term: `8192` on `Qwen/Qwen3.8-27B:cerebras` gives a budget of `57344`.
 
+## Effort and thinking
+
+`inference.effort` and `inference.thinking` reach the driver as the top-level
+`effort` and `thinking` members murmur sends with every inference request,
+compaction included. Each model's `models:` entry in `murmur.yaml` declares
+the values it takes, and murmur refuses any other at launch with `E-RUN-070`.
+The driver checks the same lists again, because an older `mur` reaches it too.
+
+| Model | `effort` | `thinking` | Source, read 2026-12-14 |
+|---|---|---|---|
+| `openai/gpt-oss-120b:groq` | `low`, `medium`, `high` | `enabled` | Groq's [reasoning guide](https://console.groq.com/docs/reasoning): `reasoning_effort` `low`, `medium`, `high` for GPT-OSS, and "`none` and `default` are only supported by Qwen 3.8 27B"; the guide and the [model page](https://console.groq.com/docs/model/openai/gpt-oss-120b) give no way to turn reasoning off |
+| `Qwen/Qwen3.8-27B:cerebras` | `low`, `medium`, `high` | `enabled`, `disabled` | Cerebras's [reasoning guide](https://inference-docs.cerebras.ai/capabilities/reasoning) and [model page](https://inference-docs.cerebras.ai/models/qwen-3.8-27b): `reasoning_effort` `none`, `low`, `medium`, `high`, default `high`; "Set `reasoning_effort` to `none` to disable it" |
+
+`none` is not an effort value: on Qwen, `thinking: disabled` is the off switch,
+and the driver sends it as `reasoning_effort: none`. Every effort word goes to
+the router unchanged; none is mapped onto another.
+
+| `effort` | `thinking` | Body |
+|---|---|---|
+| unset | unset or `enabled` | no `reasoning_effort`: the backend reasons at its own default (`high` on Cerebras; Groq's pages name none for GPT-OSS) |
+| `E` | unset or `enabled` | `"reasoning_effort": "E"` |
+| unset | `disabled` (Qwen only) | `"reasoning_effort": "none"` |
+| `E` | `disabled` (Qwen only) | refused |
+
+A `params` key cannot replace a `reasoning_effort` the driver set. The driver
+never sends a `thinking`, `enable_thinking` or `chat_template_args` member.
+
+Each refusal below is returned before any request reaches the router, in this
+order, after the model and `inference.max_tokens` checks:
+
+| Case | Message |
+|---|---|
+| `thinking` other than `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| a `thinking` the model does not take | `driver: thinking: <value> is not available on <model>; driver-huggingface takes thinking <list> there` |
+| an `effort` the model does not take | `driver: effort <value> is not available on <model>; driver-huggingface takes effort <list> there` |
+| `thinking: disabled` with an `effort` | `driver: inference.effort <value> needs thinking, and inference.thinking is disabled on <model>; remove one of them` |
+
+`SUPPORTED_MODELS` in `src/lib.rs` holds both lists for each model, and a test
+fails if `murmur.yaml`'s `models:` entries disagree with it in values or order,
+or leave either key out.
+
+This version needs murmur 0.16.0 or later, the first release that reads
+`effort` and `thinking` under `models:`. An older `mur` refuses the manifest
+with `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
+
 ## Config keys
 
-`inference.driver.config` accepts two keys at most, and what each accepts
-depends on the model. Every other key, `clear_thinking`, `include_reasoning`
-and `reasoning_format` included, is refused by name on the first inference
-call, before any HTTP request is dispatched.
+`inference.driver.config` accepts one key, `replay_reasoning`, and only on a
+model whose backend reads reasoning back. `reasoning_effort` and `thinking`
+are refused naming the capsule field that replaced them, `inference.effort` and
+`inference.thinking`. Every other key, `clear_thinking`, `include_reasoning`
+and `reasoning_format` included, is refused by name. Each refusal comes on the
+first inference call, before any HTTP request is dispatched. An absent config,
+`null` and `{}` all mean no key.
 
-| Model | `reasoning_effort` | `replay_reasoning` |
-|---|---|---|
-| `openai/gpt-oss-120b:groq` | `low`, `medium`, `high`; default `medium` | refused, `true` and `false` alike |
-| `Qwen/Qwen3.8-27B:cerebras` | `none`, `low`, `medium`, `high`; default `high` | `true` or `false`; default `true` |
-
-`reasoning_effort` is trimmed and matched case-insensitively, and sent
-lowercased as the body's top-level `reasoning_effort`. It is stamped on every
-request, the default included, so the effort in force shows in a recorded
-request and cannot drift with the backend's own default. A value the model's
-backend does not document is refused with the value quoted back as written,
-beside the accepted set. It is never mapped onto another value.
+| Model | `replay_reasoning` |
+|---|---|
+| `openai/gpt-oss-120b:groq` | refused, `true` and `false` alike |
+| `Qwen/Qwen3.8-27B:cerebras` | `true` or `false`; default `true` |
 
 `replay_reasoning` must be a JSON boolean: a string such as `"false"`, a number
 or `null` is refused rather than read as one. It decides whether earlier
@@ -164,7 +214,7 @@ there.
 | | `openai/gpt-oss-120b:groq` | `Qwen/Qwen3.8-27B:cerebras` |
 |---|---|---|
 | Field reasoning arrives in | `message.reasoning`, `delta.reasoning` on a stream | `message.reasoning`, `delta.reasoning` on a stream |
-| Effort values, default | `low`, `medium`, `high`; `medium` | `none`, `low`, `medium`, `high`; `high` |
+| Effort values, backend default | `low`, `medium`, `high`; Groq's pages name none | `low`, `medium`, `high`, and `none` as `thinking: disabled`; `high` |
 | Reasoning sent back on earlier turns | never; `replay_reasoning` is refused | as `reasoning` on each earlier assistant message, unless `replay_reasoning: false` |
 | Source | Groq's reasoning guide | Cerebras's reasoning guide |
 | Confirmed by a live call | not yet: docs, not yet confirmed live | not yet: docs, not yet confirmed live |
@@ -206,7 +256,7 @@ plain-text turn alike. Each earlier turn's reasoning is then sent again as
 prompt tokens on every later request until a compaction removes it. With
 `replay_reasoning: false`, no assistant message carries it, the current tool
 loop's included. Under every setting the model reasons on the current turn
-unless the effort is `none`, and that reasoning comes back as a `thinking`
+unless `inference.thinking` is `disabled`, and that reasoning comes back as a `thinking`
 block and reaches the trace.
 
 A tool-call turn can carry text beside its calls; the driver sends it back as
@@ -333,8 +383,9 @@ own. Both backends cache prompt prefixes on their own, with no key.
 ## Compaction with `hook-compact`
 
 `hook-compact`'s summary call has no tools, and the driver builds it like any
-other request: no `tools` member, and the capsule's `reasoning_effort` or the
-model's default. murmur caps that call at the model's `max_output_tokens` unless
+other request: no `tools` member, and the same `reasoning_effort` as the
+capsule's other calls, or none when `inference.effort` and `inference.thinking`
+are unset. murmur caps that call at the model's `max_output_tokens` unless
 the capsule sets `inference.compaction.max_tokens`.
 
 Set `inference.max_tokens` and `inference.compaction.max_tokens` when the input
@@ -397,28 +448,27 @@ Every other failure carries no `transient` tuple:
 
 Every refusal opens `driver: `, and nothing panics. None of these reaches the
 network: the config check runs before the endpoint is read, and the rest before
-any request is sent. The model check runs first among the request checks, then
-the config against the model, then the output cap, then images.
+any request is sent. Among the request checks the order is: the model, the
+output cap, the `thinking` word, the `thinking` setting, the effort, `thinking:
+disabled` with an effort, `replay_reasoning` against the model, then images.
 
 | Check | Refusal |
 |---|---|
 | `inference.driver.config` not JSON | `driver: inference.driver.config is not valid JSON: <serde error>` |
 | `inference.driver.config` not an object | `driver: inference.driver.config must be a JSON object` |
-| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_effort, replay_reasoning` |
-| a non-string `reasoning_effort` | `driver: inference.driver.config 'reasoning_effort' must be a string, got <json>` |
+| `reasoning_effort` in the config | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` in the config, without `reasoning_effort` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| an unknown config key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: replay_reasoning` |
 | a `replay_reasoning` that is not a JSON boolean, `"false"` and `null` included | `driver: inference.driver.config 'replay_reasoning' must be a boolean, got <json>` |
 | `inference.model` with no `:` | `driver: model '<m>' names no backend. driver-huggingface serves only the <org>/<model>:<provider> ids it lists, so the router cannot switch backends between runs. Supported models: openai/gpt-oss-120b:groq, Qwen/Qwen3.8-27B:cerebras.` |
 | `inference.model` ending `:fastest`, `:cheapest` or `:preferred` | `driver: model '<m>' asks the router to choose the backend (':<suffix>'). driver-huggingface pins one backend per model so a capsule's runs stay repeatable. Supported models: openai/gpt-oss-120b:groq, Qwen/Qwen3.8-27B:cerebras.` |
 | any other unlisted `inference.model` | `driver: model '<m>' is not supported by driver-huggingface. Supported models: openai/gpt-oss-120b:groq, Qwen/Qwen3.8-27B:cerebras.` |
-| a `reasoning_effort` the model's backend does not document | `driver: inference.driver.config 'reasoning_effort' must be one of <values> for <model>, got "<raw>"` |
-| `replay_reasoning` on `openai/gpt-oss-120b:groq` | `driver: inference.driver.config 'replay_reasoning' is not accepted for openai/gpt-oss-120b:groq: Groq's reasoning guide documents no way to send reasoning back on an earlier assistant message, so driver-huggingface never sends it` |
 | `inference.max_tokens` | `driver: inference.max_tokens <n> exceeds the max_tokens ceiling of <cap> for <model>` |
+| `inference.thinking`, `inference.effort` or their combination | the messages under [Effort and thinking](#effort-and-thinking) |
+| `replay_reasoning` on `openai/gpt-oss-120b:groq` | `driver: inference.driver.config 'replay_reasoning' is not accepted for openai/gpt-oss-120b:groq: Groq's reasoning guide documents no way to send reasoning back on an earlier assistant message, so driver-huggingface never sends it` |
 | an `image` block in any message | `driver: driver-huggingface sends text only and refuses an image block` |
 | a `tool` message with no `tool_call_id` | `driver: tool message is missing required field 'tool_call_id'` |
 | an unknown message role | `driver: unsupported message role '<role>'` |
-
-`<values>` is `low, medium, high` for `openai/gpt-oss-120b:groq` and
-`none, low, medium, high` for `Qwen/Qwen3.8-27B:cerebras`.
 
 These come from the response instead:
 

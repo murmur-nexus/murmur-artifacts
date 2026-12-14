@@ -2,6 +2,9 @@
 // or from cfg(test). Suppress dead_code noise in plain host library builds.
 #![cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 
+use murmur_driver_settings::{
+    check_effort, check_thinking, parse_thinking, read_driver_config, Thinking,
+};
 use murmur_driver_stream::Failure;
 use serde::Deserialize;
 use serde_json::{json, Map, Number, Value};
@@ -11,6 +14,8 @@ use serde_json::{json, Map, Number, Value};
 // Every key here is read. A key that is not is a hard error on the first inference call, before
 // any HTTP request is dispatched: a self-hosted server ignores body members it does not know
 // without saying so, so a free-form pass-through would let a misspelt setting run unconstrained.
+// `reasoning_effort` and `thinking` are refused naming `inference.effort` / `inference.thinking`,
+// which replaced them.
 
 /// Every key `inference.driver.config` accepts on this driver, sorted so the error message
 /// listing them is stable.
@@ -51,35 +56,11 @@ struct DriverConfig {
 /// environment read other than `MURMUR_INFERENCE_DRIVER_CONFIG` itself, so a rejected config
 /// cannot reach the network.
 ///
-/// An absent config, `{}` and a whitespace-only value all yield [`DriverConfig::default`].
+/// An absent config, a whitespace-only value, `null` and `{}` all yield [`DriverConfig::default`].
+/// Any other value must be a JSON object holding only [`ACCEPTED_CONFIG_KEYS`]; the refusal texts
+/// are `murmur_driver_settings::read_driver_config`'s.
 fn parse_driver_config(driver_config: Option<&str>) -> Result<DriverConfig, String> {
-    let Some(raw) = driver_config else {
-        return Ok(DriverConfig::default());
-    };
-    if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
-    }
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
-    let Some(config) = parsed.as_object() else {
-        return Err("driver: inference.driver.config must be a JSON object".to_string());
-    };
-
-    let unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
-        ));
-    }
-
+    let config = read_driver_config(driver_config, ACCEPTED_CONFIG_KEYS)?;
     Ok(DriverConfig {
         surface: parse_surface(config.get("surface"))?,
         temperature: parse_temperature(config.get("temperature"))?,
@@ -149,6 +130,89 @@ fn parse_structured_outputs(value: Option<&Value>) -> Result<Option<Map<String, 
     Ok(Some(object.clone()))
 }
 
+// ── `inference.effort` and `inference.thinking` ──────────────────────────────
+
+/// Every `inference.effort` this driver takes, on any model, in `murmur.yaml`'s
+/// `inference_settings.effort` order. vLLM's `reasoning_effort` takes `none, minimal, low,
+/// medium, high, xhigh, max` (`vllm/entrypoints/openai/chat_completion/protocol.py`, read
+/// 2026-12-14); `none` is left out because `inference.thinking: disabled` is the off switch.
+const INFERENCE_EFFORT: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Every `inference.thinking` this driver takes, on any model, in `murmur.yaml`'s
+/// `inference_settings.thinking` order.
+const INFERENCE_THINKING: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+
+/// Refuses, in turn: a `thinking` the driver does not take, an `effort` it does not take, an
+/// effort with thinking disabled, then either setting on the completions surface. `model` is the
+/// request's model id, which a refusal names.
+///
+/// An effort with `thinking: disabled` is refused because vLLM turns any `reasoning_effort` but
+/// `none` into `enable_thinking=true`, and the driver's own `chat_template_kwargs` would then
+/// contradict it. The surface refusals come last: the completions surface has no chat template
+/// and no `reasoning_effort`, so neither setting could reach the model.
+fn check_settings(
+    model: &str,
+    surface: Surface,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+) -> Result<(), String> {
+    if let Some(thinking) = thinking {
+        check_thinking("driver-vllm", model, thinking, INFERENCE_THINKING)?;
+    }
+    if let Some(effort) = effort {
+        check_effort("driver-vllm", model, effort, INFERENCE_EFFORT)?;
+        if thinking == Some(Thinking::Disabled) {
+            return Err(format!(
+                "driver: inference.effort {effort} needs thinking, and inference.thinking is \
+                 disabled on {model}; remove one of them"
+            ));
+        }
+    }
+    if surface == Surface::Completions {
+        if effort.is_some() {
+            return Err(EFFORT_ON_COMPLETIONS.to_string());
+        }
+        if thinking.is_some() {
+            return Err(THINKING_ON_COMPLETIONS.to_string());
+        }
+    }
+    Ok(())
+}
+
+const EFFORT_ON_COMPLETIONS: &str = "driver: inference.effort is not available on the \
+                                     completions surface, which has no chat template; remove \
+                                     inference.effort or set surface: chat";
+const THINKING_ON_COMPLETIONS: &str = "driver: inference.thinking is not available on the \
+                                       completions surface, which has no chat template; remove \
+                                       inference.thinking or set surface: chat";
+
+/// The chat body's members for a set `effort` / `thinking`, each only when set.
+///
+/// `thinking` goes out as `chat_template_kwargs` holding both `enable_thinking` and `thinking`:
+/// Qwen3, Granite 4.2 and Gemma 4 templates read the first, Granite 3.2, DeepSeek-V3.1 and Holo2
+/// the second, and vLLM drops a kwarg the served template does not reference
+/// (`vllm/renderers/hf.py` `resolve_chat_template_kwargs`, read 2026-12-14). An explicit
+/// `enable_thinking` also wins over the one vLLM derives from `reasoning_effort`.
+fn insert_settings(
+    body: &mut Map<String, Value>,
+    effort: Option<&str>,
+    thinking: Option<Thinking>,
+) {
+    if let Some(effort) = effort {
+        body.insert(
+            "reasoning_effort".to_string(),
+            Value::String(effort.to_string()),
+        );
+    }
+    if let Some(thinking) = thinking {
+        let on = thinking == Thinking::Enabled;
+        body.insert(
+            "chat_template_kwargs".to_string(),
+            json!({"enable_thinking": on, "thinking": on}),
+        );
+    }
+}
+
 // ── Murmur request types ──────────────────────────────────────────────────────
 
 /// The host's request envelope. Its reserved `prompt_cache_key` is not declared, so serde drops
@@ -165,6 +229,12 @@ struct MurmurRequest {
     tools: Vec<MurmurTool>,
     #[serde(default)]
     params: Map<String, Value>,
+    /// `inference.effort`, the server's own `reasoning_effort` word, absent or `null` when unset.
+    #[serde(default)]
+    effort: Option<String>,
+    /// `inference.thinking` (`enabled` / `disabled`), absent or `null` when unset.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,8 +319,12 @@ fn request_path(url: &str) -> &str {
 // ── Request translation ───────────────────────────────────────────────────────
 
 /// Every check that can be made without building a body or touching the network, in order:
-/// the model id, image blocks, then the surface's own history checks.
-fn preflight_request(request: &MurmurRequest, surface: Surface) -> Result<(), String> {
+/// the model id, `thinking` parsed, the effort and thinking settings ([`check_settings`]), image
+/// blocks, then the surface's own history checks. Returns the parsed `thinking`.
+fn preflight_request(
+    request: &MurmurRequest,
+    surface: Surface,
+) -> Result<Option<Thinking>, String> {
     if request.model.trim().is_empty() {
         return Err(
             "driver: inference.model is empty: driver-vllm sends the model \
@@ -259,6 +333,8 @@ fn preflight_request(request: &MurmurRequest, surface: Surface) -> Result<(), St
                 .to_string(),
         );
     }
+    let thinking = parse_thinking(request.thinking.as_deref())?;
+    check_settings(&request.model, surface, request.effort.as_deref(), thinking)?;
     let has_image = request.messages.iter().any(|message| {
         message
             .content
@@ -287,15 +363,15 @@ fn preflight_request(request: &MurmurRequest, surface: Surface) -> Result<(), St
             ));
         }
     }
-    Ok(())
+    Ok(thinking)
 }
 
 /// Pre-flight, translate for the configured surface, stamp the streaming flags. Tests assert on
 /// this rather than on a bare translation.
 fn build_provider_request(request: &MurmurRequest, config: &DriverConfig) -> Result<Value, String> {
-    preflight_request(request, config.surface)?;
+    let thinking = preflight_request(request, config.surface)?;
     let mut body = match config.surface {
-        Surface::Chat => translate_chat_body(request, config)?,
+        Surface::Chat => translate_chat_body(request, config, thinking)?,
         Surface::Completions => translate_completions_body(request, config)?,
     };
     stamp_streaming_flags(&mut body);
@@ -303,10 +379,15 @@ fn build_provider_request(request: &MurmurRequest, config: &DriverConfig) -> Res
 }
 
 /// The Chat Completions body: `model`, `max_tokens`, `messages`, `tools` when any, the
-/// configured members, then `params`. No `tool_choice`, `parallel_tool_calls`,
-/// `max_completion_tokens`, `reasoning_effort` or reasoning member on an assistant message: the
-/// server's defaults stand, and reasoning is never sent back.
-fn translate_chat_body(request: &MurmurRequest, config: &DriverConfig) -> Result<Value, String> {
+/// configured members, `reasoning_effort` and `chat_template_kwargs` when `effort` / `thinking`
+/// are set, then `params`. No `tool_choice`, `parallel_tool_calls`, `max_completion_tokens` or
+/// reasoning member on an assistant message: the server's defaults stand, and reasoning is never
+/// sent back.
+fn translate_chat_body(
+    request: &MurmurRequest,
+    config: &DriverConfig,
+    thinking: Option<Thinking>,
+) -> Result<Value, String> {
     let mut messages = Vec::new();
 
     if let Some(system) = trimmed_system(request) {
@@ -353,12 +434,14 @@ fn translate_chat_body(request: &MurmurRequest, config: &DriverConfig) -> Result
         body.insert("tools".to_string(), Value::Array(tools));
     }
     insert_configured_members(&mut body, config);
+    insert_settings(&mut body, request.effort.as_deref(), thinking);
     pass_through_params(&mut body, &request.params);
     Ok(Value::Object(body))
 }
 
 /// The Completions body: `model`, `max_tokens`, `prompt`, the configured members, then
-/// `params`. Tool definitions are not sent: the surface has no tool calling.
+/// `params`. Tool definitions are not sent: the surface has no tool calling, and no effort or
+/// thinking member: [`check_settings`] refuses both on this surface.
 fn translate_completions_body(
     request: &MurmurRequest,
     config: &DriverConfig,
@@ -421,7 +504,9 @@ fn insert_configured_members(body: &mut Map<String, Value>, config: &DriverConfi
     }
 }
 
-/// The one params pass-through loop: a key the body already holds wins.
+/// The one params pass-through loop: a key the body already holds wins, so a params
+/// `reasoning_effort` or `chat_template_kwargs` reaches the server only while the matching
+/// setting is unset.
 fn pass_through_params(body: &mut Map<String, Value>, params: &Map<String, Value>) {
     for (key, value) in params {
         if !body.contains_key(key) {
@@ -1199,8 +1284,8 @@ mod wasm_driver {
         let murmur_request: MurmurRequest = serde_json::from_str(&raw)
             .map_err(|err| format!("driver: failed to parse tool-input.data: {err}"))?;
 
-        // Model, image and surface history checks happen inside here, pre-flight: a rejected
-        // request costs no HTTP call.
+        // Model, effort and thinking, image and surface history checks happen inside here,
+        // pre-flight: a rejected request costs no HTTP call.
         let provider_body = build_provider_request(&murmur_request, &config)?;
 
         let body = serde_json::to_vec(&provider_body)
@@ -1456,10 +1541,11 @@ mod tests {
         build_provider_request, error_payload, map_finish_reason, parse_driver_config,
         parse_sse_body, parse_sse_body_with_signals, process_sse_line, request_headers,
         request_path, status_failure, translate_json_response, DriverConfig, MurmurRequest,
-        RecordedSignal, StreamState, Surface, ACCEPTED_CONFIG_KEYS,
+        RecordedSignal, StreamState, Surface, ACCEPTED_CONFIG_KEYS, INFERENCE_EFFORT,
+        INFERENCE_THINKING,
     };
     use murmur_driver_stream::{Failure, Retry};
-    use serde_json::{json, Value};
+    use serde_json::{json, Map, Value};
 
     // ── Fixtures and helpers ──────────────────────────────────────────────────
 
@@ -1467,7 +1553,8 @@ mod tests {
     /// upper case and a space. It must reach the body byte for byte.
     const MODEL: &str = "meta-llama/Llama-3.1-8B-Instruct:Q4 v2";
 
-    /// Members neither surface's body ever carries, at any depth.
+    /// Members neither surface's body carries at any depth while `effort` and `thinking` are
+    /// unset and `params` is empty.
     const FORBIDDEN_KEYS: &[&str] = &[
         "tool_choice",
         "parallel_tool_calls",
@@ -1654,8 +1741,8 @@ mod tests {
     }
 
     #[test]
-    fn absent_blank_and_empty_object_configs_give_the_defaults() {
-        for config in [None, Some(""), Some("  \n\t"), Some("{}")] {
+    fn absent_blank_null_and_empty_object_configs_give_the_defaults() {
+        for config in [None, Some(""), Some("  \n\t"), Some("null"), Some("{}")] {
             let parsed = parse_driver_config(config).unwrap();
             assert_eq!(parsed, DriverConfig::default(), "{config:?}");
             assert_eq!(parsed.surface, Surface::Chat, "chat is the default surface");
@@ -1784,15 +1871,15 @@ mod tests {
     #[test]
     fn unrecognised_config_keys_are_reported_sorted_with_the_accepted_set() {
         let message = config_refusal(
-            r#"{"zeta":1,"reasoning_effort":"low","surface":"chat","extra_body":{},
+            r#"{"zeta":1,"surface":"chat","extra_body":{},
                 "guided_choice":["A"],"temperature":1}"#,
         );
         assert_eq!(
             message,
             "driver: unrecognised inference.driver.config key(s): extra_body, guided_choice, \
-             reasoning_effort, zeta. Accepted keys: structured_outputs, surface, temperature"
+             zeta. Accepted keys: structured_outputs, surface, temperature"
         );
-        for key in ["extra_body", "guided_choice", "reasoning_effort"] {
+        for key in ["extra_body", "guided_choice", "enable_thinking"] {
             assert_eq!(
                 config_refusal(&format!(r#"{{"{key}":1}}"#)),
                 format!(
@@ -1804,10 +1891,46 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_and_thinking_in_config_are_refused_naming_their_manifest_fields() {
+        for (config, key, field) in [
+            (
+                r#"{"reasoning_effort":"low"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+            (
+                r#"{"thinking":"enabled"}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            (
+                r#"{"thinking":true,"surface":"chat"}"#,
+                "thinking",
+                "inference.thinking",
+            ),
+            // A moved key is named ahead of an unknown one, and the first moved key sorted.
+            (
+                r#"{"zeta":1,"thinking":"enabled","reasoning_effort":"high"}"#,
+                "reasoning_effort",
+                "inference.effort",
+            ),
+        ] {
+            assert_eq!(
+                config_refusal(config),
+                format!(
+                    "driver: inference.driver.config key {key} is not read; set {field} in the \
+                     capsule's murmur.yaml instead"
+                ),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
     fn a_config_that_is_not_json_or_not_an_object_is_refused() {
         assert!(config_refusal("{surface: chat}")
             .starts_with("driver: inference.driver.config is not valid JSON: "));
-        for not_object in ["[]", "\"chat\"", "1", "null"] {
+        for not_object in ["[]", "\"chat\"", "1", "true"] {
             assert_eq!(
                 config_refusal(not_object),
                 "driver: inference.driver.config must be a JSON object"
@@ -2078,6 +2201,211 @@ mod tests {
         assert!(
             body.to_string().contains("\"temperature\":1,")
                 || body.to_string().contains("\"temperature\":1}")
+        );
+    }
+
+    // ── Effort and thinking ───────────────────────────────────────────────────
+
+    /// `simple_request(MODEL)` with `settings` as its top-level `effort` / `thinking` members.
+    fn settings_request(settings: Value) -> MurmurRequest {
+        let mut request = json!({
+            "model": MODEL,
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        });
+        let members: Map<String, Value> = serde_json::from_value(settings).unwrap();
+        request.as_object_mut().unwrap().extend(members);
+        request_from(request)
+    }
+
+    fn chat_with(settings: Value) -> Result<Value, String> {
+        build_provider_request(&settings_request(settings), &DriverConfig::default())
+    }
+
+    /// Every effort word vLLM's `reasoning_effort` names, plus words it does not.
+    const EVERY_EFFORT_WORD: &[&str] = &[
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "HIGH",
+    ];
+
+    #[test]
+    fn the_settings_tables_are_the_documented_lists() {
+        assert_eq!(
+            INFERENCE_EFFORT,
+            ["minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let thinking: Vec<&str> = INFERENCE_THINKING.iter().map(|t| t.as_str()).collect();
+        assert_eq!(thinking, ["enabled", "disabled"]);
+    }
+
+    #[test]
+    fn each_declared_effort_is_sent_as_reasoning_effort_and_the_rest_are_refused() {
+        for word in EVERY_EFFORT_WORD {
+            let built = chat_with(json!({"effort": word}));
+            if INFERENCE_EFFORT.contains(word) {
+                let body = built.unwrap_or_else(|err| panic!("{word}: {err}"));
+                assert_eq!(body["reasoning_effort"], json!(word));
+                assert!(body.get("chat_template_kwargs").is_none(), "{word}: {body}");
+            } else {
+                assert_eq!(
+                    built.map(|_| ()),
+                    Err(format!(
+                        "driver: effort {word} is not available on {MODEL}; driver-vllm takes \
+                         effort minimal, low, medium, high, xhigh, max there"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_is_sent_as_both_chat_template_kwargs() {
+        for (thinking, on) in [("enabled", true), ("disabled", false)] {
+            let body = chat_with(json!({"thinking": thinking})).unwrap();
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": on, "thinking": on}),
+                "{thinking}"
+            );
+            assert!(body.get("reasoning_effort").is_none(), "{thinking}: {body}");
+        }
+    }
+
+    #[test]
+    fn an_effort_with_thinking_enabled_sends_both_members() {
+        for effort in INFERENCE_EFFORT {
+            let body = chat_with(json!({"effort": effort, "thinking": "enabled"})).unwrap();
+            assert_eq!(body["reasoning_effort"], json!(effort));
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": true, "thinking": true})
+            );
+        }
+    }
+
+    #[test]
+    fn an_effort_with_thinking_disabled_is_refused() {
+        for effort in INFERENCE_EFFORT {
+            assert_eq!(
+                chat_with(json!({"effort": effort, "thinking": "disabled"})).map(|_| ()),
+                Err(format!(
+                    "driver: inference.effort {effort} needs thinking, and inference.thinking is \
+                     disabled on {MODEL}; remove one of them"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_thinking_word_other_than_enabled_or_disabled_is_refused_naming_it() {
+        for word in ["on", "true", "Enabled", "adaptive", ""] {
+            assert_eq!(
+                chat_with(json!({"thinking": word, "effort": "ultra"})).map(|_| ()),
+                Err(format!(
+                    "driver: thinking must be enabled or disabled, got \"{word}\""
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn the_checks_run_model_then_thinking_then_effort_then_combination_then_surface() {
+        // An empty model is named before any setting.
+        let mut empty = settings_request(json!({"effort": "none", "thinking": "off"}));
+        empty.model = String::new();
+        assert_eq!(refusal(&empty, &completions()), EMPTY_MODEL);
+        // An undeclared effort is named before the combination and the surface.
+        assert!(refusal(
+            &settings_request(json!({"effort": "none", "thinking": "disabled"})),
+            &completions()
+        )
+        .starts_with("driver: effort none is not available on "));
+        // The combination is named before the surface.
+        assert!(refusal(
+            &settings_request(json!({"effort": "low", "thinking": "disabled"})),
+            &completions()
+        )
+        .contains("needs thinking"));
+        // A setting is refused before an image block.
+        let mut image = image_request(MODEL);
+        image.effort = Some("ultra".to_string());
+        assert!(refusal(&image, &DriverConfig::default()).starts_with("driver: effort ultra"));
+    }
+
+    #[test]
+    fn effort_or_thinking_on_the_completions_surface_is_refused() {
+        let effort = "driver: inference.effort is not available on the completions surface, \
+                      which has no chat template; remove inference.effort or set surface: chat";
+        let thinking = "driver: inference.thinking is not available on the completions surface, \
+                        which has no chat template; remove inference.thinking or set surface: \
+                        chat";
+        for (settings, expected) in [
+            (json!({"effort": "low"}), effort),
+            (json!({"effort": "max", "thinking": "enabled"}), effort),
+            (json!({"thinking": "enabled"}), thinking),
+            (json!({"thinking": "disabled"}), thinking),
+        ] {
+            assert_eq!(
+                refusal(&settings_request(settings.clone()), &completions()),
+                expected,
+                "{settings}"
+            );
+        }
+        let readme = include_str!("../README.md").replace('\n', " ");
+        for message in [effort, thinking] {
+            assert!(readme.contains(message), "README must state: {message}");
+        }
+    }
+
+    #[test]
+    fn absent_and_null_settings_build_the_same_body_on_both_surfaces() {
+        for config in [DriverConfig::default(), completions()] {
+            let absent = body_for(&settings_request(json!({})), &config);
+            let null = body_for(
+                &settings_request(json!({"effort": null, "thinking": null})),
+                &config,
+            );
+            assert_eq!(absent, null);
+            assert_no_forbidden_key(&absent);
+            assert!(absent.get("chat_template_kwargs").is_none(), "{absent}");
+        }
+    }
+
+    /// The 0.2.0 bodies, byte for byte, for the requests and configs of
+    /// [`unset_settings_build_the_0_2_0_bodies_byte_for_byte`].
+    const CHAT_BODY_0_2_0: &str = r#"{"chat_template_kwargs":{"x":1},"max_tokens":2048,"messages":[{"content":"Be brief.","role":"system"},{"content":"Weather in Paris?","role":"user"},{"content":null,"role":"assistant","tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},"id":"call_1","type":"function"}]},{"content":"18C, sunny","role":"tool","tool_call_id":"call_1"},{"content":"It is 18C.","role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"read_file"},"id":"call_2","type":"function"}]},{"content":"ok","role":"tool","tool_call_id":"call_2"}],"model":"meta-llama/Llama-3.1-8B-Instruct:Q4 v2","stream":true,"stream_options":{"include_usage":true},"structured_outputs":{"choice":["A","B"]},"temperature":0.3,"tools":[{"function":{"description":"Weather for a city.","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"type":"object"}},"type":"function"},{"function":{"name":"read_file","parameters":{"type":"object"}},"type":"function"},{"function":{"name":"session-status","parameters":{}},"type":"function"}],"top_p":0.5}"#;
+    const COMPLETIONS_BODY_0_2_0: &str = r#"{"max_tokens":4,"model":"minitaur-8b","prompt":"You are player two.\n\n  Offer: 3 of 10.\nYou choose option <<","stream":true,"stream_options":{"include_usage":true},"temperature":1}"#;
+
+    #[test]
+    fn unset_settings_build_the_0_2_0_bodies_byte_for_byte() {
+        let mut chat = round_trip_request();
+        chat.params =
+            serde_json::from_value(json!({"top_p": 0.5, "chat_template_kwargs": {"x": 1}}))
+                .unwrap();
+        let chat_config = cfg(r#"{"temperature":0.3,"structured_outputs":{"choice":["A","B"]}}"#);
+        assert_eq!(
+            serde_json::to_string(&body_for(&chat, &chat_config)).unwrap(),
+            CHAT_BODY_0_2_0
+        );
+        let completion_config = cfg(r#"{"surface":"completions","temperature":1}"#);
+        assert_eq!(
+            serde_json::to_string(&body_for(&minitaur_request(), &completion_config)).unwrap(),
+            COMPLETIONS_BODY_0_2_0
+        );
+    }
+
+    #[test]
+    fn params_cannot_override_a_member_the_settings_set() {
+        let mut request = settings_request(json!({"effort": "high", "thinking": "enabled"}));
+        request.params = serde_json::from_value(json!({
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"enable_thinking": false, "custom": 1}
+        }))
+        .unwrap();
+        let body = body_for(&request, &DriverConfig::default());
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": true, "thinking": true})
         );
     }
 
@@ -3442,6 +3770,36 @@ mod tests {
             Some("driver")
         );
         assert!(!include_str!("../murmur.yaml").contains("\nmodels:"));
+    }
+
+    #[test]
+    fn manifest_inference_settings_declare_the_effort_and_thinking_tables_in_order() {
+        let manifest = manifest();
+        assert!(
+            manifest.get("models").is_none(),
+            "murmur.yaml must not declare models:, whose entries would win over inference_settings"
+        );
+        let settings = manifest
+            .get("inference_settings")
+            .expect("murmur.yaml must declare inference_settings");
+        let list = |key: &str| -> Vec<String> {
+            settings
+                .get(key)
+                .unwrap_or_else(|| panic!("inference_settings declares no {key}"))
+                .as_sequence()
+                .unwrap_or_else(|| panic!("inference_settings.{key} is not a list"))
+                .iter()
+                .map(|value| value.as_str().expect("a string").to_string())
+                .collect()
+        };
+        assert_eq!(list("effort"), INFERENCE_EFFORT);
+        let thinking: Vec<&str> = INFERENCE_THINKING.iter().map(|t| t.as_str()).collect();
+        assert_eq!(list("thinking"), thinking);
+        assert_eq!(
+            settings.as_mapping().map(|m| m.len()),
+            Some(2),
+            "inference_settings holds effort and thinking only"
+        );
     }
 
     #[test]

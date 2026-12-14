@@ -34,7 +34,7 @@ set but empty`. Neither reaches the network. Requests go to
 ```yaml
 artifacts:
   - name: murmur/driver-moonshotai
-    version: "0.21.0"
+    version: "0.22.0"
     runtime: driver
     gateway:
       endpoint: https://api.moonshot.ai/v1
@@ -44,6 +44,7 @@ inference:
   transport: http
   model: kimi-k3.1-pro
   max_tokens: 131072     # Moonshot's K3 default; left unset, murmur after v0.7.0 refuses the launch (E-RUN-055)
+  effort: high           # optional; see Effort and thinking
   driver:
     artifact: murmur/driver-moonshotai
 ```
@@ -56,6 +57,8 @@ inference:
 | `gateway.api_key` | yes, unless the entry declares `keyless: true` | — without either, the launch fails with `E-CAP-018` |
 | `inference.max_tokens` | no | the model's `max_output_tokens` from `models:`, which equals its window, so murmur refuses the launch with `E-RUN-055` — see [Model limits](#model-limits); that number is also the ceiling |
 | `context.max_tokens` | no | the model's `context_window` from `models:` |
+| `inference.effort` | no | unset: no `reasoning_effort`, and Moonshot's own default applies — see [Effort and thinking](#effort-and-thinking) |
+| `inference.thinking` | no | unset — see [Effort and thinking](#effort-and-thinking) |
 | `inference.driver.config` | no | `{}` — see [Config keys](#config-keys) |
 
 ## Model scope
@@ -68,12 +71,12 @@ Moonshot's parameter reference
 
 | Model | Series | Reasoning fields the driver sends |
 |---|---|---|
-| `kimi-k3.1-pro` | K3 | top-level `reasoning_effort` |
-| `kimi-k3.1-pro-highspeed` | K3 | top-level `reasoning_effort` |
-| `kimi-k3` | K3 | top-level `reasoning_effort` |
+| `kimi-k3.1-pro` | K3 | top-level `reasoning_effort`, from `inference.effort` |
+| `kimi-k3.1-pro-highspeed` | K3 | top-level `reasoning_effort`, from `inference.effort` |
+| `kimi-k3` | K3 | top-level `reasoning_effort`, from `inference.effort` |
 | `kimi-k2.7-code` | K2 | none: thinking is always on |
 | `kimi-k2.7-code-highspeed` | K2 | none: thinking is always on |
-| `kimi-k2.6` | K2 | `thinking`, enabled or disabled |
+| `kimi-k2.6` | K2 | `thinking`, from `inference.thinking` |
 
 The model is checked before a request body is built, so an unsupported model
 costs no HTTP call. Every other id is refused with
@@ -94,9 +97,11 @@ them. When Moonshot retires them, their rows leave `SUPPORTED_MODELS`,
 
 `SUPPORTED_MODELS` in `src/lib.rs` is the one place the crate branches on a
 model id. Each entry holds the id, its limits and its `ThinkingControl` — the
-kind of reasoning control in the table above. Adding a model means one entry
-there, one entry under `models:` in `murmur.yaml`, and one row in the table
-below.
+kind of reasoning control in the table above, which also decides the `effort`
+and `thinking` values the model takes. Adding a model means one entry there, one
+entry under `models:` in `murmur.yaml` (with its `effort:` and `thinking:`
+lists), and one row in the table below and in
+[Effort and thinking](#effort-and-thinking).
 
 ## Model limits
 
@@ -165,44 +170,86 @@ In each case that launches, the driver refuses the first inference call with
 `driver: model '<id>' is not supported by driver-moonshotai. Supported models:
 …`, listing the six ids. No request reaches Moonshot.
 
+## Effort and thinking
+
+The driver reads `inference.effort` and `inference.thinking` from the top level
+of each request, where murmur puts them. It needs a `mur` that sends them:
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
+`mur` refuses the `effort:` and `thinking:` lists on `murmur.yaml`'s `models:`
+entries, with `E-BLD-005` at build and `E-REG-011` at install.
+As of 2026-12-14 murmur 0.16.0 is not released (the newest release is v0.15.0, which
+does not read these settings), so build `mur` from murmur's `main`.
+
+Each model in `murmur.yaml`'s `models:` declares the values it takes, and murmur
+refuses any other value at launch with `E-RUN-070`. Read 2026-12-14 from
+Moonshot's [Chat Completions reference](https://platform.kimi.ai/docs/api/chat),
+[parameter reference](https://platform.kimi.ai/docs/api/models-overview.md) and
+[model list](https://platform.kimi.ai/docs/models.md):
+
+| Model ids | `effort` | `thinking` |
+|---|---|---|
+| `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed`, `kimi-k3` | `low`, `high`, `max` | `enabled` |
+| `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` | none | `enabled` |
+| `kimi-k2.6` | none | `enabled`, `disabled` |
+
+These are Moonshot's own levels: `medium` is OpenAI's spelling and is not one of
+them. The K3 models always reason and have no `thinking` parameter, and K2.7
+Code's "thinking is always on and cannot be disabled", so each takes `enabled`
+alone and refuses `disabled`. Moonshot documents `reasoning_effort` as "Not
+supported" on both K2 models, so they take no effort.
+
+| Model | Setting | Body member |
+|---|---|---|
+| K3 models | `inference.effort: E` | `"reasoning_effort": E`, top-level |
+| K3 models | `inference.thinking: enabled` | nothing |
+| K3 models | both unset | no `reasoning_effort` |
+| `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` | `inference.thinking: enabled`, or unset | nothing; Moonshot reads an omitted `thinking` as enabled with `keep: "all"` |
+| `kimi-k2.6` | `inference.thinking: enabled`, or unset | `"thinking": {"type": "enabled", "keep": "all"}` |
+| `kimi-k2.6` | `inference.thinking: disabled` | `"thinking": {"type": "disabled"}` |
+
+Effort words are forwarded unchanged. With `inference.effort` unset a K3 model
+reasons at Moonshot's own default; before 0.22.0 the driver stamped
+`"reasoning_effort": "max"` on every K3 request. A key in `params` never
+overrides a member the driver set.
+
+**`kimi-k2.6` gets a `thinking` member even when `inference.thinking` is
+unset.** `keep: "all"` sits inside Moonshot's `thinking` object and cannot be
+sent without its `type`, and it keeps the `reasoning_content` the driver sends
+back on every assistant turn (see
+[Preserved reasoning across turns](#preserved-reasoning-across-turns)), as it is
+kept on K3 and K2.7 Code. `enabled` is Moonshot's own default on `kimi-k2.6`, so
+the member changes nothing else.
+
+A value the model does not take fails the run before any request is sent, never
+retried. The checks run after the model and the output cap are checked (an
+unlisted model is refused first), in the order of this table:
+
+| Request | Refusal |
+|---|---|
+| `thinking` other than `enabled` / `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| `thinking: disabled` on a K3 or K2.7 Code model | `driver: thinking: disabled is not available on <model>; driver-moonshotai takes thinking enabled there` |
+| an effort a K3 model does not list | `driver: effort <E> is not available on <model>; driver-moonshotai takes effort low, high, max there` |
+| any effort on a K2 model | `driver: effort <E> is not available on <model>, which takes no effort; remove inference.effort` |
+
 ## Config keys
 
-`inference.driver.config` accepts exactly three keys. Every other key is
-refused by name on the first inference call, before any HTTP request is
-dispatched.
+`inference.driver.config` accepts one key, `response_format`. It is read on the
+first inference call before anything else, including the endpoint, and any other
+content refuses the run before any HTTP request is dispatched:
 
-| Key | Required | Accepted values | K3 models | `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` | `kimi-k2.6` | Provider body field |
-|---|---|---|---|---|---|---|
-| `reasoning_effort` | no | `low`, `high`, `max` — trimmed, matched case-insensitively | default `max` | refused | refused | top-level `reasoning_effort` |
-| `thinking` | no | `enabled`, `disabled` — trimmed, matched case-insensitively | refused | refused | default `enabled` | `thinking` |
-| `response_format` | no | an object with `type: json_schema` and `json_schema.schema` present | absent unless set | absent unless set | absent unless set | `response_format` |
+| Config | Refusal |
+|---|---|
+| not valid JSON | `driver: inference.driver.config is not valid JSON: <error>` |
+| not a JSON object | `driver: inference.driver.config must be a JSON object` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| any other key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: response_format` |
 
-A key the model cannot honour is refused whatever its value, before any HTTP
-request, with a message that names the key and the model. A value outside a
-key's accepted set is refused the same way on every model.
+An absent, blank, `null` or `{}` config is no config.
 
-### `reasoning_effort`
-
-Read on the K3 models only. Moonshot documents `reasoning_effort` as "Not
-supported" on both K2 models, so on them the key is refused:
-
-```text
-driver: inference.driver.config 'reasoning_effort' is not accepted for model 'kimi-k2.6': Moonshot documents reasoning_effort as not supported on it. Remove the key.
-```
-
-Moonshot's own vocabulary, sent lowercased and top-level on the body — not
-nested under a `reasoning` object. `medium` is OpenAI's spelling and fails here,
-with the rejected value quoted back alongside the accepted set. There is no
-murmur-side normalisation across providers' effort dials; each driver owns its
-provider's vocabulary.
-
-**`max` is the expensive end, and it is what an operator gets by saying
-nothing.** That is Moonshot's own default, kept rather than substituted with a
-cheaper tier so this driver does not quietly disagree with the provider about
-what an unconfigured request means. It is stamped explicitly on every request,
-to a K3 model, including the unconfigured one, so the effective value is visible in a recorded
-request and cannot drift when Moonshot changes its default. A capsule that wants
-to spend less writes `reasoning_effort: low`.
+| Key | Required | Accepted values | Default | Provider body field |
+|---|---|---|---|---|
+| `response_format` | no | an object with `type: json_schema` and `json_schema.schema` present | absent | `response_format` |
 
 ### `response_format`
 
@@ -236,40 +283,6 @@ does without a schema, and the JSON payload lands in the `text` block.
 Structured output is a config key rather than an inference parameter because
 the host pins the canonical envelope's `params` to `{}` and nothing writes into
 it, so a capsule manifest has no way to reach the provider body through `params`.
-
-### `thinking`
-
-What the key does depends on the model, following Moonshot's parameter
-reference:
-
-| Model | `thinking` absent | `thinking: enabled` | `thinking: disabled` |
-|---|---|---|---|
-| K3 models | no `thinking` on the body | refused | refused |
-| `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` | no `thinking` on the body | refused | refused |
-| `kimi-k2.6` | `"thinking": {"type": "enabled", "keep": "all"}` | `"thinking": {"type": "enabled", "keep": "all"}` | `"thinking": {"type": "disabled"}` |
-
-- **K3 models** always reason, and the parameter reference marks `thinking` as
-  not applicable to them. The refusal says so:
-  `driver: inference.driver.config 'thinking' is not accepted for model
-  'kimi-k3': the K3 models always reason and Moonshot exposes no switch to turn
-  it off, at any value. Remove the key.`
-- **K2.7 Code** "thinking is always on and cannot be disabled", and Moonshot
-  treats an omitted `thinking.keep` as `"all"`. The driver sends no `thinking`
-  and refuses the key:
-  `driver: inference.driver.config 'thinking' is not accepted for model
-  'kimi-k2.7-code': its thinking is always on and cannot be switched, at any
-  value. Remove the key.`
-- **`kimi-k2.6`** takes `{"type": "enabled"}` (Moonshot's default),
-  `{"type": "disabled"}` and `{"type": "enabled", "keep": "all"}`. When enabled,
-  the driver sends `keep: "all"`, so the `reasoning_content` it sends back on
-  every assistant turn (see
-  [Preserved reasoning across turns](#preserved-reasoning-across-turns)) is
-  kept, as it is on K3 and K2.7 Code.
-
-The spelling matches `driver-openai`, `driver-anthropic` and `driver-deepseek`.
-Any value other than `enabled` or `disabled` is refused on every model with
-`driver: inference.driver.config 'thinking' must be "enabled" or "disabled",
-got <value>`.
 
 ## Fixed parameters
 

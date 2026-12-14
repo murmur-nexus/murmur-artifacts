@@ -1,7 +1,11 @@
 name: driver-baseten
-version: 0.10.0
+version: 0.11.0
 runtime: driver
-description: "Baseten Model APIs inference driver — zai-org/GLM-5.3 on the Chat Completions surface, with reasoning_effort and replay_reasoning config keys"
+description: |
+  Baseten Model APIs inference driver for zai-org/GLM-5.3 on the Chat Completions surface. Sends
+  inference.effort (low, high or max) as `reasoning_effort` and takes inference.thinking: enabled
+  only, refusing any other value before a request; with both unset it sends no reasoning_effort.
+  inference.driver.config takes replay_reasoning only.
 requires_files:
   - driver_baseten.wasm
 
@@ -22,7 +26,10 @@ auth:
 serves_only_listed_models: true
 
 # The limits of each model this driver serves; src/lib.rs's SUPPORTED_MODELS holds the same numbers.
+# `effort` and `thinking` are the inference.effort and inference.thinking values the model takes; README.md's "Effort and thinking" table cites each list.
 models:
   zai-org/GLM-5.3:
     max_output_tokens: 262144
     context_window: 1048576
+    effort: [low, high, max]
+    thinking: [enabled]

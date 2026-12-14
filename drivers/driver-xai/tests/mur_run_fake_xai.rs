@@ -194,6 +194,9 @@ fn pack(out_dir: &Path) -> (String, PathBuf) {
 /// What a capsule manifest varies by.
 struct Capsule<'a> {
     model: &'a str,
+    /// `inference.effort` and `inference.thinking`, each written only when set.
+    effort: Option<&'a str>,
+    thinking: Option<&'a str>,
     /// `inference.driver.config` entries, `key: value` each.
     config: &'a [&'a str],
     /// `inference.max_tokens` and `context.max_tokens`, or neither.
@@ -204,6 +207,8 @@ impl<'a> Capsule<'a> {
     fn of(model: &'a str) -> Self {
         Self {
             model,
+            effort: None,
+            thinking: None,
             config: &[],
             limits: None,
         }
@@ -242,13 +247,17 @@ impl Staging {
             ),
             None => (String::new(), String::new()),
         };
+        let settings: String = [("effort", capsule.effort), ("thinking", capsule.thinking)]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| format!("  {key}: {value}\n")))
+            .collect();
         fs::write(
             self.manifest(),
             format!(
                 "name: {CAPSULE_NAME}\nversion: {CAPSULE_VERSION}\nartifacts:\n\
                  \x20 - name: local/driver-xai\n    version: {}\n    runtime: driver\n    \
                  gateway:\n      endpoint: {endpoint}\n      api_key: {API_KEY}\n\
-                 inference:\n  transport: http\n  model: \"{}\"\n{max_tokens}  \
+                 inference:\n  transport: http\n  model: \"{}\"\n{max_tokens}{settings}  \
                  driver:\n    artifact: local/driver-xai\n    config:{config}\
                  {context}trace:\n  capture: content\n",
                 self.version, capsule.model
@@ -663,15 +672,24 @@ fn assert_wire_shape(requests: &[Recorded], model: &str) {
 
 // ── scenarios ────────────────────────────────────────────────────────────────
 
-/// (1) grok-4.7, one tool round trip: request 2 sends back request 1's reasoning item byte for
-/// byte, before the `function_call` and its `function_call_output`; the trace carries the cached
-/// and reasoning counts, and the limits come from `models:`.
+/// (1) grok-4.7 with `inference.effort: xhigh` and `inference.thinking: enabled`, one tool round
+/// trip: each request carries `reasoning: {effort: xhigh}` and no thinking member; request 2
+/// sends back request 1's reasoning item byte for byte, before the `function_call` and its
+/// `function_call_output`; the trace carries the cached and reasoning counts, and the limits come
+/// from `models:`.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
 fn grok_4_7_tool_round_trip_sends_the_encrypted_reasoning_back() {
     let staging = stage();
     let provider = Provider::start(Script::RoundTrip);
-    staging.write_manifest(&provider.endpoint, &Capsule::of(GROK_47));
+    staging.write_manifest(
+        &provider.endpoint,
+        &Capsule {
+            effort: Some("xhigh"),
+            thinking: Some("enabled"),
+            ..Capsule::of(GROK_47)
+        },
+    );
 
     let output = run_session(&staging);
     let text = combined(&output);
@@ -685,7 +703,8 @@ fn grok_4_7_tool_round_trip_sends_the_encrypted_reasoning_back() {
     assert_eq!(requests.len(), 2, "one tool round trip:\n{text}");
     assert_wire_shape(&requests, GROK_47);
     for request in &requests {
-        assert_eq!(request.json()["reasoning"], json!({"effort": "high"}));
+        assert_eq!(request.json()["reasoning"], json!({"effort": "xhigh"}));
+        assert!(request.json().get("thinking").is_none(), "{}", request.body);
         assert_eq!(request.json()["max_output_tokens"], json!(128_000));
     }
 
@@ -783,6 +802,11 @@ fn a_stream_with_no_terminal_event_fails_the_turn_and_is_retried() {
         requests.windows(2).all(|pair| pair[0].body == pair[1].body),
         "a retry sends the same request"
     );
+    assert!(
+        requests[0].json().get("reasoning").is_none(),
+        "with inference.effort unset no reasoning member is sent: {}",
+        requests[0].body
+    );
 }
 
 /// (3) A stream carrying an `error` event fails the task with the provider's error; the guest
@@ -809,17 +833,17 @@ fn an_error_event_fails_the_task_in_the_component() {
     assert!(requests > 0, "{text}");
 }
 
-/// (4) grok-build-0.1 with `reasoning_effort: high` is refused before the fake receives any
-/// request.
+/// (4) grok-build-0.1 with `inference.effort: high` is refused by `mur` at launch, from the
+/// driver's `models:` declaration, before the fake receives any request.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
-fn grok_build_with_an_effort_is_refused_before_any_request() {
+fn grok_build_with_an_effort_is_refused_at_launch() {
     let staging = stage();
     let provider = Provider::start(Script::TextStop);
     staging.write_manifest(
         &provider.endpoint,
         &Capsule {
-            config: &["reasoning_effort: high"],
+            effort: Some("high"),
             ..Capsule::of(GROK_BUILD)
         },
     );
@@ -831,9 +855,41 @@ fn grok_build_with_an_effort_is_refused_before_any_request() {
     assert!(!output.status.success(), "the session must fail:\n{text}");
     assert_no_trap(&text);
     assert!(
+        text.contains("error[E-RUN-070]: inference.effort is 'high'")
+            && text.contains(
+                "does not take for model 'grok-build-0.1'; it declares no effort values for that \
+                 model"
+            ),
+        "the launch must be refused with E-RUN-070:\n{text}"
+    );
+    assert_eq!(provider.requests().len(), 0, "no request reaches xAI");
+}
+
+/// (5) `reasoning_effort: high` under `inference.driver.config` is refused by the driver, naming
+/// `inference.effort`, before the fake receives any request.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn a_config_reasoning_effort_is_refused_naming_inference_effort() {
+    let staging = stage();
+    let provider = Provider::start(Script::TextStop);
+    staging.write_manifest(
+        &provider.endpoint,
+        &Capsule {
+            config: &["reasoning_effort: high"],
+            ..Capsule::of(GROK_47)
+        },
+    );
+
+    let output = run_session(&staging);
+    let text = combined(&output);
+    eprintln!("--- mur run ---\n{text}");
+
+    assert!(!output.status.success(), "the session must fail:\n{text}");
+    assert_no_trap(&text);
+    assert!(
         text.contains(
-            "driver: inference.driver.config 'reasoning_effort' is not accepted for model \
-             'grok-build-0.1': xAI documents no reasoning effort for it. Remove the key."
+            "driver: inference.driver.config key reasoning_effort is not read; set \
+             inference.effort in the capsule's murmur.yaml instead"
         ),
         "the task must end with the refusal:\n{text}"
     );

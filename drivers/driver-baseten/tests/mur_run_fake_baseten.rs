@@ -46,11 +46,12 @@ const DRIVER_CRATE: &str = "drivers/driver-baseten";
 const CAPSULE_NAME: &str = "baseten-fake-proof";
 const CAPSULE_VERSION: &str = "0.1.0";
 
-/// The driver config most scenarios run with: replaying reasoning, by default.
-const EFFORT_MAX: &[&str] = &["reasoning_effort: max"];
+/// The `inference.effort` / `inference.thinking` most scenarios run with. The driver config is
+/// empty, so earlier turns' reasoning is replayed, by default.
+const EFFORT_MAX: &[&str] = &["effort: max", "thinking: enabled"];
 
-/// [`EFFORT_MAX`] with earlier turns' reasoning left out.
-const EFFORT_MAX_NO_REPLAY: &[&str] = &["reasoning_effort: max", "replay_reasoning: false"];
+/// The driver config that leaves earlier turns' reasoning out.
+const NO_REPLAY: &[&str] = &["replay_reasoning: false"];
 
 // ── the runtime under test ───────────────────────────────────────────────────
 
@@ -190,27 +191,35 @@ impl Staging {
         self.project.path().join("murmur.yaml")
     }
 
-    /// The capsule manifest with [`EFFORT_MAX`] as its driver config.
+    /// The capsule manifest with [`EFFORT_MAX`] as its settings and no driver config.
     fn write_manifest(&self, endpoint: &str) {
-        self.write_manifest_with_config(endpoint, EFFORT_MAX);
+        self.write_manifest_with(endpoint, EFFORT_MAX, &[]);
     }
 
-    /// The capsule manifest: `zai-org/GLM-5.3` behind the endpoint with `config` as its
-    /// `inference.driver.config` entries, and content tracing on so the session's request and
-    /// response blobs are kept.
-    fn write_manifest_with_config(&self, endpoint: &str, config: &[&str]) {
-        let config: String = config
+    /// The capsule manifest: `zai-org/GLM-5.3` behind the endpoint with `settings` as
+    /// `inference:` entries, `config` as its `inference.driver.config` entries (none: no
+    /// `config:` key), and content tracing on so the session's request and response blobs are
+    /// kept.
+    fn write_manifest_with(&self, endpoint: &str, settings: &[&str], config: &[&str]) {
+        let settings: String = settings
             .iter()
-            .map(|entry| format!("      {entry}\n"))
+            .map(|entry| format!("  {entry}\n"))
             .collect();
+        let config: String = if config.is_empty() {
+            String::new()
+        } else {
+            std::iter::once("    config:\n".to_string())
+                .chain(config.iter().map(|entry| format!("      {entry}\n")))
+                .collect()
+        };
         fs::write(
             self.manifest(),
             format!(
                 "name: {CAPSULE_NAME}\nversion: {CAPSULE_VERSION}\nartifacts:\n\
                  \x20 - name: local/driver-baseten\n    version: {}\n    runtime: driver\n    \
                  gateway:\n      endpoint: {endpoint}\n      api_key: test-key\n\
-                 inference:\n  transport: http\n  model: zai-org/GLM-5.3\n  max_tokens: 16384\n  \
-                 driver:\n    artifact: local/driver-baseten\n    config:\n{config}\
+                 inference:\n  transport: http\n  model: zai-org/GLM-5.3\n  max_tokens: 16384\n\
+                 {settings}  driver:\n    artifact: local/driver-baseten\n{config}\
                  trace:\n  capture: content\n",
                 self.version
             ),
@@ -787,7 +796,7 @@ fn a_tool_round_trip_replays_reasoning_and_keeps_one_session_affinity() {
 fn replay_reasoning_false_sends_no_reasoning_and_stamps_clear_thinking_true() {
     let staging = stage();
     let provider = Provider::start(Script::RoundTrip);
-    staging.write_manifest_with_config(&provider.endpoint, EFFORT_MAX_NO_REPLAY);
+    staging.write_manifest_with(&provider.endpoint, EFFORT_MAX, NO_REPLAY);
 
     let output = run_session(&staging);
     let text = combined(&output);
@@ -838,6 +847,42 @@ fn replay_reasoning_false_sends_no_reasoning_and_stamps_clear_thinking_true() {
 
 /// A stream that stops after its finish reason without `data: [DONE]` fails the task with the
 /// driver's error; the guest does not trap.
+/// `inference.effort: low` with `thinking: enabled` reaches Baseten as `reasoning_effort: low`
+/// and nothing else, and with both unset no `reasoning_effort` is sent; `chat_template_args`
+/// holds the replay setting either way.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn the_capsule_s_effort_reaches_the_body_and_an_unset_one_sends_none() {
+    for (settings, effort) in [
+        (&["effort: low", "thinking: enabled"][..], Some("low")),
+        (&[][..], None),
+    ] {
+        let staging = stage();
+        let provider = Provider::start(Script::TextStop);
+        staging.write_manifest_with(&provider.endpoint, settings, &[]);
+
+        let output = run_session(&staging);
+        let text = combined(&output);
+        let requests = provider.requests();
+
+        assert!(output.status.success(), "the session must succeed:\n{text}");
+        assert_no_trap(&text);
+        assert!(!requests.is_empty(), "{text}");
+        for request in &requests {
+            eprintln!("{settings:?}: body: {}", request.body);
+            let body = request.json();
+            assert_eq!(
+                body.get("reasoning_effort"),
+                effort.map(|e| json!(e)).as_ref()
+            );
+            assert_eq!(body["chat_template_args"], json!({"clear_thinking": false}));
+            for absent in ["thinking", "enable_thinking", "reasoning"] {
+                assert!(body.get(absent).is_none(), "{absent}: {}", request.body);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
 fn a_stream_without_done_fails_the_task_in_the_component() {

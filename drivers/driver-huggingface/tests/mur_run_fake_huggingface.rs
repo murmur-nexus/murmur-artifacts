@@ -198,6 +198,8 @@ struct Capsule<'a> {
     model: &'a str,
     /// `inference.driver.config` entries, `key: value` each.
     config: &'a [&'a str],
+    /// Further `inference:` entries, such as `effort: low` or `thinking: disabled`.
+    settings: &'a [&'a str],
     /// `inference.max_tokens` and `context.max_tokens`, or neither.
     limits: Option<(u64, u64)>,
 }
@@ -207,6 +209,7 @@ impl<'a> Capsule<'a> {
         Self {
             model,
             config: &[],
+            settings: &[],
             limits: None,
         }
     }
@@ -237,6 +240,11 @@ impl Staging {
                 .collect();
             format!("\n{entries}")
         };
+        let settings: String = capsule
+            .settings
+            .iter()
+            .map(|entry| format!("  {entry}\n"))
+            .collect();
         let (max_tokens, context) = match capsule.limits {
             Some((output, window)) => (
                 format!("  max_tokens: {output}\n"),
@@ -250,7 +258,7 @@ impl Staging {
                 "name: {CAPSULE_NAME}\nversion: {CAPSULE_VERSION}\nartifacts:\n\
                  \x20 - name: local/driver-huggingface\n    version: {}\n    runtime: driver\n    \
                  gateway:\n      endpoint: {endpoint}\n      api_key: {API_KEY}\n\
-                 inference:\n  transport: http\n  model: \"{}\"\n{max_tokens}  \
+                 inference:\n  transport: http\n  model: \"{}\"\n{max_tokens}{settings}  \
                  driver:\n    artifact: local/driver-huggingface\n    config:{config}\
                  {context}trace:\n  capture: content\n",
                 self.version, capsule.model
@@ -578,8 +586,9 @@ fn assert_no_trap(text: &str) {
 }
 
 /// Every request goes to `/v1/chat/completions` with the stamped streaming flags, the model id
-/// verbatim, `effort`, the runtime's Bearer header, no affinity header and no forbidden member.
-fn assert_wire_shape(requests: &[Recorded], model: &str, effort: &str) {
+/// verbatim, `reasoning_effort` as `effort` (absent when `None`), the runtime's Bearer header,
+/// no affinity header and no forbidden member.
+fn assert_wire_shape(requests: &[Recorded], model: &str, effort: Option<&str>) {
     let cache_key_prefix = format!("{CAPSULE_NAME}:{CAPSULE_VERSION}:");
     for (n, request) in requests.iter().enumerate() {
         let n = n + 1;
@@ -604,7 +613,11 @@ fn assert_wire_shape(requests: &[Recorded], model: &str, effort: &str) {
         );
         let body = request.json();
         assert_eq!(body["model"], json!(model), "request {n}");
-        assert_eq!(body["reasoning_effort"], json!(effort), "request {n}");
+        assert_eq!(
+            body.get("reasoning_effort"),
+            effort.map(|effort| json!(effort)).as_ref(),
+            "request {n}"
+        );
         assert_eq!(body["stream"], json!(true), "request {n}");
         assert_eq!(
             body["stream_options"],
@@ -670,13 +683,14 @@ fn round_trip(capsule: &Capsule) -> (Staging, Vec<Recorded>) {
 // ── scenarios ────────────────────────────────────────────────────────────────
 
 /// (a) Qwen with no config: a reasoning plus tool-call turn, then a text turn. Request 2 replays
-/// request 1's reasoning as `reasoning` and carries the tool result; both stamp `high`.
+/// request 1's reasoning as `reasoning` and carries the tool result; neither carries
+/// `reasoning_effort`.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
 fn qwen_tool_round_trip_replays_reasoning() {
     let (staging, requests) = round_trip(&Capsule::of(QWEN));
     keep(&staging, &requests);
-    assert_wire_shape(&requests, QWEN, "high");
+    assert_wire_shape(&requests, QWEN, None);
 
     let assistant = replayed_assistant(&requests);
     assert_eq!(
@@ -686,15 +700,17 @@ fn qwen_tool_round_trip_replays_reasoning() {
     );
 }
 
-/// (b) The same with `replay_reasoning: false`: no assistant message carries `reasoning`.
+/// (b) The same with `replay_reasoning: false` and `inference.effort: low`: no assistant message
+/// carries `reasoning`, and every request carries `reasoning_effort: low`.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
 fn qwen_with_replay_reasoning_false_sends_no_reasoning() {
     let (_staging, requests) = round_trip(&Capsule {
-        config: &["reasoning_effort: low", "replay_reasoning: false"],
+        config: &["replay_reasoning: false"],
+        settings: &["effort: low"],
         ..Capsule::of(QWEN)
     });
-    assert_wire_shape(&requests, QWEN, "low");
+    assert_wire_shape(&requests, QWEN, Some("low"));
 
     let assistant = replayed_assistant(&requests);
     assert_eq!(
@@ -712,12 +728,13 @@ fn qwen_with_replay_reasoning_false_sends_no_reasoning() {
     }
 }
 
-/// (c) gpt-oss with no config: no reasoning is replayed, and every request stamps `medium`.
+/// (c) gpt-oss with no config: no reasoning is replayed, and no request carries
+/// `reasoning_effort`.
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
-fn gpt_oss_tool_round_trip_replays_no_reasoning_and_stamps_medium() {
+fn gpt_oss_tool_round_trip_replays_no_reasoning_and_sends_no_effort() {
     let (_staging, requests) = round_trip(&Capsule::of(GPT));
-    assert_wire_shape(&requests, GPT, "medium");
+    assert_wire_shape(&requests, GPT, None);
 
     let assistant = replayed_assistant(&requests);
     assert!(
@@ -734,10 +751,7 @@ fn gpt_oss_tool_round_trip_replays_no_reasoning_and_stamps_medium() {
 #[test]
 #[ignore = "launches the real mur binary; run with --ignored"]
 fn each_entry_launches_with_its_limits_taken_from_models() {
-    for (model, output_cap, window, effort) in [
-        (GPT, 65_536u64, 131_072u64, "medium"),
-        (QWEN, 32_768, 65_536, "high"),
-    ] {
+    for (model, output_cap, window) in [(GPT, 65_536u64, 131_072u64), (QWEN, 32_768, 65_536)] {
         let staging = stage();
         let provider = Provider::start(Script::TextStop);
         staging.write_manifest(&provider.endpoint, &Capsule::of(model));
@@ -752,7 +766,7 @@ fn each_entry_launches_with_its_limits_taken_from_models() {
         );
         assert_no_trap(&text);
         assert_eq!(requests.len(), 1, "{model}: one text turn:\n{text}");
-        assert_wire_shape(&requests, model, effort);
+        assert_wire_shape(&requests, model, None);
         assert_eq!(
             requests[0].json()["max_tokens"],
             json!(output_cap),
@@ -868,4 +882,118 @@ fn an_error_chunk_naming_503_fails_the_task_in_the_component() {
     let requests = provider.requests().len();
     eprintln!("requests the fake received: {requests}");
     assert!(requests > 0, "{text}");
+}
+
+/// (h) `inference.effort` / `inference.thinking` reach the router as the driver's table says:
+/// gpt-oss `effort: high` with `thinking: enabled` sends `reasoning_effort: high`, and Qwen
+/// `thinking: disabled` sends `reasoning_effort: none`.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn effort_and_thinking_reach_the_router_as_reasoning_effort() {
+    for (model, settings, sent) in [
+        (GPT, &["effort: high", "thinking: enabled"][..], "high"),
+        (QWEN, &["thinking: disabled"][..], "none"),
+    ] {
+        let staging = stage();
+        let provider = Provider::start(Script::TextStop);
+        staging.write_manifest(
+            &provider.endpoint,
+            &Capsule {
+                settings,
+                limits: Some((8192, 65_536)),
+                ..Capsule::of(model)
+            },
+        );
+
+        let output = run_session(&staging);
+        let text = combined(&output);
+        let requests = provider.requests();
+
+        assert!(
+            output.status.success(),
+            "{model}: the session must succeed:\n{text}"
+        );
+        assert_no_trap(&text);
+        assert_eq!(requests.len(), 1, "{model}: one text turn:\n{text}");
+        assert_wire_shape(&requests, model, Some(sent));
+    }
+}
+
+/// (i) A value the model's `models:` entry does not declare is refused by murmur at launch with
+/// `E-RUN-070`, and no request reaches the router.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn an_undeclared_setting_is_refused_at_launch() {
+    for (model, setting, needle) in [
+        (
+            GPT,
+            "thinking: disabled",
+            "inference.thinking is 'disabled'",
+        ),
+        (QWEN, "effort: none", "inference.effort is 'none'"),
+    ] {
+        let staging = stage();
+        let provider = Provider::start(Script::TextStop);
+        staging.write_manifest(
+            &provider.endpoint,
+            &Capsule {
+                settings: &[setting],
+                limits: Some((8192, 65_536)),
+                ..Capsule::of(model)
+            },
+        );
+
+        let output = run_session(&staging);
+        let text = combined(&output);
+        eprintln!("--- mur run ---\n{text}");
+
+        assert!(!output.status.success(), "the session must fail:\n{text}");
+        let refusals: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error[E-RUN-070]"))
+            .collect();
+        assert_eq!(refusals.len(), 1, "one E-RUN-070 line:\n{text}");
+        assert!(refusals[0].contains(needle), "{}", refusals[0]);
+        assert_eq!(
+            provider.requests().len(),
+            0,
+            "no request reaches the router"
+        );
+    }
+}
+
+/// (j) `reasoning_effort` under `inference.driver.config` is refused by the driver naming
+/// `inference.effort`, before any request.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn reasoning_effort_in_the_driver_config_is_refused_naming_inference_effort() {
+    let staging = stage();
+    let provider = Provider::start(Script::TextStop);
+    staging.write_manifest(
+        &provider.endpoint,
+        &Capsule {
+            config: &["reasoning_effort: low"],
+            limits: Some((8192, 65_536)),
+            ..Capsule::of(QWEN)
+        },
+    );
+
+    let output = run_session(&staging);
+    let text = combined(&output);
+    eprintln!("--- mur run ---\n{text}");
+
+    assert!(!output.status.success(), "the session must fail:\n{text}");
+    assert_no_trap(&text);
+    assert!(
+        text.contains(
+            "driver: inference.driver.config key reasoning_effort is not read; set \
+             inference.effort in the capsule's murmur.yaml instead"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        0,
+        "no request reaches the router"
+    );
 }

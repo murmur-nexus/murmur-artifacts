@@ -1,7 +1,13 @@
 name: driver-vllm
-version: 0.2.0
+version: 0.3.0
 runtime: driver
-description: "Self-hosted vLLM server driver — any model the server serves, its id passed through unchanged, on chat completions with tool calls or plain completions, with surface, structured_outputs and temperature config keys"
+description: |
+  Self-hosted vLLM server driver for any model the server serves, its id passed through unchanged,
+  on chat completions with tool calls or plain completions. On the chat surface it sends
+  inference.effort as `reasoning_effort` and inference.thinking as `chat_template_kwargs`
+  `enable_thinking` and `thinking`, refusing an effort with thinking disabled, and either setting
+  on the completions surface, before any request; with both unset it sends neither.
+  inference.driver.config takes surface, structured_outputs and temperature.
 requires_files:
   - driver_vllm.wasm
 
@@ -21,3 +27,9 @@ auth:
 # No models: block. The operator chooses and serves the model, so the driver knows none of its
 # limits: a capsule sets inference.max_tokens (the output cap) and context.max_tokens (the
 # server's --max-model-len) itself.
+
+# The inference.effort and inference.thinking values this driver takes on any model it serves,
+# since it lists none under models:. README.md's "Effort and thinking" section cites each list.
+inference_settings:
+  effort: [minimal, low, medium, high, xhigh, max]
+  thinking: [enabled, disabled]

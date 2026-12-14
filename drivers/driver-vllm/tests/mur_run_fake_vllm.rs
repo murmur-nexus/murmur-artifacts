@@ -51,7 +51,8 @@ const CAPSULE_VERSION: &str = "0.1.0";
 /// header.
 const API_KEY: &str = "test-key";
 
-/// Body members the driver never sends.
+/// Body members the driver never sends while `inference.effort` and `inference.thinking` are
+/// unset.
 const FORBIDDEN: &[&str] = &[
     "prompt_cache_key",
     "max_completion_tokens",
@@ -201,6 +202,8 @@ struct Capsule<'a> {
     auth: Auth,
     /// `inference.driver.config` entries, `key: value` each.
     config: &'a [&'a str],
+    /// Further `inference:` entries, such as `effort: low`, `key: value` each.
+    inference: &'a [&'a str],
 }
 
 impl<'a> Capsule<'a> {
@@ -209,6 +212,7 @@ impl<'a> Capsule<'a> {
             model,
             auth: Auth::Keyless,
             config: &[],
+            inference: &[],
         }
     }
 }
@@ -230,8 +234,9 @@ impl Staging {
         self.project.path().join("murmur.yaml")
     }
 
-    /// The capsule manifest: `capsule.model` behind the endpoint, with content tracing on so the
-    /// session's request and response blobs are kept.
+    /// The capsule manifest: `capsule.model` behind the endpoint, granted `session-status` so the
+    /// runtime has a tool to offer, with content tracing on so the session's request and response
+    /// blobs are kept.
     fn write_manifest(&self, endpoint: &str, capsule: &Capsule) {
         let config = if capsule.config.is_empty() {
             " {}\n".to_string()
@@ -243,6 +248,11 @@ impl Staging {
                 .collect();
             format!("\n{entries}")
         };
+        let inference: String = capsule
+            .inference
+            .iter()
+            .map(|entry| format!("  {entry}\n"))
+            .collect();
         let auth = match capsule.auth {
             Auth::Keyless => "keyless: true".to_string(),
             Auth::ApiKey => format!("api_key: {API_KEY}"),
@@ -253,9 +263,10 @@ impl Staging {
                 "name: {CAPSULE_NAME}\nversion: {CAPSULE_VERSION}\nartifacts:\n\
                  \x20 - name: local/driver-vllm\n    version: {}\n    \
                  runtime: driver\n    gateway:\n      endpoint: {endpoint}\n      {auth}\n\
-                 inference:\n  transport: http\n  model: \"{}\"\n  max_tokens: {OUTPUT_CAP}\n  \
-                 driver:\n    artifact: local/driver-vllm\n    config:{config}\
-                 context:\n  max_tokens: {CONTEXT_WINDOW}\ntrace:\n  capture: content\n",
+                 inference:\n  transport: http\n  model: \"{}\"\n  max_tokens: {OUTPUT_CAP}\n\
+                 {inference}  driver:\n    artifact: local/driver-vllm\n    config:{config}\
+                 context:\n  max_tokens: {CONTEXT_WINDOW}\n\
+                 capabilities:\n  session_status:\n    read: true\ntrace:\n  capture: content\n",
                 self.version, capsule.model
             ),
         )
@@ -851,6 +862,74 @@ fn an_unknown_config_key_fails_the_task_before_any_request() {
         text.contains(
             "driver: unrecognised inference.driver.config key(s): extra_body. Accepted keys: \
              structured_outputs, surface, temperature"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        provider.requests().len(),
+        0,
+        "no request reaches the server"
+    );
+}
+
+/// (6) `inference.effort` and `inference.thinking` reach the chat body as `reasoning_effort` and
+/// both `chat_template_kwargs` names, as murmur sends them and the driver maps them.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn effort_and_thinking_reach_the_chat_body() {
+    let staging = stage();
+    let provider = Provider::start(Script::TextStop);
+    staging.write_manifest(
+        &provider.endpoint,
+        &Capsule {
+            inference: &["effort: low", "thinking: enabled"],
+            ..Capsule::keyless(MODEL)
+        },
+    );
+
+    let output = run_session(&staging, "say done");
+    let text = combined(&output);
+    let requests = provider.requests();
+
+    assert!(output.status.success(), "the session must succeed:\n{text}");
+    assert_no_trap(&text);
+    assert_eq!(requests.len(), 1, "one text turn:\n{text}");
+    let body = requests[0].json();
+    eprintln!("body: {body}");
+    assert_eq!(body["model"], json!(MODEL));
+    assert_eq!(body["reasoning_effort"], json!("low"), "{body}");
+    assert_eq!(
+        body["chat_template_kwargs"],
+        json!({"enable_thinking": true, "thinking": true}),
+        "{body}"
+    );
+}
+
+/// (7) `reasoning_effort` under `inference.driver.config` fails the task naming
+/// `inference.effort`, before any request reaches the server.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn reasoning_effort_in_config_fails_naming_inference_effort_before_any_request() {
+    let staging = stage();
+    let provider = Provider::start(Script::TextStop);
+    staging.write_manifest(
+        &provider.endpoint,
+        &Capsule {
+            config: &["reasoning_effort: low"],
+            ..Capsule::keyless(MODEL)
+        },
+    );
+
+    let output = run_session(&staging, "say done");
+    let text = combined(&output);
+    eprintln!("--- mur run ---\n{text}");
+
+    assert!(!output.status.success(), "the session must fail:\n{text}");
+    assert_no_trap(&text);
+    assert!(
+        text.contains(
+            "driver: inference.driver.config key reasoning_effort is not read; set \
+             inference.effort in the capsule's murmur.yaml instead"
         ),
         "{text}"
     );
