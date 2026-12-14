@@ -6,7 +6,7 @@ agent file that points the harness at the capsule's tool bridge, and the environ
 keep the operator's other agents' configuration out of the turn. A turn is interrupted with
 `SIGINT`.
 
-It exports `murmur:driver/process@0.6.0`, not `murmur:tool/run`. That export is how the runtime
+It exports `murmur:driver/process@0.7.0`, not `murmur:tool/run`. That export is how the runtime
 tells a process driver from an HTTP driver — both are `runtime: driver` artifacts, and the name
 decides nothing.
 
@@ -27,10 +27,16 @@ SuperGrok subscription `grok` is logged into rather than an API key.
 
 ## Which murmur this needs
 
-This artifact exports `murmur:driver/process@0.6.0`, which murmur serves from v0.11.0, and **the
-host accepts exactly one version of that interface and carries no fallback for another.** Running
-it needs `mur` 0.11.0 or later; a `mur` at another level refuses it at launch with
-`E-WIT-LEVEL-001`.
+This release exports `murmur:driver/process@0.7.0`, which murmur serves from its first release
+after v0.15.0 (murmur `main` at `a8e3f72f`), and **the host accepts exactly one version of that
+interface and carries no fallback for another.** An older `mur` refuses this release at launch
+with `E-WIT-LEVEL-001`, and a `mur` serving `@0.7.0` refuses `0.2.0` and earlier, which export
+`@0.6.0`, the same way.
+
+| murmur | Its process-driver interface | Driver release to pin |
+|---|---|---|
+| `v0.11.0` to `v0.15.0` | `murmur:driver/process@0.6.0` | `0.1.0`, `0.2.0` |
+| the first release after `v0.15.0` (`main` at `a8e3f72f`) | `murmur:driver/process@0.7.0` | `0.3.0` and later |
 
 ## The manifest an operator writes
 
@@ -38,11 +44,10 @@ it needs `mur` 0.11.0 or later; a `mur` at another level refuses it at launch wi
 inference:
   transport: process
   model: ""                      # optional; empty leaves the choice to grok
+  effort: high                   # optional; see "Effort and thinking" below
   system_prompt_file: ./instructions.md
   driver:
     artifact: murmur/driver-grok-build
-    config:                      # optional; see "Driver config" below
-      reasoning_effort: high
   # command: /usr/local/bin/grok   # optional; overrides the `grok` this driver names
 
 capabilities:
@@ -60,7 +65,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-grok-build
     runtime: driver
-    version: "0.2.0"
+    version: "0.3.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables
@@ -87,25 +92,96 @@ turn still runs, with no capsule tool.
 
 ## Driver config
 
-`inference.driver.config` is optional. murmur hands it to the driver as JSON, and the driver reads
-it once per turn, before it plans anything.
-
-| Key | Type | Default | What it does |
-|---|---|---|---|
-| `reasoning_effort` | string | absent: the model's default | Starts `grok` with `--reasoning-effort <level>`. One of Grok's canonical levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. A model accepts only the levels its menu advertises |
-
-No config, `{}` or a whitespace-only value leaves every key at its default. Anything else the
-driver cannot read refuses the turn, with a message naming the problem:
+`inference.driver.config` is optional, and the driver accepts no key in it. murmur hands it to
+the driver as JSON, and the driver reads it once per turn, before it plans anything. No config,
+`{}` or a whitespace-only value is accepted. Anything else refuses the turn, with a message
+naming the problem:
 
 | Config | Refusal |
 |---|---|
 | not JSON | `driver: inference.driver.config is not valid JSON: <error>` |
 | JSON that is not an object | `driver: inference.driver.config must be a JSON object` |
-| a key not in the table | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_effort` |
-| a `reasoning_effort` that is not exactly a canonical level, such as `"deep"`, `"high "`, `"HIGH"`, `3` or `null` | `driver: inference.driver.config 'reasoning_effort' must be one of none, minimal, low, medium, high, xhigh, max, got <value as JSON>` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking`, without `reasoning_effort` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| any other key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: none` |
 
-`grok` also takes per-model menu ids such as `deep`. They mean nothing across models, so the
-driver refuses them.
+Effort is set by `inference.effort`: see [Effort and thinking](#effort-and-thinking).
+
+## Effort and thinking
+
+`inference.effort` in the capsule's `murmur.yaml` starts `grok` with `--reasoning-effort <E>`,
+the word unchanged. Effort is never read from `inference.driver.config`. What `grok` does with
+each value was measured against `grok` 1.0.77, its built-in model menu and a loopback mock,
+recorded in [`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md).
+
+| Model | `inference.effort` | `inference.thinking` |
+|---|---|---|
+| `grok-4.6` | `low`, `medium`, `high`, `xhigh` | none |
+| any other model, and no model | `low`, `medium`, `high` | none |
+
+`murmur.yaml` declares the same table: the last row is `inference_settings:`, the first a
+`models:` entry. The entry also carries `max_output_tokens` and `context_window`, copied from
+`driver-xai`, because `mur` requires them of every `models:` entry; under `transport: process`
+`mur` does not use them. `serves_only_listed_models: false` says the driver plans any model id.
+
+| Value | Declared | Why |
+|---|---|---|
+| `low`, `medium`, `high` | everywhere | each reaches `reasoning.effort` on `grok-4.6` and `grok-4.5` |
+| `xhigh` | on `grok-4.6` only | `grok` refuses it on `grok-4.5`. With no `-m` `grok` runs `grok-4.6`, but an operator's `GROK_DEFAULT_MODEL` can make that `grok-4.5`, so it is not declared there |
+| `none`, `minimal`, `max` | no | `grok` refuses each before any request with its built-in menu |
+| `inference.thinking` | no value | `grok` has no flag or variable that turns thinking on or off |
+
+The driver sets no variable for effort: its `env-set` is the same eighteen switches with or
+without it, and with no `inference.effort` the argv is the same as 0.2.0's with no
+`reasoning_effort`. Each turn also makes a session-title request on `grok-4.6`, which never
+carries effort.
+
+What else can set effort, and what the flag does against it:
+
+| Setting outside the driver | What happens to `--reasoning-effort` |
+|---|---|
+| `GROK_CONFIG` | nothing: the flag outranks its `default_reasoning_effort`, and its `[model."<id>"]` keys change nothing |
+| `GROK_CONFIG_PATH` naming a file with `default_reasoning_effort` | nothing: with `low` in the file and `--reasoning-effort high`, the request carried `high` ([capture](../harness-settings/captures/grok-1.0.77/config-path-low-flag-high-g46.json)). So the driver does not set `GROK_CONFIG_PATH` |
+| `~/.grok/config.toml` `[models] default_reasoning_effort`, `[model."<id>"] reasoning_effort` | nothing: the flag outranks both |
+| `~/.grok/config.toml` `[model."<id>"] reasoning_efforts` | replaces the menu: a declared value outside it is refused, exit 1 |
+| `~/.grok/config.toml` `[model."<id>"] supports_reasoning_effort = false` | the flag is ignored, exit 0, and the turn ends with a normal result and no effort sent |
+| `~/.grok/config.toml` `[model.<id>]` defining a custom model with no `reasoning_efforts` | the same: under `mur`, `model: mock` with `effort: low` ended `status: ok` with no `effort` in the turn request |
+| an endpoint serving its own `/v1/models` rows | replaces the menu, or ignores the flag for a row with no `reasoning_efforts` |
+
+The capsule mounts the operator's `~/.grok` read-write, because the login store lives there, so
+the driver cannot keep that file out. Two of its keys change what `inference.effort` does:
+
+- **A menu that refuses a declared value fails the turn and says so.** `grok` exits 1 before any
+  request. With this driver's `--output-format streaming-messages-json` it prints a failing
+  `result` line whose `errors` hold `--effort/--reasoning-effort: unknown effort level '<E>'; use
+  one of: …`, and the same words after `Error: ` on stderr. When `launch` planned an effort,
+  `parse` reports that `result` as
+  `grok refused inference.effort <E> on <model>: its model menu, from the endpoint's /v1/models or the operator's ~/.grok/config.toml, does not list it: <grok's line>`,
+  and `classify-exit` reports a run that ended with the stderr line and no `result` the same way.
+  Measured under `mur` with a `config.toml` menu of `none` and `high` for `grok-4.6` and
+  `effort: low`: the turn failed with `E-RUN-033` and no request reached the mock.
+- **`supports_reasoning_effort = false`, or a custom model with no menu, cannot be seen by the driver.** `grok` prints
+  `warning: <model> has no effort levels; ignoring --effort/--reasoning-effort <E>` on stderr
+  only, never on stdout, then runs the turn without effort and ends it with a normal `result`.
+  Measured by hand with the driver's argv, `--reasoning-effort low` and `-m grok-4.6`: exit 0,
+  stdout's nine lines with no word `effort` in them, a successful `result`, and no `effort` in
+  any request. The runtime calls `classify-exit` only for a run with no terminal event, so the
+  turn is reported as succeeded. **An operator who sets `inference.effort` must not set
+  `supports_reasoning_effort = false` for that model in `~/.grok/config.toml`, nor run it on a
+  custom `[model.<id>]` without a `reasoning_efforts` list holding the value**; the same holds for
+  an endpoint whose `/v1/models` row for the model has no `reasoning_efforts`.
+
+`mur` refuses a value the declaration does not hold at launch, with `E-RUN-070`, before `grok`
+starts. The driver refuses one too, after the driver config and before the bridge names are
+checked:
+
+| Request | Refusal |
+|---|---|
+| `thinking` that is not exactly `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| an effort the model's row does not list | `driver: effort <E> is not available on <model>; driver-grok-build takes effort <list> there` |
+| `thinking: enabled` or `disabled` | `driver: thinking: <T> is not available on <model>, which takes no thinking setting; remove inference.thinking` |
+
+`<model>` is the trimmed model id, or `the harness's default model` when the manifest names none.
 
 ## Login check and harness needs
 
@@ -179,7 +255,7 @@ grok --prompt-file {files_dir}/task.md
      --no-auto-update
      --disable-web-search
      --no-subagents
-     [--reasoning-effort <level>]
+     [--reasoning-effort <effort>]
      [-m <model>]
      -s <session id> | -r <session id>
 ```
@@ -197,7 +273,7 @@ Each flag and each value is one argv entry.
 | `--no-auto-update` | No update check for the turn. grok 1.0.77 accepts it, although `grok --help` does not list it |
 | `--disable-web-search` | No web search or fetch tool |
 | `--no-subagents` | No subagents, so no background work holds the closing line |
-| `--reasoning-effort <level>` | Only when [configured](#driver-config) |
+| `--reasoning-effort <effort>` | Only when the manifest sets `inference.effort`, carrying it unchanged. See [Effort and thinking](#effort-and-thinking) |
 | `-m <model>` | Only for a non-blank `inference.model`, trimmed |
 | `-s <id>` / `-r <id>` | Starts a session with the runtime's id, or resumes it. `-s` with an id already in use fails, so the runtime's new id is always fresh |
 
@@ -441,6 +517,7 @@ answers `turn-failed`:
 |---|---|
 | interrupted and no terminal event | `canceled`, `grok was interrupted before it reported a result`, whatever the exit code |
 | exit code `0` and no terminal event | `harness-error`, `grok exited without a result` |
+| `launch` planned an effort, no terminal event, and a stderr line containing `--effort/--reasoning-effort: unknown effort level` | `harness-error`, `grok refused inference.effort <E> on <model>: its model menu, from the endpoint's /v1/models or the operator's ~/.grok/config.toml, does not list it: <that line>` |
 | anything else | `harness-error`, `grok exited with code <n>` / `grok was killed by signal <n>` / `grok exited without a status`, with a non-empty stderr tail appended after `": "` |
 
 `grok` normally reaches none of these: it closes a turn stopped by `SIGINT` with its own
@@ -456,7 +533,8 @@ answers `turn-failed`:
 | Token in a private file | Same, in the agent file |
 | Session new and resume with the runtime's id | Same (`-s`, `-r`) |
 | Stdin control interrupt | `SIGINT`, which still produces a closing `result` |
-| Driver config, strict refusals by name | Same rules; the only key is `reasoning_effort` |
+| Driver config, strict refusals by name | Same rules; no key is accepted |
+| `inference.effort` and `inference.thinking`, declared per model | `inference.effort` only, declared per model; no thinking switch |
 | Login check that never echoes | `grok models`, first line only |
 | Harness needs | `~/.grok` read-write; `api.x.ai`, `auth.x.ai` until the live run confirms them |
 | Text and thinking deltas | Same |
@@ -531,7 +609,7 @@ stderr and its exit code. They are described in [`tests/fixtures/README.md`](tes
 | Recordings | grok | Auth | Launched with |
 |---|---|---|---|
 | `01` to `11` | 1.0.77, against a mock Responses endpoint and a mock bridge `murmur_bridge`; byte-identical copies | API key | the exact argv was not kept |
-| `12-bridge-image-result` | 1.0.77, with exactly the argv, switches and files `launch` plans, against the mock and a bridge `murmur` whose tool answers with a text item then an MCP `image` item | API key | bridge `murmur`, `reasoning_effort: low`, a system prompt starting with `- `, a new session |
+| `12-bridge-image-result` | 1.0.77, with exactly the argv, switches and files `launch` plans, against the mock and a bridge `murmur` whose tool answers with a text item then an MCP `image` item | API key | bridge `murmur`, `reasoning_effort: low` (0.2.0's config key; `inference.effort: low` now), a system prompt starting with `- `, a new session |
 
 | grok | Evidence |
 |---|---|

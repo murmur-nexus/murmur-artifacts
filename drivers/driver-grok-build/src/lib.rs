@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use murmur_driver_settings::{check, refuse_unread_keys, Settings, HARNESS_DEFAULT_MODEL};
+pub use murmur_driver_settings::{Declared, Thinking};
 use serde_json::Value;
 
 // ── What this driver drives ───────────────────────────────────────────────────
@@ -315,6 +317,12 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub model: Option<String>,
+    /// The manifest's `inference.effort`, the provider's own word, unchanged; `None` when the
+    /// manifest sets none.
+    pub effort: Option<String>,
+    /// The manifest's `inference.thinking`: `enabled` or `disabled`; `None` when the manifest
+    /// sets none.
+    pub thinking: Option<String>,
     pub system_prompt: String,
     pub config: Option<String>,
     pub bridge: Option<Bridge>,
@@ -752,74 +760,22 @@ pub fn read_login(output: &LoginOutput) -> LoginState {
 // Every key here is read. A key that is not is a refused launch, before the harness is spawned —
 // a declared setting that is parsed and ignored is a defect, not a convenience.
 
-/// The key that sets `grok`'s reasoning effort.
-const REASONING_EFFORT_KEY: &str = "reasoning_effort";
-
-/// Every key `inference.driver.config` accepts on this driver, sorted so the error message
-/// listing them is stable.
-const ACCEPTED_CONFIG_KEYS: &[&str] = &[REASONING_EFFORT_KEY];
-
-/// `grok`'s canonical reasoning-effort levels, lowest first. A model accepts only the levels its
-/// menu advertises; `grok` also takes per-model menu ids, which this driver refuses because they
-/// mean nothing across models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl ReasoningEffort {
-    /// Every level, in the order the refusal lists them.
-    const ALL: [ReasoningEffort; 7] = [
-        ReasoningEffort::None,
-        ReasoningEffort::Minimal,
-        ReasoningEffort::Low,
-        ReasoningEffort::Medium,
-        ReasoningEffort::High,
-        ReasoningEffort::Xhigh,
-        ReasoningEffort::Max,
-    ];
-
-    /// The level as `--reasoning-effort` spells it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ReasoningEffort::None => "none",
-            ReasoningEffort::Minimal => "minimal",
-            ReasoningEffort::Low => "low",
-            ReasoningEffort::Medium => "medium",
-            ReasoningEffort::High => "high",
-            ReasoningEffort::Xhigh => "xhigh",
-            ReasoningEffort::Max => "max",
-        }
-    }
-}
-
-/// The dials read from `inference.driver.config`. An unconfigured capsule gets
-/// [`DriverConfig::default`]: every dial left to `grok`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DriverConfig {
-    /// `reasoning_effort` — passed as `--reasoning-effort <level>`; absent leaves the model's
-    /// default.
-    pub reasoning_effort: Option<ReasoningEffort>,
-}
+/// Every key `inference.driver.config` accepts on this driver: none. An absent, blank or `{}`
+/// config is still accepted.
+const ACCEPTED_CONFIG_KEYS: &[&str] = &[];
 
 /// Reads `inference.driver.config`, which murmur hands a process driver as compact JSON in
-/// `launch-request.config`, into the dial set.
+/// `launch-request.config`.
 ///
-/// An absent config, `{}` and a whitespace-only value all yield [`DriverConfig::default`].
-/// Anything else that is not an object of accepted keys with accepted values is refused with a
-/// message naming the problem.
-pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String> {
+/// The driver accepts no key: an absent config, `{}` and a whitespace-only value are all taken.
+/// Anything else is refused with a message naming the problem: a key that moved to the manifest
+/// names the field that sets it now.
+pub fn check_driver_config(config: Option<&str>) -> Result<(), String> {
     let Some(raw) = config else {
-        return Ok(DriverConfig::default());
+        return Ok(());
     };
     if raw.trim().is_empty() {
-        return Ok(DriverConfig::default());
+        return Ok(());
     }
     let parsed: Value = serde_json::from_str(raw)
         .map_err(|err| format!("driver: inference.driver.config is not valid JSON: {err}"))?;
@@ -827,51 +783,55 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
         return Err("driver: inference.driver.config must be a JSON object".to_string());
     };
 
-    let mut unrecognised = config
-        .keys()
-        .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !unrecognised.is_empty() {
-        // Sorted, so the offending keys come out in a stable order and one manifest fix clears
-        // every one of them.
-        unrecognised.sort();
-        return Err(format!(
-            "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
-            unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
-        ));
-    }
-
-    Ok(DriverConfig {
-        reasoning_effort: parse_reasoning_effort(config.get(REASONING_EFFORT_KEY))?,
-    })
+    refuse_unread_keys(config, ACCEPTED_CONFIG_KEYS)
 }
 
-/// Only a JSON string spelling one canonical level exactly is accepted: `"high "`, `"HIGH"`,
-/// `3` and `null` are refused rather than coerced.
-fn parse_reasoning_effort(value: Option<&Value>) -> Result<Option<ReasoningEffort>, String> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    value
-        .as_str()
-        .and_then(|level| {
-            ReasoningEffort::ALL
-                .into_iter()
-                .find(|effort| effort.as_str() == level)
-        })
-        .map(Some)
-        .ok_or_else(|| {
-            let levels: Vec<&str> = ReasoningEffort::ALL
-                .iter()
-                .map(|effort| effort.as_str())
-                .collect();
-            format!(
-                "driver: inference.driver.config '{REASONING_EFFORT_KEY}' must be one of {}, got {value}",
-                levels.join(", ")
-            )
-        })
+// ── `inference.effort` and `inference.thinking` ──────────────────────────────
+//
+// What `grok` 1.0.77 does with each value, per model, with its built-in model menu, is measured
+// in `drivers/HARNESS_SETTINGS.md`. The tables below declare exactly the values it sends as
+// written; `murmur.yaml`'s `inference_settings:` and `models:` say the same, and a unit test
+// holds the two equal. A value outside them is refused, never dropped or translated.
+
+/// The artifact name a refusal names as the driver that does not take a value.
+const DRIVER_NAME: &str = "driver-grok-build";
+
+/// The models whose row differs from [`HARNESS_DEFAULT_SETTINGS`]. `grok-4.6` also takes
+/// `xhigh`, which `grok` refuses on `grok-4.5`.
+const MODEL_SETTINGS: &[(&str, Declared)] = &[(
+    "grok-4.6",
+    Declared {
+        effort: &["low", "medium", "high", "xhigh"],
+        thinking: &[],
+    },
+)];
+
+/// What every other model takes, and a request with no model: `low`, `medium` and `high`, which
+/// `grok` sends on every built-in model. `none`, `minimal` and `max` are left out: `grok` refuses
+/// each before any request with its built-in menu. With no `-m`, `grok` runs `grok-4.6`, but an
+/// operator's `GROK_DEFAULT_MODEL` can make that `grok-4.5`, so `xhigh` is not declared there.
+const HARNESS_DEFAULT_SETTINGS: Declared = Declared {
+    effort: &["low", "medium", "high"],
+    thinking: &[],
+};
+
+/// The row for `model`: the [`MODEL_SETTINGS`] entry whose id equals the trimmed model exactly,
+/// else [`HARNESS_DEFAULT_SETTINGS`], which a blank or absent model also gets.
+pub fn declared_for(model: Option<&str>) -> Declared {
+    model_arg(model)
+        .and_then(|model| MODEL_SETTINGS.iter().find(|(id, _)| *id == model))
+        .map_or(HARNESS_DEFAULT_SETTINGS, |(_, declared)| *declared)
+}
+
+/// Holds the request's `effort` and `thinking` to [`declared_for`] its model.
+fn check_settings(request: &LaunchRequest) -> Result<Settings, String> {
+    check(
+        DRIVER_NAME,
+        model_arg(request.model.as_deref()),
+        declared_for(request.model.as_deref()),
+        request.effort.as_deref(),
+        request.thinking.as_deref(),
+    )
 }
 
 // ── launch ───────────────────────────────────────────────────────────────────
@@ -886,17 +846,19 @@ pub struct Launched {
 
 /// Plans one turn.
 ///
-/// `inference.driver.config` is read first, then the bridge's names are held to the rule `grok`
-/// admits MCP tools by. Either refusal is this function's `Err`, and its message is what the
+/// `inference.driver.config` is read first, then the request's `effort` and `thinking` are held
+/// to what the driver declares for its model, then the bridge's names are held to the rule
+/// `grok` admits MCP tools by. Any refusal is this function's `Err`, and its message is what the
 /// runtime reports. Every other request is plannable.
 pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
-    let config = parse_driver_config(request.config.as_deref())?;
+    check_driver_config(request.config.as_deref())?;
+    let settings = check_settings(&request)?;
     if let Some(bridge) = request.bridge.as_ref() {
         check_bridge_names(bridge)?;
     }
 
     let plan = LaunchPlan {
-        args: build_args(&request, &config),
+        args: build_args(&request, settings),
         env_set: ENV_SWITCHES
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -919,7 +881,11 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     };
     Ok(Launched {
         plan,
-        context: parse_context_for(request.bridge.as_ref()),
+        context: ParseContext {
+            effort: settings.effort.map(str::to_string),
+            model: model_arg(request.model.as_deref()).map(str::to_string),
+            ..parse_context_for(request.bridge.as_ref())
+        },
     })
 }
 
@@ -986,7 +952,9 @@ fn check_bridge_names(bridge: &Bridge) -> Result<(), String> {
 }
 
 /// The full argument list after `grok`, one argv entry per flag and per value.
-fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
+///
+/// The request's effort goes as `--reasoning-effort <E>` after `--no-subagents` and before `-m`.
+fn build_args(request: &LaunchRequest, settings: Settings) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--prompt-file".to_string(),
         format!("{FILES_DIR_TOKEN}/{TASK_FILE_NAME}"),
@@ -1012,9 +980,9 @@ fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
             .map(|flag| flag.to_string()),
     );
 
-    if let Some(effort) = config.reasoning_effort {
+    if let Some(effort) = settings.effort {
         args.push("--reasoning-effort".to_string());
-        args.push(effort.as_str().to_string());
+        args.push(effort.to_string());
     }
 
     if let Some(model) = model_arg(request.model.as_deref()) {
@@ -1116,18 +1084,28 @@ pub struct ParseContext {
     /// The prefix `launch` gave the capsule's tools, `<server>__`, stripped off a `use_tool`
     /// call's `tool_name` again here. With `None`, no call is a capsule call.
     pub tool_prefix: Option<String>,
+    /// The `--reasoning-effort` value `launch` planned, `None` when it passed none. A run that
+    /// ends without a result is read against it by [`classify_exit`].
+    pub effort: Option<String>,
+    /// The `-m` value `launch` planned, `None` when it left the model to `grok`.
+    pub model: Option<String>,
 }
 
 impl ParseContext {
-    /// A run launched with no bridge.
+    /// A run launched with no bridge, no effort and no model.
     pub const fn none() -> Self {
-        Self { tool_prefix: None }
+        Self {
+            tool_prefix: None,
+            effort: None,
+            model: None,
+        }
     }
 
     /// A run whose capsule tools are named with `prefix`.
     pub fn with_prefix(prefix: &str) -> Self {
         Self {
             tool_prefix: Some(prefix.to_string()),
+            ..Self::none()
         }
     }
 
@@ -1201,7 +1179,7 @@ pub fn parse_line(line: &str, context: &ParseContext, state: &mut ParseState) ->
         Some(RESULT_LINE) => token_usage(&value)
             .map(|turn| Event::Usage(state.spent.add_turn(&turn)))
             .into_iter()
-            .chain([result_event(&value)])
+            .chain([result_event(&value, context)])
             .collect(),
         _ => vec![note_for(line)],
     }
@@ -1706,9 +1684,20 @@ fn base64_decoded_len(data: &str) -> Option<u64> {
 
 /// Reads a `result` line, the one line that ends a turn. Only `is_error: false` ends it; a line
 /// with no readable `is_error` fails closed.
-fn result_event(value: &Value) -> Event {
+///
+/// A failing line whose `errors` hold `grok`'s refusal of the planned effort is reported as
+/// [`effort_refused`] words it, naming `inference.effort`: with `--output-format
+/// streaming-messages-json`, `grok` prints that refusal as a failing `result` before any request,
+/// as well as on stderr.
+fn result_event(value: &Value, context: &ParseContext) -> Event {
     if value.get("is_error").and_then(Value::as_bool) == Some(false) {
         return Event::TurnEnd(text_at(value, "result"));
+    }
+    if let Some(message) = errors_of(value)
+        .into_iter()
+        .find_map(|error| effort_refused(context, error))
+    {
+        return failed(FailureKind::HarnessError, message);
     }
     Event::TurnFailed(TurnFailure {
         kind: failure_kind(value),
@@ -1808,11 +1797,34 @@ fn scalar_text(value: Option<&Value>) -> Option<String> {
 
 // ── classify-exit ────────────────────────────────────────────────────────────
 
-/// Classifies a run whose output ended without a terminal event.
+/// What `grok` prints on stderr, before any request, when its model menu does not list the
+/// `--reasoning-effort` value: `Error: --effort/--reasoning-effort: unknown effort level '<v>';
+/// use one of: …`.
+const EFFORT_REFUSAL: &str = "--effort/--reasoning-effort: unknown effort level";
+
+/// The failure message for `grok`'s refusal of the effort `launch` planned, when `line` is that
+/// refusal and an effort was planned; `None` otherwise. The value is declared, so the menu that
+/// refused it is the endpoint's `/v1/models` or the operator's `~/.grok/config.toml`, which
+/// replace `grok`'s built-in one.
+fn effort_refused(context: &ParseContext, line: &str) -> Option<String> {
+    let effort = context.effort.as_deref()?;
+    if !line.contains(EFFORT_REFUSAL) {
+        return None;
+    }
+    let on = context.model.as_deref().unwrap_or(HARNESS_DEFAULT_MODEL);
+    Some(format!(
+        "{BINARY} refused inference.effort {effort} on {on}: its model menu, from the endpoint's /v1/models or the operator's ~/.grok/config.toml, does not list it: {}",
+        line.trim()
+    ))
+}
+
+/// Classifies a run whose output ended without a terminal event, read against the context the
+/// run was launched with.
 ///
 /// It only ever answers `turn-failed`. A run that reaches here printed no `result` line, and a
-/// turn whose result nobody read is not one that succeeded.
-pub fn classify_exit(exit: ExitStatus) -> Event {
+/// turn whose result nobody read is not one that succeeded. When `launch` planned an effort and
+/// a stderr line is `grok`'s refusal of it, the failure is [`effort_refused`]'s.
+pub fn classify_exit(exit: ExitStatus, context: &ParseContext) -> Event {
     // Before the exit code is read at all, which is the rule the interface holds every driver
     // to: a code cannot tell a canceled turn from a finished one.
     if exit.interrupted && !exit.saw_terminal {
@@ -1820,6 +1832,15 @@ pub fn classify_exit(exit: ExitStatus) -> Event {
             FailureKind::Canceled,
             format!("{BINARY} was interrupted before it reported a result"),
         );
+    }
+    if !exit.saw_terminal {
+        if let Some(message) = exit
+            .stderr_tail
+            .lines()
+            .find_map(|line| effort_refused(context, line))
+        {
+            return failed(FailureKind::HarnessError, message);
+        }
     }
     if exit.code == Some(0) && !exit.saw_terminal {
         return failed(
@@ -1914,7 +1935,8 @@ mod wasm_driver {
         }
 
         fn classify_exit(exit: ExitStatus) -> Event {
-            from_event(super::classify_exit(to_exit(exit)))
+            PARSE_CONTEXT
+                .with(|context| from_event(super::classify_exit(to_exit(exit), &context.borrow())))
         }
 
         fn read_login(output: LoginOutput) -> LoginState {
@@ -1969,6 +1991,8 @@ mod wasm_driver {
     fn to_request(request: LaunchRequest) -> super::LaunchRequest {
         super::LaunchRequest {
             model: request.model,
+            effort: request.effort,
+            thinking: request.thinking,
             system_prompt: request.system_prompt,
             config: request.config,
             bridge: request.bridge.map(to_bridge),
@@ -2110,6 +2134,8 @@ mod tests {
     fn request() -> LaunchRequest {
         LaunchRequest {
             model: None,
+            effort: None,
+            thinking: None,
             system_prompt: SYSTEM_PROMPT.to_string(),
             config: None,
             bridge: None,
@@ -2264,69 +2290,23 @@ mod tests {
     // ── driver config ─────────────────────────────────────────────────────────
 
     #[test]
-    fn no_config_an_empty_object_or_whitespace_leaves_the_effort_to_grok() {
+    fn no_config_an_empty_object_or_whitespace_is_accepted() {
         for config in [None, Some("{}"), Some("  \n "), Some("")] {
-            assert_eq!(
-                parse_driver_config(config),
-                Ok(DriverConfig::default()),
-                "{config:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_canonical_effort_level_is_read() {
-        for (level, effort) in [
-            ("none", ReasoningEffort::None),
-            ("minimal", ReasoningEffort::Minimal),
-            ("low", ReasoningEffort::Low),
-            ("medium", ReasoningEffort::Medium),
-            ("high", ReasoningEffort::High),
-            ("xhigh", ReasoningEffort::Xhigh),
-            ("max", ReasoningEffort::Max),
-        ] {
-            let config = json!({ "reasoning_effort": level }).to_string();
-            assert_eq!(
-                parse_driver_config(Some(&config)),
-                Ok(DriverConfig {
-                    reasoning_effort: Some(effort)
-                })
-            );
-            assert_eq!(effort.as_str(), level);
-        }
-    }
-
-    #[test]
-    fn an_effort_that_is_not_exactly_a_canonical_level_is_refused_naming_the_value() {
-        for (value, shown) in [
-            (json!("high "), "\"high \""),
-            (json!("HIGH"), "\"HIGH\""),
-            (json!("deep"), "\"deep\""),
-            (json!(3), "3"),
-            (json!(null), "null"),
-            (json!(["low"]), "[\"low\"]"),
-        ] {
-            let config = json!({ "reasoning_effort": value }).to_string();
-            assert_eq!(
-                parse_driver_config(Some(&config)),
-                Err(format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be one of none, minimal, low, medium, high, xhigh, max, got {shown}"
-                ))
-            );
+            assert_eq!(check_driver_config(config), Ok(()), "{config:?}");
         }
     }
 
     #[test]
     fn an_unrecognised_key_is_refused_sorted_with_the_accepted_keys() {
         assert_eq!(
-            parse_driver_config(Some(r#"{"zeta":1,"alpha":2,"reasoning_effort":"low"}"#)),
-            Err("driver: unrecognised inference.driver.config key(s): alpha, zeta. Accepted keys: reasoning_effort".to_string())
+            check_driver_config(Some(r#"{"zeta":1,"alpha":2}"#)),
+            Err("driver: unrecognised inference.driver.config key(s): alpha, zeta. Accepted keys: none".to_string())
         );
     }
 
     #[test]
     fn a_config_that_is_not_a_json_object_is_refused() {
-        let Err(not_json) = parse_driver_config(Some("{reasoning_effort")) else {
+        let Err(not_json) = check_driver_config(Some("{reasoning_effort")) else {
             panic!("not JSON is refused");
         };
         assert!(
@@ -2335,7 +2315,7 @@ mod tests {
         );
         for config in ["[]", "\"low\"", "3", "null"] {
             assert_eq!(
-                parse_driver_config(Some(config)),
+                check_driver_config(Some(config)),
                 Err("driver: inference.driver.config must be a JSON object".to_string()),
                 "{config}"
             );
@@ -2354,7 +2334,10 @@ mod tests {
         });
         assert_eq!(
             refused,
-            Err("driver: unrecognised inference.driver.config key(s): effort. Accepted keys: reasoning_effort".to_string())
+            Err(
+                "driver: unrecognised inference.driver.config key(s): effort. Accepted keys: none"
+                    .to_string()
+            )
         );
     }
 
@@ -2467,7 +2450,7 @@ mod tests {
     fn a_resumed_turn_with_a_model_and_an_effort_has_exactly_this_argv() {
         let args = args_of(LaunchRequest {
             model: Some("  grok-4.6 ".to_string()),
-            config: Some(r#"{"reasoning_effort":"high"}"#.to_string()),
+            effort: Some("high".to_string()),
             session: Session {
                 id: SESSION_ID.to_string(),
                 mode: SessionMode::Resume,
@@ -4104,7 +4087,7 @@ mod tests {
     }
 
     fn classified(exit: ExitStatus) -> TurnFailure {
-        match classify_exit(exit) {
+        match classify_exit(exit, &ParseContext::none()) {
             Event::TurnFailed(failure) => failure,
             other => panic!("classify-exit answered {other:?}"),
         }
@@ -4185,15 +4168,367 @@ mod tests {
         for interrupted in [false, true] {
             for saw_terminal in [false, true] {
                 for code in [None, Some(0), Some(1), Some(130)] {
-                    let event = classify_exit(ExitStatus {
-                        code,
-                        interrupted,
-                        saw_terminal,
-                        ..exit()
-                    });
+                    let event = classify_exit(
+                        ExitStatus {
+                            code,
+                            interrupted,
+                            saw_terminal,
+                            ..exit()
+                        },
+                        &ParseContext::none(),
+                    );
                     assert!(matches!(event, Event::TurnFailed(_)), "{event:?}");
                 }
             }
         }
+    }
+
+    // ── inference.effort and inference.thinking ──────────────────────────────
+
+    fn with_settings(
+        model: Option<&str>,
+        effort: Option<&str>,
+        thinking: Option<&str>,
+    ) -> LaunchRequest {
+        LaunchRequest {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            thinking: thinking.map(str::to_string),
+            ..request()
+        }
+    }
+
+    fn refusal_of(request: LaunchRequest) -> String {
+        launch(request).expect_err("launch must refuse the request")
+    }
+
+    /// The argv 0.2.0 planned for `request()` with `model` and no effort, written out literally,
+    /// with `effort` spliced in where `--reasoning-effort` goes.
+    fn expected_args(model: Option<&str>, effort: Option<&str>) -> Vec<String> {
+        let mut args = strs(&[
+            "--prompt-file",
+            "{files_dir}/task.md",
+            "--output-format",
+            "streaming-messages-json",
+            "--include-partial-messages",
+            "--agent",
+            "{files_dir}/capsule-agent.md",
+            "--system-prompt-override=You are the capsule under test.",
+            "--no-auto-update",
+            "--disable-web-search",
+            "--no-subagents",
+        ]);
+        if let Some(effort) = effort {
+            args.extend(strs(&["--reasoning-effort", effort]));
+        }
+        if let Some(model) = model {
+            args.extend(strs(&["-m", model]));
+        }
+        args.extend(strs(&["-s", SESSION_ID]));
+        args
+    }
+
+    fn env_switches() -> Vec<(String, String)> {
+        ENV_SWITCHES
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn neither_setting_plans_exactly_what_0_2_0_planned() {
+        for model in [None, Some("grok-4.6")] {
+            let plan = plan_of(with_settings(model, None, None));
+            assert_eq!(plan.args, expected_args(model, None), "{model:?}");
+            assert_eq!(plan.env_set, env_switches());
+            assert_eq!(plan.env_set.len(), 18);
+            assert_eq!(
+                plan.files
+                    .iter()
+                    .map(|file| file.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["task.md", "capsule-agent.md"]
+            );
+            assert_eq!(plan.stdin, None);
+        }
+    }
+
+    #[test]
+    fn each_declared_effort_is_one_flag_before_the_model() {
+        for effort in ["low", "medium", "high"] {
+            let plan = plan_of(with_settings(None, Some(effort), None));
+            assert_eq!(plan.args, expected_args(None, Some(effort)), "{effort}");
+            assert_eq!(plan.env_set, env_switches(), "{effort}");
+        }
+        for effort in ["low", "medium", "high", "xhigh"] {
+            let plan = plan_of(with_settings(Some("grok-4.6"), Some(effort), None));
+            assert_eq!(
+                plan.args,
+                expected_args(Some("grok-4.6"), Some(effort)),
+                "{effort}"
+            );
+            assert_eq!(plan.env_set, env_switches(), "{effort}");
+        }
+    }
+
+    #[test]
+    fn an_effort_grok_refuses_on_the_model_is_refused_with_its_list() {
+        for (model, effort, on) in [
+            (Some("grok-4.5"), "xhigh", "grok-4.5"),
+            (None, "xhigh", "the harness's default model"),
+            (None, "none", "the harness's default model"),
+            (None, "minimal", "the harness's default model"),
+            (None, "max", "the harness's default model"),
+            (Some("grok-mock-1"), "max", "grok-mock-1"),
+        ] {
+            assert_eq!(
+                refusal_of(with_settings(model, Some(effort), None)),
+                format!(
+                    "driver: effort {effort} is not available on {on}; driver-grok-build takes effort low, medium, high there"
+                )
+            );
+        }
+        for effort in ["none", "max"] {
+            assert_eq!(
+                refusal_of(with_settings(Some("grok-4.6"), Some(effort), None)),
+                format!(
+                    "driver: effort {effort} is not available on grok-4.6; driver-grok-build takes effort low, medium, high, xhigh there"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_is_refused_on_every_model() {
+        for model in [None, Some("grok-4.6")] {
+            let on = model.unwrap_or("the harness's default model");
+            assert_eq!(
+                refusal_of(with_settings(model, None, Some("enabled"))),
+                format!(
+                    "driver: thinking: enabled is not available on {on}, which takes no thinking setting; remove inference.thinking"
+                )
+            );
+        }
+        assert_eq!(
+            refusal_of(with_settings(None, None, Some("off"))),
+            "driver: thinking must be enabled or disabled, got \"off\""
+        );
+    }
+
+    #[test]
+    fn a_moved_config_key_is_refused_naming_the_manifest_field() {
+        for (config, message) in [
+            (
+                r#"{"reasoning_effort":"high"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"enabled"}"#,
+                "driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"x","reasoning_effort":"y"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"effort":"low"}"#,
+                "driver: unrecognised inference.driver.config key(s): effort. Accepted keys: none",
+            ),
+        ] {
+            let mut request = with_settings(None, Some("max"), None);
+            request.config = Some(config.to_string());
+            assert_eq!(refusal_of(request), message, "{config}");
+        }
+    }
+
+    #[test]
+    fn a_refused_setting_is_reported_before_the_bridge_is_checked() {
+        let refused = refusal_of(LaunchRequest {
+            effort: Some("none".to_string()),
+            bridge: Some(Bridge {
+                server_name: "9bad".to_string(),
+                ..bridge()
+            }),
+            ..request()
+        });
+        assert!(
+            refused.starts_with("driver: effort none is not available"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn the_parse_context_carries_the_planned_effort_and_model() {
+        let context = launch(with_settings(Some(" grok-4.6 "), Some("xhigh"), None))
+            .unwrap()
+            .context;
+        assert_eq!(context.effort.as_deref(), Some("xhigh"));
+        assert_eq!(context.model.as_deref(), Some("grok-4.6"));
+        assert_eq!(launch(request()).unwrap().context, ParseContext::none());
+    }
+
+    const GROK_EFFORT_REFUSAL: &str =
+        "Error: --effort/--reasoning-effort: unknown effort level 'xhigh'; use one of: none, low";
+
+    #[test]
+    fn a_declared_effort_grok_refuses_fails_the_turn_naming_inference_effort() {
+        let context = launch(with_settings(Some("grok-4.6"), Some("xhigh"), None))
+            .unwrap()
+            .context;
+        let refused = ExitStatus {
+            code: Some(1),
+            stderr_tail: format!("some earlier line\n{GROK_EFFORT_REFUSAL}\n"),
+            ..exit()
+        };
+        let Event::TurnFailed(failure) = classify_exit(refused.clone(), &context) else {
+            panic!("classify-exit must fail the turn");
+        };
+        assert_eq!(failure.kind, FailureKind::HarnessError);
+        assert!(
+            failure
+                .message
+                .starts_with("grok refused inference.effort xhigh on grok-4.6:"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.ends_with(GROK_EFFORT_REFUSAL),
+            "{}",
+            failure.message
+        );
+        assert_eq!(
+            failure.message,
+            format!(
+                "grok refused inference.effort xhigh on grok-4.6: its model menu, from the endpoint's /v1/models or the operator's ~/.grok/config.toml, does not list it: {GROK_EFFORT_REFUSAL}"
+            )
+        );
+
+        let Event::TurnFailed(interrupted) = classify_exit(
+            ExitStatus {
+                interrupted: true,
+                ..refused.clone()
+            },
+            &context,
+        ) else {
+            panic!("classify-exit must fail the turn");
+        };
+        assert_eq!(interrupted.kind, FailureKind::Canceled);
+
+        // With no planned effort the line is only the exit's tail.
+        let Event::TurnFailed(unplanned) = classify_exit(refused, &ParseContext::none()) else {
+            panic!("classify-exit must fail the turn");
+        };
+        assert!(unplanned.message.starts_with("grok exited with code 1: "));
+    }
+
+    #[test]
+    fn with_no_model_the_refusal_names_the_harness_default_model() {
+        let context = launch(with_settings(None, Some("high"), None))
+            .unwrap()
+            .context;
+        let Event::TurnFailed(failure) = classify_exit(
+            ExitStatus {
+                stderr_tail: "Error: --effort/--reasoning-effort: unknown effort level 'high'; use one of: none, low".to_string(),
+                ..exit()
+            },
+            &context,
+        ) else {
+            panic!("classify-exit must fail the turn");
+        };
+        assert!(failure
+            .message
+            .starts_with("grok refused inference.effort high on the harness's default model:"));
+    }
+
+    #[test]
+    fn declared_model_scope_matches_the_code() {
+        // murmur reads `serves_only_listed_models` to decide whether a capsule naming a model
+        // outside `models:` is refused at launch. `launch` plans any model id: an unlisted one
+        // takes HARNESS_DEFAULT_SETTINGS rather than being refused.
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        assert_eq!(
+            manifest["serves_only_listed_models"].as_bool(),
+            Some(false),
+            "drivers/driver-grok-build/murmur.yaml must declare serves_only_listed_models: false"
+        );
+        for model in ["grok-4.6", "grok-mock-1"] {
+            assert!(
+                launch(with_settings(Some(model), Some("low"), None)).is_ok(),
+                "{model} must be plannable"
+            );
+        }
+    }
+
+    fn manifest_effort(block: &serde_norway::Value) -> Vec<String> {
+        block["effort"]
+            .as_sequence()
+            .unwrap_or_else(|| panic!("effort must be a list in {block:?}"))
+            .iter()
+            .map(|word| word.as_str().expect("a word").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_manifest_declares_exactly_the_settings_the_code_takes() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        let settings = &manifest["inference_settings"];
+        assert_eq!(manifest_effort(settings), HARNESS_DEFAULT_SETTINGS.effort);
+        assert!(
+            settings.get("thinking").is_none(),
+            "grok declares no thinking"
+        );
+        assert!(HARNESS_DEFAULT_SETTINGS.thinking.is_empty());
+
+        let models = manifest["models"]
+            .as_mapping()
+            .expect("models: is a mapping");
+        let listed: Vec<&str> = models
+            .keys()
+            .map(|id| id.as_str().expect("an id"))
+            .collect();
+        let coded: Vec<&str> = MODEL_SETTINGS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            listed, coded,
+            "models: must list MODEL_SETTINGS' ids in order"
+        );
+        for (id, declared) in MODEL_SETTINGS {
+            let entry = &models[*id];
+            assert_eq!(manifest_effort(entry), declared.effort, "{id}");
+            assert!(entry.get("thinking").is_none(), "{id} declares no thinking");
+            assert!(declared.thinking.is_empty());
+            for limit in ["max_output_tokens", "context_window"] {
+                assert!(entry[limit].as_u64().is_some(), "{id} must carry {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_result_carrying_the_effort_refusal_names_inference_effort() {
+        // What grok 1.0.77 prints on stdout, with the driver's argv, when an operator's
+        // `~/.grok/config.toml` menu for grok-4.6 lists only `none` and `high`.
+        let line = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":0,"duration_api_ms":0,"num_turns":0,"stop_reason":null,"total_cost_usd":0.0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{"web_search_requests":0}},"modelUsage":{},"errors":["--effort/--reasoning-effort: unknown effort level 'low'; use one of: none, high"],"session_id":"a3bc3242-f8ef-40d1-8f2a-fe667354a278","uuid":"3e689a26-8342-46e0-957b-af1171f313fa"}"#;
+        let context = launch(with_settings(Some("grok-4.6"), Some("low"), None))
+            .unwrap()
+            .context;
+        let events = parse_line(line, &context, &mut ParseState::new());
+        assert_eq!(
+            events.last(),
+            Some(&Event::TurnFailed(TurnFailure {
+                kind: FailureKind::HarnessError,
+                message: "grok refused inference.effort low on grok-4.6: its model menu, from the endpoint's /v1/models or the operator's ~/.grok/config.toml, does not list it: --effort/--reasoning-effort: unknown effort level 'low'; use one of: none, high".to_string(),
+            }))
+        );
+
+        // With no planned effort the line reads as grok wrote it.
+        let events = parse_line(line, &ParseContext::none(), &mut ParseState::new());
+        assert_eq!(
+            events.last(),
+            Some(&Event::TurnFailed(TurnFailure {
+                kind: FailureKind::HarnessError,
+                message: "--effort/--reasoning-effort: unknown effort level 'low'; use one of: none, high".to_string(),
+            }))
+        );
     }
 }

@@ -21,7 +21,7 @@ env:
   # murmur could change either between two runs over one commit, and the bytes gate would
   # then refuse a republish that changed nothing here. Move it deliberately, in its own
   # commit, and only to a murmur whose `mur install` reads what this one writes.
-  MURMUR_REV: 6532f4337bb404a218ce20d42ef726d1056a5352
+  MURMUR_REV: a8e3f72fcd493bd0e2625718bd33c32d604cb803
 
 # Publish a GitHub Release for every version tag: every artifact packed by `mur build`,
 # and the schema 1 artifacts-index.json `mur install murmur/<name>@<version>` reads from

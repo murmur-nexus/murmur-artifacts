@@ -5,8 +5,8 @@ Murmur how to drive the `claude` CLI for one turn: the argument list, the JSON l
 goes out on, the MCP config that points the harness at the capsule's tool bridge, and the
 control request that interrupts a turn.
 
-It is the first artifact in this repo that exports `murmur:driver/process@0.4.0` rather than
-`murmur:tool/run`. That export is how the runtime tells a process driver from an HTTP driver —
+It was the first artifact in this repo to export `murmur:driver/process` rather than
+`murmur:tool/run`; this release exports `murmur:driver/process@0.7.0`. That export is how the runtime tells a process driver from an HTTP driver —
 both are `runtime: driver` artifacts, and the name decides nothing.
 
 Every Claude Code fact lives in this crate: its flags, how it spells a bridged tool, the shape
@@ -26,21 +26,22 @@ rather than an API key.
 
 ## Which murmur this needs
 
-This artifact exports `murmur:driver/process@0.4.0`, which murmur serves from v0.9.0, and **the
-host accepts exactly one version of that interface and carries no fallback for an earlier one.**
-Installing `murmur/driver-claude-code` by scoped name needs `mur` 0.9.0 or later.
-
-That `mur` refuses `0.7.0` and earlier at launch with `E-WIT-LEVEL-001`, with the clause
-`it exports murmur:driver/process@0.3.0, and level 2 has murmur:driver@0.4.0`. Install `0.8.0` or
-later — a rebuild is the intended cost of the bump. The refusal runs the other way too: a murmur
-at `@0.3.0` refuses this release. Pick the driver by the murmur you run:
+This release exports `murmur:driver/process@0.7.0`, which murmur serves from its first release
+after v0.15.0 (murmur `main` at `a8e3f72f`), and **the host accepts exactly one version of that
+interface and carries no fallback for an earlier one.** An older `mur` refuses this release at
+launch with `E-WIT-LEVEL-001`: it exports `murmur:driver/process@0.7.0`, which that `mur`'s WIT
+level does not have. The refusal runs the other way too: a `mur` serving `@0.7.0` refuses
+`0.14.0` and earlier, which export `@0.6.0`. A rebuild is the intended cost of each bump. Pick
+the driver by the murmur you run:
 
 | murmur | Its process-driver interface | Driver release to pin |
 |---|---|---|
 | `v0.3.0` and earlier | none | none: `transport: process` is not supported |
 | `v0.4.0`, `v0.5.0` | `murmur:driver/process@0.2.0` | `0.3.0` |
 | `v0.6.0` to `v0.8.0` | `murmur:driver/process@0.3.0` | `0.4.0` to `0.7.0` |
-| `v0.9.0` and later | `murmur:driver/process@0.4.0` | `0.8.0` and later |
+| `v0.9.0`, `v0.10.0` | `murmur:driver/process@0.4.0` | `0.8.0` to `0.10.0` |
+| `v0.11.0` to `v0.15.0` | `murmur:driver/process@0.6.0` | `0.11.0` to `0.14.0` |
+| the first release after `v0.15.0` (`main` at `a8e3f72f`) | `murmur:driver/process@0.7.0` | `0.15.0` and later |
 
 A murmur without the runner at all refuses the manifest before the driver is loaded, with
 `E-MAN-003` naming `inference.driver.artifact`.
@@ -51,6 +52,8 @@ A murmur without the runner at all refuses the manifest before the driver is loa
 inference:
   transport: process
   model: ""                      # optional; empty leaves the choice to the harness
+  effort: high                   # optional; see "Effort and thinking" below
+  thinking: enabled              # optional; see "Effort and thinking" below
   system_prompt_file: ./instructions.md
   driver:
     artifact: murmur/driver-claude-code
@@ -65,7 +68,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-claude-code
     runtime: driver
-    version: "0.14.0"
+    version: "0.15.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables
@@ -73,8 +76,10 @@ The harness starts from an **empty** environment and sees exactly the variables
 API key sitting in the operator's shell reaches `claude` only if the operator writes it down
 here.
 
-The driver itself sets one more variable, `CLAUDE_CODE_DISABLE_CRON=1`, on every turn. See
-[Waiting goes through Nexus](#waiting-goes-through-nexus).
+The driver itself sets `CLAUDE_CODE_DISABLE_CRON=1` on every turn. See
+[Waiting goes through Nexus](#waiting-goes-through-nexus). When the manifest sets
+`inference.effort` or `inference.thinking` it sets up to three more, overwriting any value the
+capsule allows: see [Effort and thinking](#effort-and-thinking).
 
 ## Driver config
 
@@ -92,7 +97,9 @@ driver cannot read refuses the turn, with a message naming the problem:
 |---|---|
 | not JSON | `driver: inference.driver.config is not valid JSON: <error>` |
 | JSON that is not an object | `driver: inference.driver.config must be a JSON object` |
-| a key not in the table | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: prompt_suggestions` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking`, without `reasoning_effort` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| any other key not in the table | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: prompt_suggestions` |
 | `prompt_suggestions` that is not a JSON boolean, such as `"yes"`, `"true"`, `1` or `null` | `driver: inference.driver.config 'prompt_suggestions' must be a boolean, got <value>` |
 
 **A suggestion costs one more model call on the subscription after each turn.** `claude` makes
@@ -109,6 +116,82 @@ lost. In the three recorded runs, `claude` exited 823 ms, 1,883 ms and 2,003 ms 
   never gets one;
 - when the prompt cache is cold;
 - when the model answers with no suggestion at all.
+
+## Effort and thinking
+
+`inference.effort` and `inference.thinking` in the capsule's `murmur.yaml` set how hard the model
+reasons and whether it thinks. Effort and thinking are never read from
+`inference.driver.config`. Each value is passed on as the manifest writes it; the driver
+translates nothing. What each model takes was measured against `claude` 2.1.346 and a loopback
+mock, recorded in [`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md).
+
+| Model | `inference.effort` | `inference.thinking` |
+|---|---|---|
+| `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8`, `claude-opus-4-7` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | `low`, `medium`, `high`, `max` | `enabled`, `disabled` |
+| `claude-opus-4-5` | `low`, `medium`, `high` | `enabled`, `disabled` |
+| `claude-sonnet-4-5`, `claude-haiku-4-5` | none | `enabled`, `disabled` |
+| any other model, and no model | `low`, `medium`, `high`, `xhigh`, `max` | `enabled` |
+
+`murmur.yaml` declares the same table: the last row is `inference_settings:`, and each other row
+is a `models:` entry. A model id matches an entry only when it equals it exactly, after trimming.
+The entries also carry `max_output_tokens` and `context_window`, copied from `driver-anthropic`,
+because `mur` requires them of every `models:` entry; under `transport: process` `mur` does not
+use them. `serves_only_listed_models: false` says the driver plans any model id.
+
+**A dated id takes the last row, not its model's row.** `claude` 2.1.346 sends no effort for
+`claude-haiku-4-5-20251001` or `claude-sonnet-4-5-20250929`, yet `inference.effort` is accepted
+with them, so the turn succeeds without it. Name `claude-haiku-4-5` or `claude-sonnet-4-5` to
+have an effort refused instead.
+
+Why the lists are what they are:
+
+| Model | What `claude` does that the list follows |
+|---|---|
+| `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-opus-4-5` | `--effort xhigh` sends `high` |
+| `claude-opus-4-5` | `--effort max` sends `high` |
+| `claude-sonnet-4-5`, `claude-haiku-4-5` | no `--effort` value sends any `output_config` |
+| `claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, an id `claude` does not know, no `--model` | `--thinking disabled` still sends `{type: adaptive}`, with no warning |
+
+`ultracode`, `none`, `auto` and `minimal` are not declared anywhere: `claude` turns `ultracode`
+into `xhigh` or `high` depending on the model, and warns and ignores the other three.
+
+What a declared value turns into:
+
+| Manifest | Flag | Set in `claude`'s environment |
+|---|---|---|
+| `effort: <E>` | `--effort <E>` | `CLAUDE_CODE_EFFORT_LEVEL=<E>` |
+| `thinking: <T>` | `--thinking <T>` | `CLAUDE_CODE_DISABLE_THINKING=0` |
+| either one | none | `CLAUDE_CODE_EXTRA_BODY={}` |
+| neither | none | none: the plan is the same as 0.14.0's |
+
+`claude` ranks three variables above the flags: `CLAUDE_CODE_EXTRA_BODY` above everything,
+`CLAUDE_CODE_EFFORT_LEVEL` above `--effort`, and `CLAUDE_CODE_DISABLE_THINKING=1` above
+`--thinking`. The runtime applies the plan's variables after the capsule's `env.allow` values, so
+the driver's values replace any the capsule allows, and the manifest's setting is the one sent.
+A plan can set a variable but not remove one, so the driver sets the neutral value: `0` and `{}`
+are each measured to change nothing. `--setting-sources ""`, which every turn passes, keeps every
+settings file out, `effortLevel` and `maxEffortLevel` included. `MAX_THINKING_TOKENS`,
+`--max-thinking-tokens` and `alwaysThinkingEnabled` rank below `--thinking`, so the driver sets
+none of them. With neither field set, a capsule that allows any of these variables still
+reaches `claude` with its own value, as in 0.14.0.
+
+`mur` refuses a value the declaration does not hold at launch, with `E-RUN-070`, before the
+harness starts. The driver refuses one too, in this order, before it plans anything:
+
+| Request | Refusal |
+|---|---|
+| a refused [driver config](#driver-config) | its message, first |
+| `thinking` that is not exactly `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| an effort the model's row does not list | `driver: effort <E> is not available on <model>; driver-claude-code takes effort <list> there` |
+| any effort on a model whose row lists none | `driver: effort <E> is not available on <model>, which takes no effort; remove inference.effort` |
+| a thinking setting the model's row does not list | `driver: thinking: <T> is not available on <model>; driver-claude-code takes thinking <list> there` |
+
+`<model>` is the trimmed model id, or `the harness's default model` when the manifest names none.
+
+On `claude-opus-5`, the Messages API is reported to refuse `thinking: disabled` together with
+effort `xhigh` or `max`. The driver passes both on; such a call fails as a provider error, as any
+refused request does.
 
 ## Login check and harness needs
 
@@ -297,6 +380,8 @@ claude --print --output-format stream-json --verbose
        --input-format stream-json --include-partial-messages
        --setting-sources ""
        [--prompt-suggestions true]
+       [--effort <effort>]
+       [--thinking <thinking>]
        [--model <model>]
        --session-id <id> | --resume <id>
        --tools mcp__<server>__<tool>,…  --mcp-config {files_dir}/mcp-config.json
@@ -314,6 +399,8 @@ claude --print --output-format stream-json --verbose
 - `--prompt-suggestions true` appears only when `prompt_suggestions` is `true` in the
   [driver config](#driver-config). Without it the argv is exactly what it was before the key
   existed.
+- `--effort` and `--thinking` appear only when the manifest sets `inference.effort` and
+  `inference.thinking`, carrying the word unchanged. See [Effort and thinking](#effort-and-thinking).
 - `--model` appears only when the manifest names a non-blank model, carrying it trimmed. A blank
   model leaves the choice to the harness rather than passing `--model ""`, which `claude`
   rejects.
@@ -495,7 +582,7 @@ from a token count and has no equivalent on the http path. Neither are `server_t
 
 #### What goes out is the run's total, not the turn's
 
-`murmur:driver/process@0.4.0` takes every member of `usage` as **cumulative for the harness
+`murmur:driver/process` takes every member of `usage` as **cumulative for the harness
 run**, and the runtime attributes to each turn only the growth of a member over what it has
 already attributed. `claude` reports the opposite — each `result` line carries that turn's own
 spend and nothing earlier — so the driver adds each turn onto the totals it has already
@@ -703,6 +790,7 @@ The driver reports these `claude` versions as tested, each on this evidence:
 | 2.1.314 | recording `11` |
 | 2.1.316 | recording `12`, and a live subscription turn |
 | 2.1.319 | a smoke test of capsules run as a normal user on 2026-11-07, and a re-recording of the image mock, not committed, whose line shapes match recording `12` and which parses with no `note` |
+| 2.1.346 | the effort and thinking probes in [`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md), and three `mur run` turns under this release against a loopback mock with `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_DISABLE_THINKING` and `CLAUDE_CODE_EXTRA_BODY` allowed and set to other values: `effort: low` with `thinking: disabled` sent `output_config.effort: low` and `thinking: {type: disabled}`, and `effort: xhigh` sent `xhigh` |
 
 A `claude` not in this list still runs: murmur prints `W-RUN-002` naming the version and the
 tested list, and refuses nothing.

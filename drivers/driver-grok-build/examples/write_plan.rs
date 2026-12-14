@@ -4,7 +4,8 @@
 //! ```text
 //! cargo run -p driver-grok-build --example write_plan -- \
 //!     <files-dir> <plan.json> <server> <url> <token> <tools,comma,separated> \
-//!     <new|resume> <session-id> <config-json|-> <model|-> <system-prompt> <task>
+//!     <new|resume> <session-id> <config-json|-> <model|-> <system-prompt> <task> \
+//!     [<effort|-> <thinking|->]
 //! ```
 //!
 //! The files go into `<files-dir>`, and `<plan.json>` gets `{"args": [...], "env_set": [[k, v],
@@ -14,11 +15,18 @@ use driver_grok_build::{launch, Bridge, LaunchRequest, Session, SessionMode};
 use serde_json::json;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let (effort, thinking) = if args.len() == 14 {
+        let thinking = args.pop().expect("14 arguments");
+        let effort = args.pop().expect("14 arguments");
+        (effort, thinking)
+    } else {
+        ("-".to_string(), "-".to_string())
+    };
     let [files_dir, plan_path, server, url, token, tools, mode, session_id, config, model, system_prompt, task] =
         <[String; 12]>::try_from(args).unwrap_or_else(|args| {
             panic!(
-                "expected 12 arguments (see the doc comment), got {}",
+                "expected 12 or 14 arguments (see the doc comment), got {}",
                 args.len()
             )
         });
@@ -26,6 +34,8 @@ fn main() {
 
     let launched = launch(LaunchRequest {
         model: optional(model),
+        effort: optional(effort),
+        thinking: optional(thinking),
         system_prompt,
         config: optional(config),
         bridge: Some(Bridge {

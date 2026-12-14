@@ -531,6 +531,11 @@ reasoning_efforts = [{ value = "none" }, { value = "low", default = true }]
 default_reasoning_effort = "low"
 ')
   grok_case "grok-config-path-effort-low-g46" "$g" GROK_CONFIG_PATH=@DIR@/home/.overlay/overlay.toml --
+  # With the flag and no config.toml, does the overlay's default or the flag reach the request?
+  CASE_FILES=('.overlay/overlay.toml=[models]
+default_reasoning_effort = "low"
+')
+  grok_case "config-path-low-flag-high-g46" "$g" GROK_CONFIG_PATH=@DIR@/home/.overlay/overlay.toml -- --reasoning-effort high
   CASE_FILES=("$menu")
   grok_case "config-toml-menu-grok-config-yes-flag-high-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"reasoning_efforts":[{"value":"high"}]}}}' -- --reasoning-effort high
   CASE_FILES=("$menu" '.overlay/overlay.toml=[model."grok-4.6"]

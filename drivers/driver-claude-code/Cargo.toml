@@ -8,5 +8,11 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+murmur-driver-settings = { path = "../../libs/murmur-driver-settings" }
 serde_json.workspace = true
 wit-bindgen.workspace = true
+
+# serde_norway parses murmur.yaml in a test, as murmur does. A `[dev-dependencies]` entry is
+# excluded from the cdylib the component is built from.
+[dev-dependencies]
+serde_norway = "0.9.42"

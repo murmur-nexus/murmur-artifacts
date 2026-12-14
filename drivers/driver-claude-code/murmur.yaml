@@ -1,5 +1,5 @@
 name: driver-claude-code
-version: 0.14.0
+version: 0.15.0
 runtime: driver
 description: |
   Process driver for Claude Code. It tells a `transport: process` capsule how to drive the
@@ -48,12 +48,24 @@ description: |
   `--prompt-suggestions true`. Each suggested next prompt it prints after a turn's result then
   becomes a `suggested-prompt` event. Each suggestion costs one more model call on the
   subscription, and murmur reads it only within its exit grace after the turn. Suggestions are
-  off by default. Any other key, or a `prompt_suggestions` that is not a JSON boolean, refuses
-  the turn with a message naming it.
+  off by default. `reasoning_effort` and `thinking` under `inference.driver.config` refuse the
+  turn with a message naming `inference.effort` and `inference.thinking`, which set them now.
+  Any other key, or a `prompt_suggestions` that is not a JSON boolean, refuses the turn with a
+  message naming it.
 
-  The driver sets one variable in `claude`'s environment, `CLAUDE_CODE_DISABLE_CRON=1`, which
-  turns off its session scheduler: a scheduled task belongs to one `claude` process, the runtime
-  runs one per turn, and Nexus never sees it. When the capsule grants the tool
+  `inference.effort` starts `claude` with `--effort <value>` and `inference.thinking` with
+  `--thinking <value>`, each word passed on unchanged. The values each model takes are the
+  `inference_settings:` and `models:` blocks below; `mur` refuses any other at launch, and so
+  does the driver. `thinking: disabled` is declared only on the nine listed models, where
+  `claude` sends it; on every other model it would still send adaptive thinking.
+
+  The driver always sets `CLAUDE_CODE_DISABLE_CRON=1` in `claude`'s environment, which turns off
+  its session scheduler: a scheduled task belongs to one `claude` process, the runtime runs one
+  per turn, and Nexus never sees it. With `inference.effort` set it also sets
+  `CLAUDE_CODE_EFFORT_LEVEL` to the same word; with `inference.thinking` set it sets
+  `CLAUDE_CODE_DISABLE_THINKING=0`; with either set it sets `CLAUDE_CODE_EXTRA_BODY={}`. Each of
+  those variables outranks the flags, and these values overwrite whatever a capsule allows
+  through `env.allow`, so the manifest's setting is the one sent. When the capsule grants the tool
   `tool-nexus-trigger`, the driver appends one line to the system prompt telling the model to ask
   Nexus to wait by creating a trigger with that tool instead. When it grants only the `nexus`
   shell binary (`capabilities.shell.allow: [nexus]`), that line names `nexus trigger add`, as
@@ -66,6 +78,67 @@ description: |
   in, so every turn fails, and the error says so.
 requires_files:
   - driver_claude_code.wasm
+
+# The effort and thinking values the driver passes on, measured against claude 2.1.346 in
+# drivers/HARNESS_SETTINGS.md; src/lib.rs's MODEL_SETTINGS and HARNESS_DEFAULT_SETTINGS hold the
+# same lists. Every model the models: block does not list, and a capsule with no model, takes
+# inference_settings.
+inference_settings:
+  effort: [low, medium, high, xhigh, max]
+  thinking: [enabled]
+
+# This driver serves any model id claude takes; models: declares only the settings of the ones it
+# lists, so mur does not refuse a capsule on another model (E-RUN-068).
+serves_only_listed_models: false
+
+# Each entry carries the limits mur requires of a models: entry, copied from
+# driver-anthropic's murmur.yaml. Under transport: process mur does not resolve them.
+models:
+  claude-opus-5:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, xhigh, max]
+    thinking: [enabled, disabled]
+  claude-sonnet-5:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, xhigh, max]
+    thinking: [enabled, disabled]
+  claude-opus-4-8:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, xhigh, max]
+    thinking: [enabled, disabled]
+  claude-opus-4-7:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, xhigh, max]
+    thinking: [enabled, disabled]
+  claude-opus-4-6:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, max]
+    thinking: [enabled, disabled]
+  claude-sonnet-4-6:
+    max_output_tokens: 128000
+    context_window: 1000000
+    effort: [low, medium, high, max]
+    thinking: [enabled, disabled]
+  claude-opus-4-5:
+    max_output_tokens: 64000
+    context_window: 200000
+    effort: [low, medium, high]
+    thinking: [enabled, disabled]
+  claude-sonnet-4-5:
+    max_output_tokens: 64000
+    context_window: 200000
+    effort: []
+    thinking: [enabled, disabled]
+  claude-haiku-4-5:
+    max_output_tokens: 64000
+    context_window: 200000
+    effort: []
+    thinking: [enabled, disabled]
 
 # claude's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.
 auth:
