@@ -177,6 +177,15 @@ agrees with the driver's README and with any `SUPPORTED_MODELS` or `MODEL_ROUTES
 | `driver-moonshotai` | a `SUPPORTED_MODELS` entry with its limits and its `ThinkingControl`, a `models:` entry and a "Model limits" row |
 | `driver-xai` | a `SUPPORTED_MODELS` entry with its limits and its `EffortRule` (`Effort { values, default }` or `NoEffort`, from the model's page at `https://docs.x.ai/developers/models/<id>.md`), a `models:` entry and a "Model limits" row citing the source and the date read |
 | `driver-zai` | a `SUPPORTED_MODELS` entry with its limits and a `models:` entry; its README states the limits under "Model scope" |
+| `driver-claude-code` | a `MODEL_SETTINGS` row with its effort and thinking lists, measured against `claude` with `drivers/harness-settings/probe.sh`, and a `models:` entry with the same lists and the limits from `driver-anthropic`'s `murmur.yaml`; a row in the README's "Effort and thinking" table |
+| `driver-grok-build` | a `MODEL_SETTINGS` row with its effort list, measured against `grok` with `drivers/harness-settings/probe.sh`, and a `models:` entry with the same list and the limits from `driver-xai`'s `murmur.yaml`; a row in the README's "Effort and thinking" table |
+
+`driver-claude-code` and `driver-grok-build` are process drivers. Their `models:` entries declare
+the `effort` and `thinking` values each model takes, beside a top-level `inference_settings:` for
+every other model; the limits are there only because `mur` requires them of every entry, and
+`mur` does not resolve them under `transport: process`. A unit test in each crate holds
+`MODEL_SETTINGS` and `HARNESS_DEFAULT_SETTINGS` equal to that block. `driver-codex-cli` declares
+only `inference_settings:`, and adds a model to nothing.
 
 Then bump the driver's minor version.
 

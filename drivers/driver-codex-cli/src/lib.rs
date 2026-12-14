@@ -29,7 +29,7 @@ const VERSION_ARGS: &[&str] = &["--version"];
 /// The `codex` releases this driver release was recorded against with exactly the plan
 /// [`launch`] builds: each has its own directory under `tests/fixtures/`. An untested version is
 /// a warning at run time (`W-RUN-002`), never a refusal.
-const TESTED_VERSIONS: &[&str] = &["0.154.0", "0.167.2"];
+const TESTED_VERSIONS: &[&str] = &["0.154.0", "0.167.2", "0.177.1"];
 
 /// The variables `codex` cannot run without, each of which the capsule must declare in
 /// `capabilities.env.allow` or be refused at load.
@@ -273,6 +273,12 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub model: Option<String>,
+    /// The manifest's `inference.effort`, the provider's own word, unchanged; `None` when the
+    /// manifest sets none.
+    pub effort: Option<String>,
+    /// The manifest's `inference.thinking`: `enabled` or `disabled`; `None` when the manifest
+    /// sets none.
+    pub thinking: Option<String>,
     pub system_prompt: String,
     pub config: Option<String>,
     pub bridge: Option<Bridge>,
@@ -459,73 +465,31 @@ fn first_line(text: &str) -> Option<&str> {
 
 /// Every key `inference.driver.config` accepts on this driver, sorted so the error message
 /// listing them is stable.
-const ACCEPTED_CONFIG_KEYS: &[&str] = &[REASONING_EFFORT_KEY, REASONING_SUMMARY_KEY];
-
-/// The key that sets `model_reasoning_effort`.
-const REASONING_EFFORT_KEY: &str = "reasoning_effort";
+const ACCEPTED_CONFIG_KEYS: &[&str] = &[REASONING_SUMMARY_KEY];
 
 /// The key that sets `model_reasoning_summary`.
 const REASONING_SUMMARY_KEY: &str = "reasoning_summary";
 
-/// The reasoning efforts `codex` names, in its order. Which of them a model honours is up to the
-/// model.
-const REASONING_EFFORTS: &[&str] = &[
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
+/// The keys that once set effort or thinking here, each with the manifest field that sets it
+/// now. A capsule still carrying one is refused with a message naming that field, rather than
+/// with the generic unknown-key message. Checked in this order, so `reasoning_effort` is the one
+/// reported when both are present.
+const MOVED_CONFIG_KEYS: &[(&str, &str)] = &[
+    ("reasoning_effort", "inference.effort"),
+    ("thinking", "inference.thinking"),
 ];
+
+/// `keys` joined for a refusal, or `none` when there are none.
+fn listed(keys: &[&str]) -> String {
+    if keys.is_empty() {
+        "none".to_string()
+    } else {
+        keys.join(", ")
+    }
+}
 
 /// The reasoning summary modes `codex` accepts, in its order.
 const REASONING_SUMMARIES: &[&str] = &["auto", "concise", "detailed", "none"];
-
-/// A reasoning effort `codex` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-    Ultra,
-    Persistent,
-}
-
-impl ReasoningEffort {
-    const ALL: [Self; 9] = [
-        Self::None,
-        Self::Minimal,
-        Self::Low,
-        Self::Medium,
-        Self::High,
-        Self::XHigh,
-        Self::Max,
-        Self::Ultra,
-        Self::Persistent,
-    ];
-
-    /// The value `codex` reads for `model_reasoning_effort`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => REASONING_EFFORTS[0],
-            Self::Minimal => REASONING_EFFORTS[1],
-            Self::Low => REASONING_EFFORTS[2],
-            Self::Medium => REASONING_EFFORTS[3],
-            Self::High => REASONING_EFFORTS[4],
-            Self::XHigh => REASONING_EFFORTS[5],
-            Self::Max => REASONING_EFFORTS[6],
-            Self::Ultra => REASONING_EFFORTS[7],
-            Self::Persistent => REASONING_EFFORTS[8],
-        }
-    }
-}
 
 /// A reasoning summary mode `codex` accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,8 +518,6 @@ impl ReasoningSummary {
 /// [`DriverConfig::default`]: every dial left to `codex` and the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverConfig {
-    /// `reasoning_effort` — passed as `-c model_reasoning_effort="<level>"` when set.
-    pub reasoning_effort: Option<ReasoningEffort>,
     /// `reasoning_summary` — passed as `-c model_reasoning_summary="<mode>"` when set.
     pub reasoning_summary: Option<ReasoningSummary>,
 }
@@ -579,28 +541,32 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
         return Err("driver: inference.driver.config must be a JSON object".to_string());
     };
 
-    let unrecognised = config
+    if let Some((key, field)) = MOVED_CONFIG_KEYS
+        .iter()
+        .find(|(key, _)| config.contains_key(*key))
+    {
+        return Err(format!(
+            "driver: inference.driver.config key {key} is not read; set {field} in the capsule's murmur.yaml instead"
+        ));
+    }
+
+    let mut unrecognised = config
         .keys()
         .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
         .cloned()
         .collect::<Vec<_>>();
     if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
+        // Sorted, so the offending keys come out in a stable order and one manifest fix clears
+        // every one of them.
+        unrecognised.sort();
         return Err(format!(
             "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
             unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
+            listed(ACCEPTED_CONFIG_KEYS)
         ));
     }
 
     Ok(DriverConfig {
-        reasoning_effort: one_of(
-            config.get(REASONING_EFFORT_KEY),
-            REASONING_EFFORT_KEY,
-            &ReasoningEffort::ALL,
-            |effort| effort.as_str(),
-        )?,
         reasoning_summary: one_of(
             config.get(REASONING_SUMMARY_KEY),
             REASONING_SUMMARY_KEY,
@@ -639,6 +605,134 @@ fn one_of<T: Copy>(
         })
 }
 
+// ── `inference.effort` and `inference.thinking` ──────────────────────────────
+//
+// What `codex` 0.177.1 does with each value is measured in `drivers/HARNESS_SETTINGS.md`.
+// `INFERENCE_EFFORTS` holds exactly the words it sends as written on every model probed;
+// `murmur.yaml`'s `inference_settings:` says the same, and a unit test holds the two equal. A
+// value outside it is refused, never dropped or translated.
+
+/// The artifact name a refusal names as the driver that does not take a value.
+const DRIVER_NAME: &str = "driver-codex-cli";
+
+/// What a refusal calls the model when the request names none.
+const HARNESS_DEFAULT_MODEL: &str = "the harness's default model";
+
+/// The `inference.effort` words passed on as `-c model_reasoning_effort="<word>"`, on every
+/// model. `ultra` and `persistent`, which `codex` also takes, are left out: it never sends them
+/// as written (`ultra` becomes `medium`, `xhigh` or `max` by model, `persistent` becomes
+/// `disabled`). `none` is the provider's own word for no reasoning.
+const INFERENCE_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A thinking setting, as `inference.thinking` spells it. `codex` has no thinking switch
+/// separate from effort, so this driver takes neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    Enabled,
+    Disabled,
+}
+
+impl Thinking {
+    /// Both settings, in the order a refusal lists them.
+    const ALL: [Thinking; 2] = [Thinking::Enabled, Thinking::Disabled];
+
+    /// The word the manifest uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Thinking::Enabled => "enabled",
+            Thinking::Disabled => "disabled",
+        }
+    }
+}
+
+/// The effort and thinking values the driver takes for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declared {
+    /// Each `inference.effort` word passed on as `model_reasoning_effort`; empty takes none.
+    pub effort: &'static [&'static str],
+    /// Each `inference.thinking` setting the driver passes on; empty takes none.
+    pub thinking: &'static [Thinking],
+}
+
+/// What every model takes: no model differs, so there is no per-model table.
+const HARNESS_DEFAULT_SETTINGS: Declared = Declared {
+    effort: INFERENCE_EFFORTS,
+    thinking: &[],
+};
+
+/// The row for `model`. Every model, and a request with none, gets
+/// [`HARNESS_DEFAULT_SETTINGS`].
+pub fn declared_for(_model: Option<&str>) -> Declared {
+    HARNESS_DEFAULT_SETTINGS
+}
+
+/// The request's effort once it is known to be declared for its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settings {
+    effort: Option<&'static str>,
+}
+
+/// Holds the request's `effort` and `thinking` to [`declared_for`] its model, after thinking's
+/// own spelling, and refuses the first one the row does not take.
+fn check_settings(request: &LaunchRequest) -> Result<Settings, String> {
+    let thinking = match request.thinking.as_deref() {
+        None => None,
+        Some(given) => Some(
+            Thinking::ALL
+                .into_iter()
+                .find(|thinking| thinking.as_str() == given)
+                .ok_or_else(|| {
+                    format!(
+                        "driver: thinking must be enabled or disabled, got {}",
+                        Value::from(given)
+                    )
+                })?,
+        ),
+    };
+    let declared = declared_for(request.model.as_deref());
+    let on = model_arg(request.model.as_deref()).unwrap_or(HARNESS_DEFAULT_MODEL);
+
+    let effort = match request.effort.as_deref() {
+        None => None,
+        Some(given) => Some(
+            declared
+                .effort
+                .iter()
+                .copied()
+                .find(|effort| *effort == given)
+                .ok_or_else(|| {
+                    if declared.effort.is_empty() {
+                        format!(
+                            "driver: effort {given} is not available on {on}, which takes no effort; remove inference.effort"
+                        )
+                    } else {
+                        format!(
+                            "driver: effort {given} is not available on {on}; {DRIVER_NAME} takes effort {} there",
+                            declared.effort.join(", ")
+                        )
+                    }
+                })?,
+        ),
+    };
+    if let Some(thinking) = thinking {
+        if !declared.thinking.contains(&thinking) {
+            let given = thinking.as_str();
+            return Err(if declared.thinking.is_empty() {
+                format!(
+                    "driver: thinking: {given} is not available on {on}, which takes no thinking setting; remove inference.thinking"
+                )
+            } else {
+                let takes: Vec<&str> = declared.thinking.iter().map(|t| t.as_str()).collect();
+                format!(
+                    "driver: thinking: {given} is not available on {on}; {DRIVER_NAME} takes thinking {} there",
+                    takes.join(", ")
+                )
+            });
+        }
+    }
+    Ok(Settings { effort })
+}
+
 // ── launch ───────────────────────────────────────────────────────────────────
 
 /// What one accepted `launch` produced: the plan that spawns the harness, and the context its
@@ -652,10 +746,12 @@ pub struct Launched {
 /// Plans one turn as one `codex exec --json` run.
 ///
 /// `inference.driver.config` is read first, and a config [`parse_driver_config`] refuses is
-/// this function's `Err`. A bridge whose server name cannot be a TOML key segment, and a resume
-/// whose id is blank or would be read as a flag, are refused next, before anything is planned.
+/// this function's `Err`; the request's `effort` and `thinking` are held to what the driver
+/// declares next. A bridge whose server name cannot be a TOML key segment, and a resume whose id
+/// is blank or would be read as a flag, are refused after that, before anything is planned.
 pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     let config = parse_driver_config(request.config.as_deref())?;
+    let settings = check_settings(&request)?;
     if let Some(bridge) = request.bridge.as_ref() {
         check_server_name(&bridge.server_name)?;
     }
@@ -664,7 +760,7 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     }
 
     let plan = LaunchPlan {
-        args: build_args(&request, &config),
+        args: build_args(&request, &config, settings),
         // The token reaches `codex` through `bearer_token_env_var`, so it is in neither argv,
         // which any process on the host can read, nor a file. Nothing else is set: the harness
         // gets exactly what `capabilities.env.allow` passes through.
@@ -723,7 +819,10 @@ fn check_resume_id(id: &str) -> Result<(), String> {
 /// which the runtime stores and hands back for the next turn to resume. Every flag is passed
 /// again on a resume, because none of them is stored with the thread, and every flag goes before
 /// `resume`.
-fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
+///
+/// The request's effort goes as `-c model_reasoning_effort="<E>"` after the bridge's
+/// `mcp_servers` overrides and before the summary override and `-m`.
+fn build_args(request: &LaunchRequest, config: &DriverConfig, settings: Settings) -> Vec<String> {
     let mut args = vec![EXEC_SUBCOMMAND.to_string()];
     args.extend(strings(BASE_ARGS));
     for feature in DISABLED_FEATURES.iter().chain(HEADLESS_DISABLED_FEATURES) {
@@ -766,11 +865,8 @@ fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
         );
     }
 
-    if let Some(effort) = config.reasoning_effort {
-        push_override(
-            &mut args,
-            format!("{EFFORT_KEY}={}", toml_string(effort.as_str())),
-        );
+    if let Some(effort) = settings.effort {
+        push_override(&mut args, format!("{EFFORT_KEY}={}", toml_string(effort)));
     }
     if let Some(summary) = config.reasoning_summary {
         push_override(
@@ -1563,6 +1659,8 @@ mod wasm_driver {
     fn to_request(request: LaunchRequest) -> super::LaunchRequest {
         super::LaunchRequest {
             model: request.model,
+            effort: request.effort,
+            thinking: request.thinking,
             system_prompt: request.system_prompt,
             config: request.config,
             bridge: request.bridge.map(to_bridge),
@@ -1701,6 +1799,8 @@ mod tests {
     fn request() -> LaunchRequest {
         LaunchRequest {
             model: None,
+            effort: None,
+            thinking: None,
             system_prompt: SYSTEM_PROMPT.to_string(),
             config: None,
             bridge: None,
@@ -1950,7 +2050,10 @@ mod tests {
         assert_eq!(description.harness, "codex");
         assert_eq!(description.binary, "codex");
         assert_eq!(description.version_args, owned(&["--version"]));
-        assert_eq!(description.tested_versions, owned(&["0.154.0", "0.167.2"]));
+        assert_eq!(
+            description.tested_versions,
+            owned(&["0.154.0", "0.167.2", "0.177.1"])
+        );
         assert_eq!(description.interrupt, InterruptMethod::SignalInt);
         assert_eq!(description.required_env, owned(&["HOME", "PATH"]));
         assert!(!description.streams_text);
@@ -2062,14 +2165,7 @@ mod tests {
     }
 
     #[test]
-    fn every_effort_and_summary_codex_names_is_accepted() {
-        for effort in ReasoningEffort::ALL {
-            let config = json!({"reasoning_effort": effort.as_str()}).to_string();
-            assert_eq!(
-                parse_driver_config(Some(&config)).map(|c| c.reasoning_effort),
-                Ok(Some(effort))
-            );
-        }
+    fn every_summary_codex_names_is_accepted() {
         for summary in ReasoningSummary::ALL {
             let config = json!({"reasoning_summary": summary.as_str()}).to_string();
             assert_eq!(
@@ -2077,20 +2173,6 @@ mod tests {
                 Ok(Some(summary))
             );
         }
-        assert_eq!(
-            REASONING_EFFORTS,
-            &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-                "persistent"
-            ]
-        );
         assert_eq!(
             REASONING_SUMMARIES,
             &["auto", "concise", "detailed", "none"]
@@ -2100,29 +2182,26 @@ mod tests {
     #[test]
     fn a_value_that_is_not_exactly_one_of_the_names_is_refused_naming_them() {
         for bad in [
-            json!("high "),
-            json!("HIGH"),
+            json!("auto "),
+            json!("AUTO"),
+            json!("brief"),
             json!(3),
             json!(null),
-            json!(["high"]),
+            json!(["auto"]),
         ] {
-            let config = json!({"reasoning_effort": bad}).to_string();
+            let config = json!({"reasoning_summary": bad}).to_string();
             assert_eq!(
                 parse_driver_config(Some(&config)),
                 Err(format!(
-                    "driver: inference.driver.config 'reasoning_effort' must be one of none, minimal, low, medium, high, xhigh, max, ultra, persistent, got {bad}"
+                    "driver: inference.driver.config 'reasoning_summary' must be one of auto, concise, detailed, none, got {bad}"
                 ))
             );
         }
-        assert_eq!(
-            parse_driver_config(Some(r#"{"reasoning_summary":"brief"}"#)),
-            Err(r#"driver: inference.driver.config 'reasoning_summary' must be one of auto, concise, detailed, none, got "brief""#.to_string())
-        );
     }
 
     #[test]
     fn config_that_is_not_a_json_object_is_refused() {
-        let not_json = parse_driver_config(Some("{reasoning_effort: high}")).unwrap_err();
+        let not_json = parse_driver_config(Some("{reasoning_summary: auto}")).unwrap_err();
         assert!(
             not_json.starts_with("driver: inference.driver.config is not valid JSON: "),
             "{not_json}"
@@ -2138,8 +2217,8 @@ mod tests {
     #[test]
     fn unrecognised_keys_are_refused_in_sorted_order_with_the_accepted_keys() {
         assert_eq!(
-            parse_driver_config(Some(r#"{"zeta":1,"reasoning_effort":"high","alpha":true}"#)),
-            Err("driver: unrecognised inference.driver.config key(s): alpha, zeta. Accepted keys: reasoning_effort, reasoning_summary".to_string())
+            parse_driver_config(Some(r#"{"zeta":1,"reasoning_summary":"auto","alpha":true}"#)),
+            Err("driver: unrecognised inference.driver.config key(s): alpha, zeta. Accepted keys: reasoning_summary".to_string())
         );
     }
 
@@ -2157,8 +2236,8 @@ mod tests {
     fn a_resumed_turn_with_a_model_and_both_dials_has_exactly_the_planned_argv() {
         let mut request = resumed();
         request.model = Some("  gpt-5.5 ".to_string());
-        request.config =
-            Some(r#"{"reasoning_effort":"xhigh","reasoning_summary":"auto"}"#.to_string());
+        request.effort = Some("xhigh".to_string());
+        request.config = Some(r#"{"reasoning_summary":"auto"}"#.to_string());
         let mut expected = owned(COMMON_ARGS);
         expected.extend(owned(BRIDGE_ARGS));
         expected.extend(owned(&[
@@ -2301,7 +2380,8 @@ mod tests {
     fn no_plan_carries_a_flag_this_driver_must_never_pass() {
         let mut full = resumed();
         full.model = Some("gpt-5.5".to_string());
-        full.config = Some(r#"{"reasoning_effort":"max","reasoning_summary":"none"}"#.to_string());
+        full.effort = Some("max".to_string());
+        full.config = Some(r#"{"reasoning_summary":"none"}"#.to_string());
         for request in [request(), bridged(), resumed(), full] {
             let args = plan_of(request).args;
             for forbidden in [
@@ -3237,5 +3317,182 @@ mod tests {
             parts.extend(parse_lines(&lines[split..], &context(), &mut state));
             assert_eq!(parts, whole, "split at {split}");
         }
+    }
+
+    // ── inference.effort and inference.thinking ──────────────────────────────
+
+    const EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+    fn with_settings(
+        model: Option<&str>,
+        effort: Option<&str>,
+        thinking: Option<&str>,
+    ) -> LaunchRequest {
+        LaunchRequest {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            thinking: thinking.map(str::to_string),
+            ..request()
+        }
+    }
+
+    #[test]
+    fn neither_setting_plans_exactly_what_0_2_0_planned() {
+        // COMMON_ARGS and BRIDGE_ARGS are the 0.2.0 argv written out literally.
+        let plan = plan_of(request());
+        let mut expected = owned(COMMON_ARGS);
+        expected.push("-".to_string());
+        assert_eq!(plan.args, expected);
+        assert!(plan.env_set.is_empty());
+        assert_eq!(
+            plan.files,
+            vec![DriverFile {
+                name: "instructions.md".to_string(),
+                contents: SYSTEM_PROMPT.to_string(),
+            }]
+        );
+        assert_eq!(plan.stdin, Some(b"Do the thing.".to_vec()));
+
+        let mut model = with_settings(Some("gpt-5.6-luna"), None, None);
+        model.bridge = Some(bridge());
+        let mut expected = owned(COMMON_ARGS);
+        expected.extend(owned(BRIDGE_ARGS));
+        expected.extend(owned(&["-m", "gpt-5.6-luna", "-"]));
+        assert_eq!(plan_of(model).args, expected);
+    }
+
+    #[test]
+    fn each_effort_is_one_override_in_place() {
+        for model in [Some("gpt-5.6-luna"), None] {
+            for effort in EFFORTS {
+                let mut request = with_settings(model, Some(effort), None);
+                request.bridge = Some(bridge());
+                let mut expected = owned(COMMON_ARGS);
+                expected.extend(owned(BRIDGE_ARGS));
+                expected.push("-c".to_string());
+                expected.push(format!("model_reasoning_effort=\"{effort}\""));
+                if let Some(model) = model {
+                    expected.extend(owned(&["-m", model]));
+                }
+                expected.push("-".to_string());
+                let args = plan_of(request).args;
+                assert_eq!(args, expected, "{model:?} {effort}");
+                assert_eq!(
+                    args.iter()
+                        .filter(|arg| arg.starts_with("model_reasoning_effort="))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_effort_override_comes_before_the_summary_override() {
+        let mut request = with_settings(None, Some("low"), None);
+        request.config = Some(r#"{"reasoning_summary":"detailed"}"#.to_string());
+        let mut expected = owned(COMMON_ARGS);
+        expected.extend(owned(&[
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "-c",
+            "model_reasoning_summary=\"detailed\"",
+            "-",
+        ]));
+        assert_eq!(plan_of(request).args, expected);
+    }
+
+    #[test]
+    fn reasoning_effort_in_the_config_is_refused_naming_inference_effort() {
+        for (config, message) in [
+            (
+                r#"{"reasoning_effort":"high"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"enabled","reasoning_summary":"auto"}"#,
+                "driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"x","reasoning_effort":"y"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"effort":"low"}"#,
+                "driver: unrecognised inference.driver.config key(s): effort. Accepted keys: reasoning_summary",
+            ),
+        ] {
+            let mut request = request();
+            request.config = Some(config.to_string());
+            assert_eq!(refusal_of(request), message, "{config}");
+        }
+    }
+
+    #[test]
+    fn an_effort_codex_does_not_send_as_written_is_refused() {
+        for effort in ["ultra", "persistent", "bogus", "HIGH"] {
+            assert_eq!(
+                refusal_of(with_settings(None, Some(effort), None)),
+                format!(
+                    "driver: effort {effort} is not available on the harness's default model; driver-codex-cli takes effort none, minimal, low, medium, high, xhigh, max there"
+                )
+            );
+        }
+        assert_eq!(
+            refusal_of(with_settings(Some(" gpt-5.6-luna "), Some("ultra"), None)),
+            "driver: effort ultra is not available on gpt-5.6-luna; driver-codex-cli takes effort none, minimal, low, medium, high, xhigh, max there"
+        );
+    }
+
+    #[test]
+    fn thinking_is_refused_on_every_model() {
+        for thinking in ["enabled", "disabled"] {
+            assert_eq!(
+                refusal_of(with_settings(None, None, Some(thinking))),
+                format!(
+                    "driver: thinking: {thinking} is not available on the harness's default model, which takes no thinking setting; remove inference.thinking"
+                )
+            );
+        }
+        assert_eq!(
+            refusal_of(with_settings(Some("gpt-5.6-luna"), Some("low"), Some("enabled"))),
+            "driver: thinking: enabled is not available on gpt-5.6-luna, which takes no thinking setting; remove inference.thinking"
+        );
+        assert_eq!(
+            refusal_of(with_settings(None, None, Some("adaptive"))),
+            "driver: thinking must be enabled or disabled, got \"adaptive\""
+        );
+    }
+
+    #[test]
+    fn a_refused_setting_is_reported_before_the_bridge_and_session_checks() {
+        let mut request = resumed();
+        request.effort = Some("ultra".to_string());
+        request.session.id = String::new();
+        request.bridge.as_mut().unwrap().server_name = String::new();
+        assert!(refusal_of(request).starts_with("driver: effort ultra is not available"));
+    }
+
+    #[test]
+    fn the_manifest_declares_exactly_the_settings_the_code_takes() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        let settings = manifest["inference_settings"]
+            .as_mapping()
+            .expect("inference_settings: is a mapping");
+        let effort: Vec<&str> = manifest["inference_settings"]["effort"]
+            .as_sequence()
+            .expect("inference_settings.effort is a list")
+            .iter()
+            .map(|word| word.as_str().expect("a word"))
+            .collect();
+        assert_eq!(effort, INFERENCE_EFFORTS);
+        assert_eq!(declared_for(None).effort, INFERENCE_EFFORTS);
+        assert!(declared_for(Some("gpt-5.6-luna")).thinking.is_empty());
+        assert_eq!(settings.len(), 1, "codex declares no thinking setting");
+        assert!(
+            manifest.get("models").is_none(),
+            "codex declares no models:"
+        );
     }
 }

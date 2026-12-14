@@ -651,6 +651,7 @@ name = "driver-claude-code"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "wit-bindgen 0.59.0",
 ]
 
@@ -659,6 +660,7 @@ name = "driver-codex-cli"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "wit-bindgen 0.59.0",
 ]
 
@@ -682,6 +684,7 @@ name = "driver-grok-build"
 version = "0.0.0"
 dependencies = [
  "serde_json",
+ "serde_norway",
  "wit-bindgen 0.59.0",
 ]
 

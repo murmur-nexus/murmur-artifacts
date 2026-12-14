@@ -27,7 +27,9 @@ const VERSION_ARGS: &[&str] = &["--version"];
 /// The `claude` releases this driver release was tested against. An untested version is a
 /// warning at run time, never a refusal, so this list documents what was measured rather than
 /// gating anything.
-const TESTED_VERSIONS: &[&str] = &["2.1.277", "2.1.278", "2.1.314", "2.1.316", "2.1.319"];
+const TESTED_VERSIONS: &[&str] = &[
+    "2.1.277", "2.1.278", "2.1.314", "2.1.316", "2.1.319", "2.1.346",
+];
 
 /// The words `claude` uses when it refuses to bypass its permission prompts as root or under
 /// sudo. Matched rather than the flag it names, which is not the one the driver passes.
@@ -70,6 +72,24 @@ const API_HOST: &str = "api.anthropic.com";
 /// and Nexus never sees the task, so no capsule is served by keeping it.
 /// `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is not set: it would also remove background subagents.
 const SCHEDULER_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_CRON", "1");
+
+/// The variable that sets `output_config.effort`, set to the manifest's `inference.effort`
+/// whenever the request carries one. `claude` ranks it above `--effort`, and the runtime applies
+/// a plan's `env_set` after the capsule's `env.allow` values, so setting it to the same word as
+/// the flag is what keeps a capsule that allows `CLAUDE_CODE_EFFORT_LEVEL` from overriding the
+/// manifest (`drivers/HARNESS_SETTINGS.md`, "Precedence").
+const EFFORT_LEVEL_VAR: &str = "CLAUDE_CODE_EFFORT_LEVEL";
+
+/// Set whenever the request carries `inference.thinking`. At `1` the variable outranks
+/// `--thinking` and leaves `thinking` out of the request; `0` is measured to change nothing, so
+/// it neutralises a capsule's value without touching what the flag sends. `env_set` cannot
+/// remove a variable, only overwrite it.
+const THINKING_NEUTRAL: (&str, &str) = ("CLAUDE_CODE_DISABLE_THINKING", "0");
+
+/// Set whenever the request carries `inference.effort` or `inference.thinking`. A JSON body
+/// merged into every request, it outranks every flag, variable and setting for both fields; `{}`
+/// is measured to change nothing, so it neutralises a capsule's value.
+const EXTRA_BODY_NEUTRAL: (&str, &str) = ("CLAUDE_CODE_EXTRA_BODY", "{}");
 
 /// The bare bridged tool name that carries the `nexus` command when the capsule grants it in
 /// `capabilities.shell.allow`.
@@ -201,6 +221,12 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub model: Option<String>,
+    /// The manifest's `inference.effort`, the provider's own word, unchanged; `None` when the
+    /// manifest sets none.
+    pub effort: Option<String>,
+    /// The manifest's `inference.thinking`: `enabled` or `disabled`; `None` when the manifest
+    /// sets none.
+    pub thinking: Option<String>,
     pub system_prompt: String,
     pub config: Option<String>,
     pub bridge: Option<Bridge>,
@@ -573,6 +599,24 @@ const ACCEPTED_CONFIG_KEYS: &[&str] = &[PROMPT_SUGGESTIONS_KEY];
 /// The key that turns on `claude`'s suggested next prompt.
 const PROMPT_SUGGESTIONS_KEY: &str = "prompt_suggestions";
 
+/// The keys that once set effort or thinking here, each with the manifest field that sets it
+/// now. A capsule still carrying one is refused with a message naming that field, rather than
+/// with the generic unknown-key message. Checked in this order, so `reasoning_effort` is the one
+/// reported when both are present.
+const MOVED_CONFIG_KEYS: &[(&str, &str)] = &[
+    ("reasoning_effort", "inference.effort"),
+    ("thinking", "inference.thinking"),
+];
+
+/// `keys` joined for a refusal, or `none` when there are none.
+fn listed(keys: &[&str]) -> String {
+    if keys.is_empty() {
+        "none".to_string()
+    } else {
+        keys.join(", ")
+    }
+}
+
 /// The dials read from `inference.driver.config`. An unconfigured capsule gets
 /// [`DriverConfig::default`]: every dial off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -602,18 +646,28 @@ pub fn parse_driver_config(config: Option<&str>) -> Result<DriverConfig, String>
         return Err("driver: inference.driver.config must be a JSON object".to_string());
     };
 
-    let unrecognised = config
+    if let Some((key, field)) = MOVED_CONFIG_KEYS
+        .iter()
+        .find(|(key, _)| config.contains_key(*key))
+    {
+        return Err(format!(
+            "driver: inference.driver.config key {key} is not read; set {field} in the capsule's murmur.yaml instead"
+        ));
+    }
+
+    let mut unrecognised = config
         .keys()
         .filter(|key| !ACCEPTED_CONFIG_KEYS.contains(&key.as_str()))
         .cloned()
         .collect::<Vec<_>>();
     if !unrecognised.is_empty() {
-        // `config` is a serde_json Map, i.e. sorted, so the offending keys come out in a stable
-        // order and one manifest fix clears every one of them.
+        // Sorted, so the offending keys come out in a stable order and one manifest fix clears
+        // every one of them.
+        unrecognised.sort();
         return Err(format!(
             "driver: unrecognised inference.driver.config key(s): {}. Accepted keys: {}",
             unrecognised.join(", "),
-            ACCEPTED_CONFIG_KEYS.join(", ")
+            listed(ACCEPTED_CONFIG_KEYS)
         ));
     }
 
@@ -633,6 +687,211 @@ fn parse_prompt_suggestions(value: Option<&Value>) -> Result<bool, String> {
     }
 }
 
+// ── `inference.effort` and `inference.thinking` ──────────────────────────────
+//
+// What `claude` 2.1.346 does with each value, per model, is measured in
+// `drivers/HARNESS_SETTINGS.md`. The tables below declare exactly the values that reach the
+// request as written; `murmur.yaml`'s `inference_settings:` and `models:` say the same, and a
+// unit test holds the two equal. A value outside them is refused, never dropped or translated.
+
+/// The artifact name a refusal names as the driver that does not take a value.
+const DRIVER_NAME: &str = "driver-claude-code";
+
+/// What a refusal calls the model when the request names none.
+const HARNESS_DEFAULT_MODEL: &str = "the harness's default model";
+
+/// A thinking setting, as `inference.thinking` and `--thinking` both spell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    Enabled,
+    Disabled,
+}
+
+impl Thinking {
+    /// Both settings, in the order a refusal lists them.
+    const ALL: [Thinking; 2] = [Thinking::Enabled, Thinking::Disabled];
+
+    /// The word the manifest and `--thinking` use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Thinking::Enabled => "enabled",
+            Thinking::Disabled => "disabled",
+        }
+    }
+}
+
+/// The effort and thinking values the driver takes for one model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declared {
+    /// Each `inference.effort` word passed on as `--effort`; empty takes no effort.
+    pub effort: &'static [&'static str],
+    /// Each `inference.thinking` setting passed on as `--thinking`; empty takes none.
+    pub thinking: &'static [Thinking],
+}
+
+/// Every effort level `claude` sends as written on the models that take all five.
+const ALL_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Both thinking settings: `--thinking disabled` sends `{type: disabled}` on every listed model.
+const BOTH_THINKING: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+
+/// The models whose row differs from [`HARNESS_DEFAULT_SETTINGS`], in `murmur.yaml`'s order.
+///
+/// - `claude-opus-4-6` and `claude-sonnet-4-6` leave out `xhigh`: `claude` sends `high` for it.
+/// - `claude-opus-4-5` also leaves out `max`, which `claude` sends as `high` there.
+/// - `claude-sonnet-4-5` and `claude-haiku-4-5` take no effort: `claude` sends no
+///   `output_config` on them for any value.
+const MODEL_SETTINGS: &[(&str, Declared)] = &[
+    (
+        "claude-opus-5",
+        Declared {
+            effort: ALL_EFFORTS,
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-sonnet-5",
+        Declared {
+            effort: ALL_EFFORTS,
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-opus-4-8",
+        Declared {
+            effort: ALL_EFFORTS,
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-opus-4-7",
+        Declared {
+            effort: ALL_EFFORTS,
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-opus-4-6",
+        Declared {
+            effort: &["low", "medium", "high", "max"],
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-sonnet-4-6",
+        Declared {
+            effort: &["low", "medium", "high", "max"],
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-opus-4-5",
+        Declared {
+            effort: &["low", "medium", "high"],
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-sonnet-4-5",
+        Declared {
+            effort: &[],
+            thinking: BOTH_THINKING,
+        },
+    ),
+    (
+        "claude-haiku-4-5",
+        Declared {
+            effort: &[],
+            thinking: BOTH_THINKING,
+        },
+    ),
+];
+
+/// What every other model takes, and a request with no model: all five efforts, and thinking
+/// `enabled` only. On the fable ids, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`,
+/// an id `claude` has no entry for and no `--model`, `--thinking disabled` still sends
+/// `adaptive`, silently, so `disabled` is not declared there.
+const HARNESS_DEFAULT_SETTINGS: Declared = Declared {
+    effort: ALL_EFFORTS,
+    thinking: &[Thinking::Enabled],
+};
+
+/// The row for `model`: the [`MODEL_SETTINGS`] entry whose id equals the trimmed model exactly,
+/// else [`HARNESS_DEFAULT_SETTINGS`], which a blank or absent model also gets.
+pub fn declared_for(model: Option<&str>) -> Declared {
+    model_arg(model)
+        .and_then(|model| MODEL_SETTINGS.iter().find(|(id, _)| *id == model))
+        .map_or(HARNESS_DEFAULT_SETTINGS, |(_, declared)| *declared)
+}
+
+/// The request's effort and thinking once both are known to be declared for its model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settings {
+    effort: Option<&'static str>,
+    thinking: Option<Thinking>,
+}
+
+/// Holds the request's `effort` and `thinking` to [`declared_for`] its model, in that order after
+/// thinking's own spelling, and refuses the first one the row does not take.
+fn check_settings(request: &LaunchRequest) -> Result<Settings, String> {
+    let thinking = match request.thinking.as_deref() {
+        None => None,
+        Some(given) => Some(
+            Thinking::ALL
+                .into_iter()
+                .find(|thinking| thinking.as_str() == given)
+                .ok_or_else(|| {
+                    format!(
+                        "driver: thinking must be enabled or disabled, got {}",
+                        Value::from(given)
+                    )
+                })?,
+        ),
+    };
+    let declared = declared_for(request.model.as_deref());
+    let on = model_arg(request.model.as_deref()).unwrap_or(HARNESS_DEFAULT_MODEL);
+
+    let effort = match request.effort.as_deref() {
+        None => None,
+        Some(given) => Some(
+            declared
+                .effort
+                .iter()
+                .copied()
+                .find(|effort| *effort == given)
+                .ok_or_else(|| {
+                    if declared.effort.is_empty() {
+                        format!(
+                            "driver: effort {given} is not available on {on}, which takes no effort; remove inference.effort"
+                        )
+                    } else {
+                        format!(
+                            "driver: effort {given} is not available on {on}; {DRIVER_NAME} takes effort {} there",
+                            declared.effort.join(", ")
+                        )
+                    }
+                })?,
+        ),
+    };
+    if let Some(thinking) = thinking {
+        if !declared.thinking.contains(&thinking) {
+            let given = thinking.as_str();
+            return Err(if declared.thinking.is_empty() {
+                format!(
+                    "driver: thinking: {given} is not available on {on}, which takes no thinking setting; remove inference.thinking"
+                )
+            } else {
+                let takes: Vec<&str> = declared.thinking.iter().map(|t| t.as_str()).collect();
+                format!(
+                    "driver: thinking: {given} is not available on {on}; {DRIVER_NAME} takes thinking {} there",
+                    takes.join(", ")
+                )
+            });
+        }
+    }
+    Ok(Settings { effort, thinking })
+}
+
 // ── launch ───────────────────────────────────────────────────────────────────
 
 /// What one accepted `launch` produced: the plan that spawns the harness, and the context its
@@ -645,12 +904,14 @@ pub struct Launched {
 
 /// Plans one turn.
 ///
-/// `inference.driver.config` is read first, once, before anything is planned: a config
-/// [`parse_driver_config`] refuses is this function's only `Err`, and its message is what the
-/// runtime reports. Every request with an accepted config is plannable.
+/// `inference.driver.config` is read first, once, then the request's `effort` and `thinking`
+/// are held to what the driver declares for its model, all before anything is planned. A
+/// refusal by [`parse_driver_config`] or [`check_settings`] is this function's only `Err`, and
+/// its message is what the runtime reports.
 pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     let config = parse_driver_config(request.config.as_deref())?;
-    let args = build_args(&request, &config);
+    let settings = check_settings(&request)?;
+    let args = build_args(&request, &config, settings);
     let files = match request.bridge.as_ref() {
         Some(bridge) => vec![DriverFile {
             name: MCP_CONFIG_FILE_NAME.to_string(),
@@ -661,9 +922,7 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
 
     let plan = LaunchPlan {
         args,
-        // Only the scheduler switch, on every plan: everything else in the harness's environment
-        // comes from `capabilities.env.allow`, so the operator decides every other value.
-        env_set: vec![(SCHEDULER_OFF.0.to_string(), SCHEDULER_OFF.1.to_string())],
+        env_set: env_set(settings),
         files,
         stdin: Some(stdin_line(&request.task)),
         // `--input-format stream-json` reads messages until stdin closes, and closing it is how
@@ -677,6 +936,25 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     })
 }
 
+/// The variables the plan sets, in order: the scheduler switch on every plan, then
+/// [`EFFORT_LEVEL_VAR`] when effort is set, [`THINKING_NEUTRAL`] when thinking is set and
+/// [`EXTRA_BODY_NEUTRAL`] when either is. Everything else in the harness's environment comes
+/// from `capabilities.env.allow`, so with neither set the operator decides every other value.
+fn env_set(settings: Settings) -> Vec<(String, String)> {
+    let pair = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
+    let mut env = vec![pair(SCHEDULER_OFF)];
+    if let Some(effort) = settings.effort {
+        env.push(pair((EFFORT_LEVEL_VAR, effort)));
+    }
+    if settings.thinking.is_some() {
+        env.push(pair(THINKING_NEUTRAL));
+    }
+    if settings.effort.is_some() || settings.thinking.is_some() {
+        env.push(pair(EXTRA_BODY_NEUTRAL));
+    }
+    env
+}
+
 /// The full argument list after `claude`.
 ///
 /// `--print` with `--output-format stream-json --verbose` is the non-interactive streaming mode;
@@ -687,7 +965,9 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
 ///
 /// `--prompt-suggestions true` follows `--setting-sources ""` only when the config turned
 /// suggestions on, so an unconfigured turn's argv is exactly what it was before the key existed.
-fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
+/// `--effort <E>` and then `--thinking <T>` follow, each only when the request sets it, and
+/// before `--model`.
+fn build_args(request: &LaunchRequest, config: &DriverConfig, settings: Settings) -> Vec<String> {
     let mut args: Vec<String> = [
         "--print",
         "--output-format",
@@ -706,6 +986,15 @@ fn build_args(request: &LaunchRequest, config: &DriverConfig) -> Vec<String> {
     if config.prompt_suggestions {
         args.push("--prompt-suggestions".to_string());
         args.push("true".to_string());
+    }
+
+    if let Some(effort) = settings.effort {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
+    if let Some(thinking) = settings.thinking {
+        args.push("--thinking".to_string());
+        args.push(thinking.as_str().to_string());
     }
 
     if let Some(model) = model_arg(request.model.as_deref()) {
@@ -1805,6 +2094,8 @@ mod wasm_driver {
     fn to_request(request: LaunchRequest) -> super::LaunchRequest {
         super::LaunchRequest {
             model: request.model,
+            effort: request.effort,
+            thinking: request.thinking,
             system_prompt: request.system_prompt,
             config: request.config,
             bridge: request.bridge.map(to_bridge),
@@ -1967,6 +2258,8 @@ mod tests {
     fn request() -> LaunchRequest {
         LaunchRequest {
             model: None,
+            effort: None,
+            thinking: None,
             system_prompt: SYSTEM_PROMPT.to_string(),
             config: None,
             bridge: None,
@@ -2020,7 +2313,8 @@ mod tests {
                 "2.1.278".to_string(),
                 "2.1.314".to_string(),
                 "2.1.316".to_string(),
-                "2.1.319".to_string()
+                "2.1.319".to_string(),
+                "2.1.346".to_string()
             ]
         );
         assert_eq!(description.interrupt, InterruptMethod::StdinMessage);
@@ -4906,6 +5200,373 @@ mod tests {
                 vec![note_for(line)],
                 "{line}"
             );
+        }
+    }
+
+    // ── inference.effort and inference.thinking ──────────────────────────────
+
+    fn with_settings(
+        model: Option<&str>,
+        effort: Option<&str>,
+        thinking: Option<&str>,
+    ) -> LaunchRequest {
+        LaunchRequest {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            thinking: thinking.map(str::to_string),
+            ..request()
+        }
+    }
+
+    fn plan_of(request: LaunchRequest) -> LaunchPlan {
+        launch(request).expect("launch plans the request").plan
+    }
+
+    fn refusal_of(request: LaunchRequest) -> String {
+        launch(request).expect_err("launch must refuse the request")
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn strs(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// The argv 0.14.0 planned for `request()` with `model`, written out literally.
+    fn release_0_14_0_args(model: Option<&str>) -> Vec<String> {
+        let mut args = strs(&[
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--include-partial-messages",
+            "--setting-sources",
+            "",
+        ]);
+        if let Some(model) = model {
+            args.extend(strs(&["--model", model]));
+        }
+        args.extend(strs(&[
+            "--session-id",
+            SESSION_ID,
+            "--tools",
+            "",
+            "--system-prompt",
+            SYSTEM_PROMPT,
+        ]));
+        args
+    }
+
+    /// Where the flags after `--setting-sources ""` start.
+    const AFTER_SETTING_SOURCES: usize = 9;
+
+    #[test]
+    fn neither_setting_plans_exactly_what_0_14_0_planned() {
+        for model in [Some("claude-sonnet-5"), None] {
+            let plan = plan_of(with_settings(model, None, None));
+            assert_eq!(plan.args, release_0_14_0_args(model), "{model:?}");
+            assert_eq!(plan.env_set, pairs(&[("CLAUDE_CODE_DISABLE_CRON", "1")]));
+            assert_eq!(plan.files, Vec::new());
+            assert_eq!(plan.stdin, Some(stdin_line("Do the thing.")));
+            assert!(plan.keep_stdin_open);
+            assert_eq!(plan.interrupt_stdin, Some(interrupt_message(SESSION_ID)));
+        }
+    }
+
+    #[test]
+    fn each_effort_with_no_model_is_one_flag_and_the_variable() {
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let plan = plan_of(with_settings(None, Some(effort), None));
+            let mut expected = release_0_14_0_args(None);
+            expected.splice(
+                AFTER_SETTING_SOURCES..AFTER_SETTING_SOURCES,
+                strs(&["--effort", effort]),
+            );
+            assert_eq!(plan.args, expected, "{effort}");
+            assert_eq!(
+                plan.env_set,
+                pairs(&[
+                    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                    ("CLAUDE_CODE_EFFORT_LEVEL", effort),
+                    ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+                ]),
+                "{effort}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_and_thinking_go_before_the_model_in_that_order() {
+        let plan = plan_of(with_settings(
+            Some("claude-sonnet-5"),
+            Some("low"),
+            Some("disabled"),
+        ));
+        let mut expected = release_0_14_0_args(Some("claude-sonnet-5"));
+        expected.splice(
+            AFTER_SETTING_SOURCES..AFTER_SETTING_SOURCES,
+            strs(&["--effort", "low", "--thinking", "disabled"]),
+        );
+        assert_eq!(plan.args, expected);
+        assert_eq!(
+            plan.env_set,
+            pairs(&[
+                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", "low"),
+                ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+                ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn thinking_enabled_alone_is_taken_on_a_model_that_cannot_turn_it_off() {
+        let plan = plan_of(with_settings(
+            Some("claude-opus-5-5"),
+            None,
+            Some("enabled"),
+        ));
+        let mut expected = release_0_14_0_args(Some("claude-opus-5-5"));
+        expected.splice(
+            AFTER_SETTING_SOURCES..AFTER_SETTING_SOURCES,
+            strs(&["--thinking", "enabled"]),
+        );
+        assert_eq!(plan.args, expected);
+        assert_eq!(
+            plan.env_set,
+            pairs(&[
+                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+                ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn max_is_taken_on_claude_opus_4_6() {
+        let plan = plan_of(with_settings(Some("claude-opus-4-6"), Some("max"), None));
+        let mut expected = release_0_14_0_args(Some("claude-opus-4-6"));
+        expected.splice(
+            AFTER_SETTING_SOURCES..AFTER_SETTING_SOURCES,
+            strs(&["--effort", "max"]),
+        );
+        assert_eq!(plan.args, expected);
+        assert_eq!(
+            plan.env_set,
+            pairs(&[
+                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", "max"),
+                ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn effort_follows_prompt_suggestions() {
+        let mut request = with_settings(None, Some("high"), None);
+        request.config = Some(r#"{"prompt_suggestions":true}"#.to_string());
+        let plan = plan_of(request);
+        let mut expected = release_0_14_0_args(None);
+        expected.splice(
+            AFTER_SETTING_SOURCES..AFTER_SETTING_SOURCES,
+            strs(&["--prompt-suggestions", "true", "--effort", "high"]),
+        );
+        assert_eq!(plan.args, expected);
+        assert_eq!(
+            plan.env_set,
+            pairs(&[
+                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                ("CLAUDE_CODE_EFFORT_LEVEL", "high"),
+                ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_model_with_surrounding_blanks_gets_its_row() {
+        let plan = plan_of(with_settings(
+            Some(" claude-sonnet-5 "),
+            None,
+            Some("disabled"),
+        ));
+        assert_eq!(
+            value_after(&plan.args, "--thinking").as_deref(),
+            Some("disabled")
+        );
+        assert_eq!(declared_for(Some("  ")), HARNESS_DEFAULT_SETTINGS);
+        assert_eq!(
+            declared_for(Some("CLAUDE-SONNET-5")),
+            HARNESS_DEFAULT_SETTINGS
+        );
+    }
+
+    #[test]
+    fn a_moved_config_key_is_refused_naming_the_manifest_field() {
+        let cases = [
+            (
+                r#"{"reasoning_effort":"high"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"enabled"}"#,
+                "driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"thinking":"x","reasoning_effort":"y"}"#,
+                "driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead",
+            ),
+            (
+                r#"{"effort":"low"}"#,
+                "driver: unrecognised inference.driver.config key(s): effort. Accepted keys: prompt_suggestions",
+            ),
+        ];
+        for (config, message) in cases {
+            let mut request = request();
+            request.config = Some(config.to_string());
+            assert_eq!(refusal_of(request), message, "{config}");
+        }
+    }
+
+    #[test]
+    fn a_thinking_word_other_than_enabled_or_disabled_is_refused() {
+        assert_eq!(
+            refusal_of(with_settings(None, None, Some("adaptive"))),
+            "driver: thinking must be enabled or disabled, got \"adaptive\""
+        );
+    }
+
+    #[test]
+    fn thinking_disabled_is_refused_where_claude_still_sends_adaptive() {
+        for (model, on) in [
+            (Some("claude-opus-5-5"), "claude-opus-5-5"),
+            (Some("claude-opus-9-9"), "claude-opus-9-9"),
+            (None, "the harness's default model"),
+        ] {
+            assert_eq!(
+                refusal_of(with_settings(model, None, Some("disabled"))),
+                format!(
+                    "driver: thinking: disabled is not available on {on}; driver-claude-code takes thinking enabled there"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_effort_the_model_does_not_take_is_refused_with_its_list() {
+        assert_eq!(
+            refusal_of(with_settings(Some("claude-opus-4-6"), Some("xhigh"), None)),
+            "driver: effort xhigh is not available on claude-opus-4-6; driver-claude-code takes effort low, medium, high, max there"
+        );
+        assert_eq!(
+            refusal_of(with_settings(Some("claude-haiku-4-5"), Some("low"), None)),
+            "driver: effort low is not available on claude-haiku-4-5, which takes no effort; remove inference.effort"
+        );
+        assert_eq!(
+            refusal_of(with_settings(None, Some("ultracode"), None)),
+            "driver: effort ultracode is not available on the harness's default model; driver-claude-code takes effort low, medium, high, xhigh, max there"
+        );
+    }
+
+    #[test]
+    fn a_refused_config_is_reported_before_a_refused_setting() {
+        let mut request = with_settings(None, Some("bogus"), None);
+        request.config = Some(r#"{"thinking":"enabled"}"#.to_string());
+        assert_eq!(
+            refusal_of(request),
+            "driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead"
+        );
+    }
+
+    #[test]
+    fn a_refused_effort_is_reported_before_a_refused_thinking() {
+        assert_eq!(
+            refusal_of(with_settings(
+                Some("claude-haiku-5-5"),
+                Some("none"),
+                Some("disabled")
+            )),
+            "driver: effort none is not available on claude-haiku-5-5; driver-claude-code takes effort low, medium, high, xhigh, max there"
+        );
+    }
+
+    #[test]
+    fn declared_model_scope_matches_the_code() {
+        // murmur reads `serves_only_listed_models` to decide whether a capsule naming a model
+        // outside `models:` is refused at launch. `launch` plans any model id: an unlisted one
+        // takes HARNESS_DEFAULT_SETTINGS rather than being refused.
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        assert_eq!(
+            manifest["serves_only_listed_models"].as_bool(),
+            Some(false),
+            "drivers/driver-claude-code/murmur.yaml must declare serves_only_listed_models: false"
+        );
+        for model in ["claude-sonnet-5", "claude-opus-9-9"] {
+            assert!(
+                launch(with_settings(Some(model), Some("high"), Some("enabled"))).is_ok(),
+                "{model} must be plannable"
+            );
+        }
+    }
+
+    /// The effort and thinking lists of one `murmur.yaml` block.
+    fn manifest_lists(block: &serde_norway::Value) -> (Vec<String>, Vec<String>) {
+        let words = |key: &str| -> Vec<String> {
+            block[key]
+                .as_sequence()
+                .unwrap_or_else(|| panic!("{key} must be a list in {block:?}"))
+                .iter()
+                .map(|word| word.as_str().expect("a word").to_string())
+                .collect()
+        };
+        (words("effort"), words("thinking"))
+    }
+
+    fn code_lists(declared: Declared) -> (Vec<String>, Vec<String>) {
+        (
+            declared.effort.iter().map(|e| e.to_string()).collect(),
+            declared
+                .thinking
+                .iter()
+                .map(|t| t.as_str().to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_manifest_declares_exactly_the_settings_the_code_takes() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        assert_eq!(
+            manifest_lists(&manifest["inference_settings"]),
+            code_lists(HARNESS_DEFAULT_SETTINGS),
+            "inference_settings: must equal HARNESS_DEFAULT_SETTINGS"
+        );
+        let models = manifest["models"]
+            .as_mapping()
+            .expect("models: is a mapping");
+        let listed: Vec<&str> = models
+            .keys()
+            .map(|id| id.as_str().expect("an id"))
+            .collect();
+        let coded: Vec<&str> = MODEL_SETTINGS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            listed, coded,
+            "models: must list MODEL_SETTINGS' ids in order"
+        );
+        for (id, declared) in MODEL_SETTINGS {
+            let entry = &models[*id];
+            assert_eq!(manifest_lists(entry), code_lists(*declared), "{id}");
+            for limit in ["max_output_tokens", "context_window"] {
+                assert!(entry[limit].as_u64().is_some(), "{id} must carry {limit}");
+            }
         }
     }
 }

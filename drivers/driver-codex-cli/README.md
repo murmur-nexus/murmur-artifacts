@@ -24,26 +24,32 @@ plan. It holds no credential and binds no gateway: the harness authenticates its
 
 ## Which murmur this needs
 
-This artifact exports `murmur:driver/process@0.6.0`, which murmur serves from v0.11.0. The host
-accepts exactly one version of that interface, so `murmur/driver-codex-cli` needs `mur` v0.11.0 or
-later. An older `mur` refuses it at launch with `E-WIT-LEVEL-001`.
+This release exports `murmur:driver/process@0.7.0`, which murmur serves from its first release
+after v0.15.0 (murmur `main` at `a8e3f72f`). The host accepts exactly one version of that
+interface, so an older `mur` refuses this release at launch with `E-WIT-LEVEL-001`, and a `mur`
+serving `@0.7.0` refuses `0.2.0` and earlier, which export `@0.6.0`, the same way.
+
+| murmur | Its process-driver interface | Driver release to pin |
+|---|---|---|
+| `v0.11.0` to `v0.15.0` | `murmur:driver/process@0.6.0` | `0.1.0`, `0.2.0` |
+| the first release after `v0.15.0` (`main` at `a8e3f72f`) | `murmur:driver/process@0.7.0` | `0.3.0` and later |
 
 ## The manifest an operator writes
 
 ```yaml
 artifacts:
   - name: murmur/driver-codex-cli
-    version: "0.2.0"
+    version: "0.3.0"
     runtime: driver
 
 inference:
   transport: process
   model: gpt-5.5                 # optional; blank leaves the choice to codex
+  effort: high                   # optional; see "Effort and thinking" below
   system_prompt_file: ./instructions.md
   driver:
     artifact: murmur/driver-codex-cli
     config:                      # optional; see "Driver config" below
-      reasoning_effort: high
       reasoning_summary: auto
   # command: /usr/local/bin/codex   # optional; overrides the `codex` this driver names
 
@@ -83,32 +89,67 @@ itself, the entry can go.
 
 ## Driver config
 
-`inference.driver.config` accepts two keys. Each value must be a JSON string that is exactly one of
+`inference.driver.config` accepts one key. Its value must be a JSON string that is exactly one of
 the names listed:
 
 | Key | Passed as | Accepted values |
 |---|---|---|
-| `reasoning_effort` | `-c model_reasoning_effort="<value>"` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` |
 | `reasoning_summary` | `-c model_reasoning_summary="<value>"` | `auto`, `concise`, `detailed`, `none` |
 
-The effort list is Codex's own: `impl FromStr for ReasoningEffort` in
-`codex-rs/protocol/src/openai_models.rs` at tag `rust-v0.154.0` (commit `6b9826e3`), the same
-names both tested binaries hold. The
-[config reference](https://developers.openai.com/codex/config-reference) gives no closed list. It
-says "such as `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`", and that the levels available
-depend on the model. Which level a model honours is up to the model.
-`codex` itself accepts any effort string at config load, so this driver's list is what catches a
-typo. The summary list is what `codex` names when it refuses an unknown value.
+The summary list is what `codex` names when it refuses an unknown value. Effort is set by
+`inference.effort`, not here: see [Effort and thinking](#effort-and-thinking).
 
-Absent, `{}` or whitespace means neither flag is passed. Anything else is refused before `codex` is
-started:
+Absent, `{}` or whitespace means no summary flag is passed. Anything else is refused before
+`codex` is started:
 
 | Config | Refusal |
 |---|---|
 | Not JSON | `driver: inference.driver.config is not valid JSON: <error>` |
 | Not an object | `driver: inference.driver.config must be a JSON object` |
-| An unknown key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_effort, reasoning_summary` |
-| A value not in the list (`"high "`, `"HIGH"`, `3`, `null`) | `driver: inference.driver.config '<key>' must be one of <values>, got <value as JSON>` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking`, without `reasoning_effort` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| Any other unknown key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: reasoning_summary` |
+| A value not in the list (`"auto "`, `"AUTO"`, `3`, `null`) | `driver: inference.driver.config 'reasoning_summary' must be one of auto, concise, detailed, none, got <value as JSON>` |
+
+## Effort and thinking
+
+`inference.effort` in the capsule's `murmur.yaml` sets Codex's `model_reasoning_effort`, passed as
+`-c model_reasoning_effort="<E>"` with the word unchanged. Effort is never read from
+`inference.driver.config`. What `codex` sends for each value was measured against `codex` 0.177.1
+and a loopback mock, recorded in [`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md).
+
+| Model | `inference.effort` | `inference.thinking` |
+|---|---|---|
+| every model, and no model | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | none |
+
+`murmur.yaml` declares the same in `inference_settings:`, and lists no `models:`: every model
+probed (`gpt-5.4`, `gpt-4.1`, `mock-model`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-6.2-sol`) sent each of
+the seven words as written. Which of them a real model honours is up to the provider.
+
+| Value | Declared | Why |
+|---|---|---|
+| `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | yes | each reaches `reasoning.effort` as written |
+| `ultra` | no | `codex` never sends it: it sends `medium`, `xhigh` or `max` depending on the model |
+| `persistent` | no | `codex` sends `disabled` for it |
+| any other word | no | `codex` forwards it unchecked, even under `--strict-config` |
+| `inference.thinking` | no value | `codex` has no thinking switch apart from effort; `effort: none` is the provider's word for no reasoning |
+
+Nothing outside the manifest changes the value: no environment variable sets effort, and
+`--ignore-user-config` keeps `config.toml`'s `model_reasoning_effort` out. The driver sets no
+variable for it. With no `inference.effort`, the argv is the same as 0.2.0's with no
+`reasoning_effort`, and the model's own default goes out.
+
+`mur` refuses a value the declaration does not hold at launch, with `E-RUN-070`, before `codex`
+starts. The driver refuses one too, after the driver config and before the bridge and session
+checks:
+
+| Request | Refusal |
+|---|---|
+| `thinking` that is not exactly `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| an effort not in the list | `driver: effort <E> is not available on <model>; driver-codex-cli takes effort none, minimal, low, medium, high, xhigh, max there` |
+| `thinking: enabled` or `disabled` | `driver: thinking: <T> is not available on <model>, which takes no thinking setting; remove inference.thinking` |
+
+`<model>` is the trimmed model id, or `the harness's default model` when the manifest names none.
 
 ## Login check and harness needs
 
@@ -191,7 +232,7 @@ exec --json --skip-git-repo-check --ignore-user-config --strict-config
 -c mcp_servers.<server>.url="<url>"                                   (bridge only)
 -c mcp_servers.<server>.bearer_token_env_var="MURMUR_BRIDGE_TOKEN"    (bridge only)
 -c mcp_servers.<server>.default_tools_approval_mode="approve"        (bridge only)
--c model_reasoning_effort="<level>"                                  (configured only)
+-c model_reasoning_effort="<effort>"                                 (inference.effort only)
 -c model_reasoning_summary="<mode>"                                  (configured only)
 -m <model>                                                           (non-blank model only)
 resume <session id>                                                  (resume only)
@@ -212,6 +253,8 @@ resume <session id>                                                  (resume onl
 | `project_doc_max_bytes=0` | Keeps an `AGENTS.md` in the working directory out |
 | `check_for_update_on_startup=false` | Keeps the version check off the network |
 | `model_instructions_file` | Makes the system prompt Codex's base prompt, replacing its own. `developer_instructions` would only add a message beside Codex's prompt |
+| `model_reasoning_effort` | The manifest's `inference.effort`, unchanged. See [Effort and thinking](#effort-and-thinking) |
+| `model_reasoning_summary` | The driver config's `reasoning_summary` |
 | `mcp_servers.<server>.*` | Registers the bridge under the name murmur hands the driver. `default_tools_approval_mode="approve"` is needed under `approval_policy="never"`: without it every bridged call fails with `MCP tool call requires approval, but approval policy is never` |
 | `-m` | The model, trimmed; a blank model is left to Codex |
 | `resume <id> -` | Continues the thread Codex reported on `thread.started`. A new session puts no id in argv: Codex mints its own |
@@ -388,7 +431,8 @@ unaffected.
 | Token in a private file, not argv | Token in `env-set`, not argv |
 | Session new and resume with the runtime's id | Codex's own id, reported in `thread.started` and stored by the runtime |
 | Stdin control interrupt | `SIGINT`; `classify-exit` reports canceled |
-| Driver config, strict refusals by name | Same rules; keys `reasoning_effort`, `reasoning_summary` |
+| Driver config, strict refusals by name | Same rules; one key, `reasoning_summary` |
+| `inference.effort` and `inference.thinking`, declared per model | `inference.effort` only, the same seven words on every model; no thinking switch |
 | Login check that never echoes the output | `codex login status`, read by exit code and the logged-out line |
 | `harness-needs` paths and hosts | `~/.codex` read-write; `chatgpt.com`, `auth.openai.com` until the live run confirms them |
 | `required-env` HOME, PATH with probes recorded | Same, probes recorded for Codex |
@@ -452,7 +496,11 @@ The gaps, plainly:
 | `0.167.2/` | `codex-cli 0.167.2`, the musl binary from the `openai/codex` release `rust-v0.167.2` | the same |
 | `tarball-0.167.2/` | `codex-cli 0.167.2`, byte-identical copies from the grok/codex recordings tarball | the hardened 0.167.2 flag set with `developer_instructions`, server `murmur_bridge` |
 
-`TESTED_VERSIONS` is `["0.154.0", "0.167.2"]`, the two directories recorded with the exact plan.
+`TESTED_VERSIONS` is `["0.154.0", "0.167.2", "0.177.1"]`: the two directories recorded with the
+exact plan, and 0.177.1, on which the effort probes in
+[`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md) ran with this driver's argv and a `mur run`
+turn under this release, with the full argv the `--disable` list included and `effort: low`,
+sent `reasoning.effort: low` to a loopback mock.
 `tests/golden.rs` asserts every recording's complete event list under three batch partitions, and
 `classify-exit`'s answer for each one with no terminal line. `tests/live/README.md` records the
 probes, the guest runs and the handoff for a live ChatGPT run.

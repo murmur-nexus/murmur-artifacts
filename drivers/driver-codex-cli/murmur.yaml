@@ -1,5 +1,5 @@
 name: driver-codex-cli
-version: 0.2.0
+version: 0.3.0
 runtime: driver
 description: |
   Process driver for OpenAI's Codex CLI. It tells a `transport: process` capsule how to drive
@@ -49,11 +49,22 @@ description: |
   billed (`auth` is reported as `unknown`), and describes a failure only in text, from which its
   kind is read.
 
-  `reasoning_effort` and `reasoning_summary` under `inference.driver.config` set Codex's
-  `model_reasoning_effort` and `model_reasoning_summary`. Any other key, or a value Codex does
-  not name, refuses the turn with a message naming it.
+  `inference.effort` sets Codex's `model_reasoning_effort`, the word passed on unchanged as
+  `-c model_reasoning_effort="<value>"`. The values it takes are the `inference_settings:` block
+  below; `mur` refuses any other at launch, and so does the driver. Codex has no thinking switch
+  apart from effort, so `inference.thinking` is refused; `none` is the effort that asks for no
+  reasoning. `reasoning_summary` stays under `inference.driver.config` and sets
+  `model_reasoning_summary`. `reasoning_effort` and `thinking` there refuse the turn with a
+  message naming `inference.effort` and `inference.thinking`; any other key, or a summary Codex
+  does not name, refuses the turn with a message naming it.
 requires_files:
   - driver_codex_cli.wasm
+
+# The effort values the driver passes on, measured against codex 0.177.1 in
+# drivers/HARNESS_SETTINGS.md; src/lib.rs's INFERENCE_EFFORTS holds the same list. Every model
+# takes the same list, and no thinking setting is declared.
+inference_settings:
+  effort: [none, minimal, low, medium, high, xhigh, max]
 
 # codex's own login is used and no Murmur credential is bound; the capsule entry takes no gateway: block.
 auth:

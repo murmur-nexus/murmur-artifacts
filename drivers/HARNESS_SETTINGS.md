@@ -452,6 +452,7 @@ sets; a `config.toml` `reasoning_summary` changes its `summary` as it does the t
 | that file, `GROK_CONFIG` naming a menu with `high`, `--reasoning-effort high` | the file: `high` refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-grok-config-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-grok-config-yes-flag-high-g46.json) |
 | that file, `GROK_CONFIG_PATH` naming an overlay file with a menu with `high`, `--reasoning-effort high` | the file: `high` refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json) |
 | `GROK_CONFIG_PATH` naming an overlay file with `[models] default_reasoning_effort = "low"`, no flag | the overlay: `low`, so `grok` does read the variable | [captures/grok-1.0.77/grok-config-path-effort-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-path-effort-low-g46.json) |
+| that overlay, no `config.toml`, `--reasoning-effort high` | the flag: `high` | [captures/grok-1.0.77/config-path-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-path-low-flag-high-g46.json) |
 
 ### Recommended declaration
 
@@ -476,7 +477,7 @@ The driver carries `effort: <v>` as `--reasoning-effort <v>`.
 | Setting outside the driver | What it does to the flag | Evidence |
 |---|---|---|
 | `GROK_CONFIG` | nothing: the flag outranks its `models.default_reasoning_effort`, and its `[model."<id>"]` keys change nothing | [captures/grok-1.0.77/grok-config-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/grok-config-low-flag-high-g46.json), [captures/grok-1.0.77/grok-config-no-effort-flag-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-no-effort-flag-low-g46.json), [captures/grok-1.0.77/grok-config-menu-flag-none-g46.json](harness-settings/captures/grok-1.0.77/grok-config-menu-flag-none-g46.json) |
-| `GROK_CONFIG_PATH` | sets effort when no flag is passed; an overlay file does not undo `config.toml`'s `supports_reasoning_effort = false` or its `reasoning_efforts`. With the flag and no `config.toml`: unknown — not probed | [captures/grok-1.0.77/grok-config-path-effort-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-path-effort-low-g46.json), [captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json), [captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json) |
+| `GROK_CONFIG_PATH` | sets effort when no flag is passed; an overlay file does not undo `config.toml`'s `supports_reasoning_effort = false` or its `reasoning_efforts`. With the flag and no `config.toml`, the flag wins: an overlay's `default_reasoning_effort = "low"` with `--reasoning-effort high` sent `high` | [captures/grok-1.0.77/grok-config-path-effort-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-path-effort-low-g46.json), [captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json), [captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json), [captures/grok-1.0.77/config-path-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-path-low-flag-high-g46.json) |
 | `~/.grok/config.toml` `[models] default_reasoning_effort`, `[model."<id>"] reasoning_effort` | nothing: the flag outranks both | [captures/grok-1.0.77/config-toml-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-low-flag-high-g46.json), [captures/grok-1.0.77/config-toml-model-effort-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-model-effort-low-flag-high-g46.json) |
 | `~/.grok/config.toml` `[model."<id>"] supports_reasoning_effort = false` | the flag is ignored with a warning, exit 0, no `effort` sent | [captures/grok-1.0.77/config-toml-no-effort-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-flag-low-g46.json) |
 | `~/.grok/config.toml` `[model."<id>"] reasoning_efforts` | replaces the menu: a value outside it is refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-flag-high-g46.json) |
@@ -490,6 +491,11 @@ login survives the move is unknown — not probed. The driver must therefore
 fail the turn when `grok`'s stderr says `ignoring --effort/--reasoning-effort`, and report a
 refused `--reasoning-effort` as a refused value, rather than report success with an effort that was
 not sent.
+`grok` prints the `ignoring` warning on stderr only, and then ends the turn with a normal `result`,
+so a driver reading stdout cannot see it: a run by hand with `driver-grok-build` 0.3.0's argv,
+`-m grok-4.6 --reasoning-effort low` and that `config.toml` exited 0 with no `effort` in any
+request and no `effort` on stdout. That driver's README names the `config.toml` keys an operator
+who sets `inference.effort` must not set.
 
 ### Unknowns
 
@@ -502,6 +508,9 @@ not sent.
 | Behaviour under a SuperGrok (grok.com) login | not probed: would send the operator's login to a test endpoint or spend a subscription turn |
 
 ## What the shipped drivers do today
+
+The rows below describe the releases named in each heading; each driver's README section "Effort
+and thinking" describes the current one.
 
 ### driver-claude-code 0.14.0
 

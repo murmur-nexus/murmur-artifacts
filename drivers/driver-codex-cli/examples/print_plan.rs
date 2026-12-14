@@ -4,6 +4,7 @@
 //! ```text
 //! cargo run -q -p driver-codex-cli --example print_plan -- --out <dir> \
 //!     [--mode new|resume] [--session <id>] [--model <name>] [--config <json>] \
+//!     [--effort <word>] [--thinking <word>] \
 //!     [--server <name> --url <url> --token <token>] \
 //!     --system-prompt-file <file> --task-file <file>
 //! ```
@@ -47,6 +48,8 @@ fn main() -> ExitCode {
     });
     let request = LaunchRequest {
         model: flags.get("model").cloned(),
+        effort: flags.get("effort").cloned(),
+        thinking: flags.get("thinking").cloned(),
         system_prompt: read("system-prompt-file"),
         config: flags.get("config").cloned(),
         bridge,

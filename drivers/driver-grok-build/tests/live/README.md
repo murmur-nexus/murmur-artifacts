@@ -59,6 +59,10 @@ python3 -I $L/run_plan.py $S/rec12/plan.json /space/scratch/grok-101a/bin/grok $
   /usr/bin:/bin http://127.0.0.1:28731/v1 $S/rec12/work $S/rec12/12-bridge-image-result
 ```
 
+The command is the 0.2.0 one. From 0.3.0 the driver refuses `reasoning_effort` in the config;
+the same plan comes from `-` in its place and `low -` appended as the effort and thinking
+arguments.
+
 The first recording, on 2026-11-11 under `/space/scratch/grok-101a/rec12`, ran the same plan with
 the agent body a fixed line, `You are a Murmur capsule.`. On a new session the override replaces
 the body, and the two streams are the same line for line once `uuid`, `cwd`, message ids and
