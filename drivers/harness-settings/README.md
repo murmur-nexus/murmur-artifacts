@@ -221,3 +221,5 @@ Each row above runs for every model in `CLAUDE_MODELS` (`claude-fable-5-2`, `cla
 | `config-toml-no-effort-grok-home-elsewhere-flag-low-g46` | that file, `GROK_HOME` naming an empty dir, and `--reasoning-effort low` |
 | `config-toml-menu-base-g46`, `config-toml-menu-flag-<none\|low\|high>-g46` | `~/.grok/config.toml` `[model."grok-4.6"] reasoning_efforts = [{value = "none"}, {value = "low", default = true}]`, alone or with `--reasoning-effort <v>` |
 | `grok-config-menu-flag-none-g46` | the same menu through `GROK_CONFIG`, with `--reasoning-effort none` |
+| `grok-config-path-effort-low-g46` | `GROK_CONFIG_PATH` naming an overlay file with `[models] default_reasoning_effort = "low"`, no flag |
+| `config-toml-menu-grok-config-yes-flag-high-g46`, `config-toml-menu-config-path-yes-flag-high-g46` | the menu file, an overlay through `GROK_CONFIG` or `GROK_CONFIG_PATH` naming a menu with `high`, and `--reasoning-effort high` |

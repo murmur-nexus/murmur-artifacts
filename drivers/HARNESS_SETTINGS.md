@@ -77,7 +77,7 @@ environment with a fresh `HOME`. `--setting-sources ""` keeps every settings fil
 | `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` | `0` | no change | [captures/claude-2.1.346/disable-adaptive-thinking-0-opus-4-6.json](harness-settings/captures/claude-2.1.346/disable-adaptive-thinking-0-opus-4-6.json) |
 | `DISABLE_INTERLEAVED_THINKING` | `1` | no change on `claude-opus-5-5`, `claude-sonnet-5`, `claude-haiku-4-5` | [captures/claude-2.1.346/disable-interleaved-thinking-opus-5-5.json](harness-settings/captures/claude-2.1.346/disable-interleaved-thinking-opus-5-5.json), [captures/claude-2.1.346/disable-interleaved-thinking-haiku-4-5.json](harness-settings/captures/claude-2.1.346/disable-interleaved-thinking-haiku-4-5.json) |
 | `CLAUDE_CODE_DISABLE_ULTRATHINK` | `1` | no change on the same three | [captures/claude-2.1.346/disable-ultrathink-opus-5-5.json](harness-settings/captures/claude-2.1.346/disable-ultrathink-opus-5-5.json), [captures/claude-2.1.346/disable-ultrathink-haiku-4-5.json](harness-settings/captures/claude-2.1.346/disable-ultrathink-haiku-4-5.json) |
-| `CLAUDE_CODE_EXTRA_BODY` | `{"thinking":{"type":"disabled"}}` | `{type: disabled}` on `claude-opus-5-5`, `claude-sonnet-5` and `claude-haiku-4-5`. The variable merges raw JSON into the body; the Messages API refuses `disabled` on `claude-opus-5-5` | [captures/claude-2.1.346/extra-body-thinking-disabled-opus-5-5.json](harness-settings/captures/claude-2.1.346/extra-body-thinking-disabled-opus-5-5.json), [captures/claude-2.1.346/extra-body-thinking-disabled-haiku-4-5.json](harness-settings/captures/claude-2.1.346/extra-body-thinking-disabled-haiku-4-5.json) |
+| `CLAUDE_CODE_EXTRA_BODY` | `{"thinking":{"type":"disabled"}}` | `{type: disabled}` on `claude-opus-5-5`, `claude-sonnet-5` and `claude-haiku-4-5`. The variable merges raw JSON into the body; the Messages API refuses `disabled` on `claude-opus-5-5` ([`driver-anthropic/README.md:446`](driver-anthropic/README.md#L446)) | [captures/claude-2.1.346/extra-body-thinking-disabled-opus-5-5.json](harness-settings/captures/claude-2.1.346/extra-body-thinking-disabled-opus-5-5.json), [captures/claude-2.1.346/extra-body-thinking-disabled-haiku-4-5.json](harness-settings/captures/claude-2.1.346/extra-body-thinking-disabled-haiku-4-5.json) |
 | `CLAUDE_CODE_EXTRA_BODY` | `{}` | no change | [captures/claude-2.1.346/extra-body-empty-object-opus-5-5.json](harness-settings/captures/claude-2.1.346/extra-body-empty-object-opus-5-5.json) |
 | `CLAUDE_CODE_THINKING_RESUMPTION` | `1` | no change on `claude-opus-5-5`, `claude-sonnet-5`, `claude-haiku-4-5` | [captures/claude-2.1.346/thinking-resumption-opus-5-5.json](harness-settings/captures/claude-2.1.346/thinking-resumption-opus-5-5.json), [captures/claude-2.1.346/thinking-resumption-haiku-4-5.json](harness-settings/captures/claude-2.1.346/thinking-resumption-haiku-4-5.json) |
 | `CLAUDE_CODE_THINKING_DISPLAY_UPDATES` | `1` | no change on the same three | [captures/claude-2.1.346/thinking-display-updates-opus-5-5.json](harness-settings/captures/claude-2.1.346/thinking-display-updates-opus-5-5.json), [captures/claude-2.1.346/thinking-display-updates-haiku-4-5.json](harness-settings/captures/claude-2.1.346/thinking-display-updates-haiku-4-5.json) |
@@ -126,7 +126,8 @@ model "claude-opus-9-9", so it assumes a context window of 1m tokens.` and sends
 `max_tokens: 32000` ([captures/claude-2.1.346/base-opus-9-9.json](harness-settings/captures/claude-2.1.346/base-opus-9-9.json)).
 
 Where `claude` and the Messages API disagree on turning thinking off (card 4e625029 records which
-models the API lets turn it off):
+models the API lets turn it off; the Messages API column is taken from
+[`driver-anthropic/README.md:446`](driver-anthropic/README.md#L446), not from a capture):
 
 | Model | Messages API | `claude` | Evidence |
 |---|---|---|---|
@@ -390,7 +391,8 @@ The binary's embedded config documentation names four per-model keys of `[model.
 `reasoning`: `reasoning_summary`, `reasoning_efforts`, `supports_reasoning_effort` and
 `reasoning_effort`. Each is read from `config.toml`. Through `GROK_CONFIG`, none of the three
 probed there (`reasoning_summary`, `supports_reasoning_effort`, `reasoning_efforts`) changed the
-request, and a `GROK_CONFIG_PATH` overlay did not undo the file's `supports_reasoning_effort`.
+request, and a `GROK_CONFIG_PATH` overlay did not undo the file's `supports_reasoning_effort` or
+`reasoning_efforts`.
 
 | Switch | Value | What reached the request | Evidence |
 |---|---|---|---|
@@ -447,6 +449,9 @@ sets; a `config.toml` `reasoning_summary` changes its `summary` as it does the t
 | that file, `GROK_CONFIG_PATH` naming an overlay file that sets the key to `true`, `--reasoning-effort low` | the file: no `effort` | [captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json) |
 | that file, `GROK_HOME` naming another dir, `--reasoning-effort low` | the flag: `low`; `grok` reads `config.toml` from `GROK_HOME` | [captures/grok-1.0.77/config-toml-no-effort-grok-home-elsewhere-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-grok-home-elsewhere-flag-low-g46.json) |
 | `~/.grok/config.toml` `reasoning_efforts` of `none` and `low`, `--reasoning-effort high` | the file: `high` refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-flag-high-g46.json) |
+| that file, `GROK_CONFIG` naming a menu with `high`, `--reasoning-effort high` | the file: `high` refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-grok-config-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-grok-config-yes-flag-high-g46.json) |
+| that file, `GROK_CONFIG_PATH` naming an overlay file with a menu with `high`, `--reasoning-effort high` | the file: `high` refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json) |
+| `GROK_CONFIG_PATH` naming an overlay file with `[models] default_reasoning_effort = "low"`, no flag | the overlay: `low`, so `grok` does read the variable | [captures/grok-1.0.77/grok-config-path-effort-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-path-effort-low-g46.json) |
 
 ### Recommended declaration
 
@@ -471,15 +476,17 @@ The driver carries `effort: <v>` as `--reasoning-effort <v>`.
 | Setting outside the driver | What it does to the flag | Evidence |
 |---|---|---|
 | `GROK_CONFIG` | nothing: the flag outranks its `models.default_reasoning_effort`, and its `[model."<id>"]` keys change nothing | [captures/grok-1.0.77/grok-config-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/grok-config-low-flag-high-g46.json), [captures/grok-1.0.77/grok-config-no-effort-flag-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-no-effort-flag-low-g46.json), [captures/grok-1.0.77/grok-config-menu-flag-none-g46.json](harness-settings/captures/grok-1.0.77/grok-config-menu-flag-none-g46.json) |
-| `GROK_CONFIG_PATH` | not probed alone with the flag; an overlay file setting `supports_reasoning_effort = true` does not undo `config.toml`'s `false` | [captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json) |
+| `GROK_CONFIG_PATH` | sets effort when no flag is passed; an overlay file does not undo `config.toml`'s `supports_reasoning_effort = false` or its `reasoning_efforts`. With the flag and no `config.toml`: unknown — not probed | [captures/grok-1.0.77/grok-config-path-effort-low-g46.json](harness-settings/captures/grok-1.0.77/grok-config-path-effort-low-g46.json), [captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-config-path-yes-flag-low-g46.json), [captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-config-path-yes-flag-high-g46.json) |
 | `~/.grok/config.toml` `[models] default_reasoning_effort`, `[model."<id>"] reasoning_effort` | nothing: the flag outranks both | [captures/grok-1.0.77/config-toml-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-low-flag-high-g46.json), [captures/grok-1.0.77/config-toml-model-effort-low-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-model-effort-low-flag-high-g46.json) |
 | `~/.grok/config.toml` `[model."<id>"] supports_reasoning_effort = false` | the flag is ignored with a warning, exit 0, no `effort` sent | [captures/grok-1.0.77/config-toml-no-effort-flag-low-g46.json](harness-settings/captures/grok-1.0.77/config-toml-no-effort-flag-low-g46.json) |
 | `~/.grok/config.toml` `[model."<id>"] reasoning_efforts` | replaces the menu: a value outside it is refused, exit 1 | [captures/grok-1.0.77/config-toml-menu-flag-high-g46.json](harness-settings/captures/grok-1.0.77/config-toml-menu-flag-high-g46.json) |
 | an endpoint serving its own `/v1/models` rows | replaces the menu, or ignores the flag for a row with no `reasoning_efforts` | [captures/grok-1.0.77/served-menu-effort-none.json](harness-settings/captures/grok-1.0.77/served-menu-effort-none.json), [captures/grok-1.0.77/served-list-g45-effort-xhigh.json](harness-settings/captures/grok-1.0.77/served-list-g45-effort-xhigh.json) |
 
 The driver reads the operator's `~/.grok` ([`driver-grok-build/src/lib.rs:66`](driver-grok-build/src/lib.rs#L66)),
-so the last three rows can change a declared value. Neither overlay variable undoes the file, and
-`GROK_HOME` pointed elsewhere also moves the login store `auth.json`. The driver must therefore
+so the last three rows can change a declared value. Neither overlay variable undoes the file.
+`GROK_HOME` pointed elsewhere does, but `~/.grok` is also where the login store `auth.json` lives
+([`driver-grok-build/src/lib.rs:63`](driver-grok-build/src/lib.rs#L63)); whether a subscription
+login survives the move is unknown — not probed. The driver must therefore
 fail the turn when `grok`'s stderr says `ignoring --effort/--reasoning-effort`, and report a
 refused `--reasoning-effort` as a refused value, rather than report success with an effort that was
 not sent.

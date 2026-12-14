@@ -526,6 +526,17 @@ reasoning_efforts = [{ value = "none" }, { value = "low", default = true }]
     grok_case "config-toml-menu-flag-$e2-g46" "$g" -- --reasoning-effort "$e2"
   done
   grok_case "grok-config-menu-flag-none-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"reasoning_efforts":[{"value":"none"},{"value":"low","default":true}]}}}' -- --reasoning-effort none
+  # Does GROK_CONFIG_PATH reach effort at all, and can either overlay replace a file's menu?
+  CASE_FILES=('.overlay/overlay.toml=[models]
+default_reasoning_effort = "low"
+')
+  grok_case "grok-config-path-effort-low-g46" "$g" GROK_CONFIG_PATH=@DIR@/home/.overlay/overlay.toml --
+  CASE_FILES=("$menu")
+  grok_case "config-toml-menu-grok-config-yes-flag-high-g46" "$g" 'GROK_CONFIG={"model":{"grok-4.6":{"reasoning_efforts":[{"value":"high"}]}}}' -- --reasoning-effort high
+  CASE_FILES=("$menu" '.overlay/overlay.toml=[model."grok-4.6"]
+reasoning_efforts = [{ value = "high" }]
+')
+  grok_case "config-toml-menu-config-path-yes-flag-high-g46" "$g" GROK_CONFIG_PATH=@DIR@/home/.overlay/overlay.toml -- --reasoning-effort high
 }
 
 selected claude && probe_claude
