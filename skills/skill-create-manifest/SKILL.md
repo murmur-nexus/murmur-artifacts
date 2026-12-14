@@ -679,7 +679,7 @@ can be valid on one driver and refused on another.
 | Call | `effort` and `thinking` sent |
 |---|---|
 | Agent-loop turn | The selected driver choice's own: the primary's, or the alternate's |
-| A hook's `run-inference` serving `on-compaction` | The compaction values below |
+| A hook's `run-inference` serving `on-compaction`, on the compaction model (`compaction.model`, else `inference.model`; `model: none` calls `inference.model`) | The compaction values below |
 | Any other hook `run-inference` with `model: none` | The primary's |
 | A hook `run-inference` naming a model | Neither |
 
@@ -774,6 +774,12 @@ artifacts:
 capabilities:
   env:
     allow: [HOME, PATH]
+  harness:
+    paths:
+      - path: ~/.claude
+        access: read-write
+  network:
+    allow: [api.anthropic.com]
 
 inference:
   transport: process
@@ -1066,7 +1072,7 @@ and its own README.
 | Artifact | Beyond MAP |
 |---|---|
 | `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` only `enabled`; `driver.config` takes `replay_reasoning`, and refuses any other key |
-| `murmur/driver-claude-code` | `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself. `inference.model` is optional. `inference_settings:` declares `inference.effort` `low`, `medium`, `high`, `xhigh` or `max` and `inference.thinking` `enabled` for any model without its own entry, and for no model. Its `models:` entries add `disabled` to `thinking`: `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8` and `claude-opus-4-7` take every effort above, `claude-opus-4-6` and `claude-sonnet-4-6` `low`, `medium`, `high` or `max`, `claude-opus-4-5` `low`, `medium` or `high`, and `claude-sonnet-4-5` and `claude-haiku-4-5` no effort (its README, "Effort and thinking"). `driver.config` takes `prompt_suggestions`, and refuses any other key |
+| `murmur/driver-claude-code` | `inference.transport: process`, `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.claude, access: read-write}]` and `capabilities.network.allow: [api.anthropic.com]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself. `inference.model` is optional. `inference_settings:` declares `inference.effort` `low`, `medium`, `high`, `xhigh` or `max` and `inference.thinking` `enabled` for any model without its own entry, and for no model. Its `models:` entries add `disabled` to `thinking`: `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8` and `claude-opus-4-7` take every effort above, `claude-opus-4-6` and `claude-sonnet-4-6` `low`, `medium`, `high` or `max`, `claude-opus-4-5` `low`, `medium` or `high`, and `claude-sonnet-4-5` and `claude-haiku-4-5` no effort (its README, "Effort and thinking"). `driver.config` takes `prompt_suggestions`, and refuses any other key |
 | `murmur/driver-codex-cli` | `inference.transport: process`; its entry takes no `gateway:`, as the `codex` CLI authenticates itself. `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.codex, access: read-write}]`, `capabilities.network.allow: [chatgpt.com, auth.openai.com]`, and a non-empty `capabilities.shell.allow` (`[true]`), which hands `codex` the host's TLS trust store. `inference.model` is optional. `inference.effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` on every model, and with no model, declared under `inference_settings:`; it takes no `inference.thinking`. `driver.config` takes `reasoning_summary` (`auto`, `concise`, `detailed` or `none`), and refuses any other key. Its README: "The manifest an operator writes", "Effort and thinking" |
 | `murmur/driver-grok-build` | `inference.transport: process`; its entry takes no `gateway:`, as the `grok` CLI authenticates itself. `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.grok, access: read-write}]`, `capabilities.network.allow: [api.x.ai, auth.x.ai]`, and `capabilities.shell.allow: [cat]`, which hands `grok` the host's TLS trust store. `inference.model` is optional. `inference.effort` takes `low`, `medium`, `high` or `xhigh` on `grok-4.6`, its one `models:` entry, and `low`, `medium` or `high` on any other model and with no model, under `inference_settings:`; it takes no `inference.thinking`. `driver.config` takes no key. Its README: "The manifest an operator writes", "Effort and thinking" |
 | `murmur/driver-anthropic` | `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares, and none on an unlisted model; at the first call it refuses `thinking: disabled` at effort `xhigh` or `max` on `claude-haiku-5-5`, `claude-opus-5` and `claude-sonnet-5-5`. `driver.config` takes `thinking_budget_tokens` and `beta_features`, and refuses any other key |

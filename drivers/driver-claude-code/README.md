@@ -64,6 +64,12 @@ inference:
 capabilities:
   env:
     allow: [HOME, PATH]
+  harness:
+    paths:
+      - path: ~/.claude
+        access: read-write
+  network:
+    allow: [api.anthropic.com]
 
 artifacts:
   - name: murmur/driver-claude-code
