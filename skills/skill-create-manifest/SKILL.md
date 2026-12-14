@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.27.0"
+  version: "0.28.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -61,6 +61,39 @@ murmur.yaml: use 'runtime: tool'; implementation is declared in the artifact's o
 
 Inference driver, implemented as a WASM component. The runtime calls it to process LLM requests.
 Hidden from the agent tool list. Referenced in the `inference.driver.artifact` field.
+
+**Declaring effort and thinking (driver authors).** A driver declares the `effort` and `thinking`
+values it takes in its own `murmur.yaml`: per model on its `models:` entry, and for every other
+model under a top-level `inference_settings:`. A capsule sets them as `inference.effort` and
+`inference.thinking` (§7).
+
+```yaml
+models:
+  <id>:
+    max_output_tokens: 128000
+    context_window: 400000
+    effort: [low, medium, high]    # may be []
+    thinking: [enabled, disabled]  # enabled / disabled; may be []
+inference_settings:                # every model without its own list, and a process capsule with no model
+  effort: [low, medium, high]
+  thinking: [enabled]
+```
+
+Which list applies to a capsule's model, per key:
+
+| The model's `models:` entry | `inference_settings` | The driver takes |
+|---|---|---|
+| carries the key | any | the entry's list; `[]` takes no value, whatever `inference_settings` lists |
+| absent, or without the key | carries the key | `inference_settings`'s list |
+| absent, or without the key | without the key, or absent | no value |
+
+| Rule | Detail |
+|---|---|
+| `effort` values | Each a non-empty string of at most 64 bytes with no whitespace or control character: the provider's own word, written as the provider spells it |
+| `thinking` values | `enabled`, `disabled` |
+| Where | `runtime: driver` only, a process driver included. `inference_settings` holds no key besides `effort` and `thinking` |
+| A malformed declaration | `mur build` refuses it with `E-BLD-005`; `mur install` and `mur publish` with `E-REG-011`; a stored driver at launch with `E-RUN-052` |
+| Nothing declared | `mur run` and `mur doctor` refuse every `effort` and `thinking` value a capsule sets with `E-RUN-070` |
 
 ### `hook`
 
@@ -301,7 +334,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.27.0"
+    version: "0.28.0"
     runtime: skill
 ```
 
@@ -562,16 +595,25 @@ inference:
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `model` | string | yes | Model identifier string passed to the driver |
-| `effort` | string | no | The provider's own effort word, sent unchanged to the driver. `mur run` refuses a value the driver's `murmur.yaml` does not declare for the model (`E-RUN-070`). Needs murmur 0.16.0 or later |
-| `thinking` | `enabled` / `disabled` | no | Whether the model thinks, sent to the driver; refused like `effort` when the driver does not declare the value for the model |
-| `driver.artifact` | string | yes | Full name, `<scope>/<name>`, of an `artifacts:` entry with `runtime: driver`, e.g. `murmur/driver-anthropic`. That entry must carry `gateway:` |
-| `driver.config` | mapping | no | Driver-specific configuration passed as JSON. Each driver reads its own keys, and most refuse any other (§10) |
+| `transport` | `http` / `process` | no | Default `http`: a WASM driver calls the provider. `process` runs a harness CLI through a process driver (§7.1, "Process transport") |
+| `model` | string | `http`: yes; `process`: no | Model identifier string passed to the driver. Under `transport: process`, leaving it out leaves the choice to the harness |
+| `effort` | string | no | The provider's own effort word, sent unchanged to the driver. A non-empty string of at most 64 bytes with no whitespace or control character, else `E-MAN-003`. `mur run` refuses a value the driver's `murmur.yaml` does not declare for the model (`E-RUN-070`). Needs murmur 0.16.0 or later. §7.1 |
+| `thinking` | `enabled` / `disabled` | no | Whether the model thinks, sent to the driver. Any other value is `E-MAN-003`; refused like `effort` when the driver does not declare the value for the model. §7.1 |
+| `driver.artifact` | string | yes | Full name, `<scope>/<name>`, of an `artifacts:` entry with `runtime: driver`, e.g. `murmur/driver-anthropic`. Under `transport: http` that entry must carry `gateway:`; a process driver's entry carries none |
+| `driver.config` | mapping | no | Driver-specific configuration passed as JSON. Each driver reads its own keys, and most refuse any other (§10). Never `reasoning_effort` or `thinking`: those are `effort` and `thinking` above (§7.1) |
 | `system_prompt` | string | no | Inline system prompt. |
 | `system_prompt_file` | string | no | Path to a `.md` file loaded as the system prompt. |
 | `system_prompt_artifact` | string | no | The `name`, as written, of a declared `artifacts:` entry whose content is read once at launch and bound as the system prompt. That entry is a skill by default; any other entry must declare `prompt_payload: true`, or the launch fails with `E-MAN-003`. The bound skill is not offered as a tool. |
 | `compaction.threshold` | float (0,1] | no | Fraction of the input budget at which compaction fires. Default: 0.98. |
 | `compaction.model` | string | no | Model for compaction inference. Defaults to the primary model. |
+| `compaction.effort` | string | no | The `effort` a compaction call sends, checked against the primary driver for `compaction.model`, else `model`. With `compaction.model` set, only its own value; without it, its own value, else `effort`. `transport: http` only: under `process` it is refused with `E-MAN-003` |
+| `compaction.thinking` | `enabled` / `disabled` | no | The `thinking` a compaction call sends, inherited as `compaction.effort` is. `transport: http` only |
+| `alternates` | list | no | Other driver choices the agent loop can be switched to by name. `transport: http` only, and needs `control.settings: [inference.driver]` (or `control.agent_settings`); otherwise `E-MAN-003` |
+| `alternates[].name` | string | yes | Matches `^[a-z][a-z0-9-]{0,62}$`, unique among the alternates; `primary` is reserved |
+| `alternates[].model` | string | yes | The alternate's model. Must not be empty |
+| `alternates[].effort` | string | no | The alternate's own `effort`, sent on every agent-loop call it serves and checked against its own driver for its `model`. Never inherited from `effort` |
+| `alternates[].thinking` | `enabled` / `disabled` | no | The alternate's own `thinking`, as `alternates[].effort` is |
+| `alternates[].driver.artifact` | string | yes | An `artifacts:` entry with `runtime: driver`. Its entry carries its own `gateway:`, unless it is the primary's driver. `driver.config` on an alternate is refused |
 
 At most one of `system_prompt`, `system_prompt_file` and `system_prompt_artifact` may be set; a
 second one fails with `E-MAN-003`.
@@ -622,6 +664,151 @@ driver's `driver.config` keys are in its row in §10.
 and so the examples here that use them, need murmur 0.16.0 or later, the first release after v0.15.0:
 an older `mur` refuses their manifests. `driver-vllm` is the exception: an older `mur` installs and
 runs it, and silently drops `inference.effort` and `inference.thinking`.
+`murmur/driver-claude-code` 0.15.0, `murmur/driver-codex-cli` 0.3.0 and
+`murmur/driver-grok-build` 0.3.0 export `murmur:driver/process@0.7.0`, which only the first murmur
+release after v0.15.0 serves: an older `mur` refuses them with `E-WIT-LEVEL-001`.
+
+### 7.1 Effort and thinking
+
+`effort` and `thinking` sit beside `model` under `inference`, under each `inference.alternates`
+entry and under `inference.compaction`. A key left unset is not sent, so the provider's or
+harness's default applies. Each value is sent unchanged: nothing translates a value between
+providers, so `effort` is the provider's own word (`low`, `high`, `xhigh`, …), and the same word
+can be valid on one driver and refused on another.
+
+| Call | `effort` and `thinking` sent |
+|---|---|
+| Agent-loop turn | The selected driver choice's own: the primary's, or the alternate's |
+| A hook's `run-inference` serving `on-compaction`, on the compaction model (`compaction.model`, else `inference.model`; `model: none` calls `inference.model`) | The compaction values below |
+| Any other hook `run-inference` with `model: none` | The primary's |
+| A hook `run-inference` naming a model | Neither |
+
+A block that names its own `model` inherits neither key, and a block without one inherits both:
+
+| Block | Per key |
+|---|---|
+| An `inference.alternates` entry (`model` is required) | Its own value only; never inherited from `inference.effort` / `inference.thinking` |
+| `inference.compaction` absent | The primary's |
+| `inference.compaction` with `model` | Its own value only; nothing inherited |
+| `inference.compaction` without `model` | Its own value when written, else the primary's |
+
+`mur run` and `mur doctor` check every set value at launch, before any request leaves or any
+harness starts, and report the first failure with `E-RUN-070` in this order: `inference.effort`,
+`inference.thinking`, each alternate's `effort` then `thinking`, `inference.compaction.effort`,
+`inference.compaction.thinking`. Each alternate is checked against its own driver for its
+`model`; `inference.compaction.effort` / `.thinking` against the primary driver for
+`compaction.model`, else `inference.model`.
+
+**How to read the values a driver takes for a model:**
+
+1. Open the driver's `murmur.yaml`: `drivers/<name>/murmur.yaml` in the `murmur-nexus/murmur-artifacts`
+   repository, or, for an installed driver,
+   `unzip -p ~/.murmur/artifacts/murmur/<name>/<version>/<name>-<version>.mur.zip murmur.yaml`.
+2. Find `models.<exact model id>`: no prefix, alias or case folding. When that entry carries the key
+   (`effort` or `thinking`), its list is the answer, and `[]` means set nothing.
+3. Otherwise read `inference_settings.<key>`.
+4. Otherwise the driver takes no value for that model, so leave the key unset.
+5. The driver's README has an "Effort and thinking" table with the same lists, their sources and
+   the date they were read.
+6. `mur run` and `mur doctor` print the list in `E-RUN-070`, naming the field, the value, the
+   driver as `name@version` and the model:
+   `error[E-RUN-070]: inference.alternates[0].effort is 'max', which driver murmur/driver-openai@0.25.0 does not take for model 'gpt-5.4-mini'; it takes: low, medium, high, xhigh`,
+   or, where the list is empty or absent,
+   `error[E-RUN-070]: inference.compaction.effort is 'low', which driver murmur/driver-openai@0.25.0 does not take for model 'gpt-5.6-cyber'; it declares no effort values for that model`.
+7. MAP's `facts.json` (§10) does not hold the lists.
+
+**Example with an alternate and a compaction model:**
+
+```yaml
+artifacts:
+  - name: murmur/driver-openai
+    version: "0.25.0"
+    runtime: driver
+    gateway:
+      endpoint: https://api.openai.com/v1
+      api_key: ${OPENAI_API_KEY}
+
+inference:
+  model: gpt-5.6-luna
+  effort: high
+  thinking: enabled
+  driver:
+    artifact: murmur/driver-openai
+  alternates:
+    - name: cheap
+      model: gpt-5.4-mini
+      effort: low              # its own: an alternate names a model, so it inherits nothing
+      driver:
+        artifact: murmur/driver-openai
+  compaction:
+    model: gpt-5.4-mini
+    effort: low                # its own: a compaction block with a model inherits nothing
+    # Without compaction.model, this block would send its own effort: low and the
+    # primary's thinking: enabled; with no compaction block, the primary's high / enabled.
+
+control:
+  settings: [inference.driver]
+```
+
+The alternate needs no `gateway:` of its own, because it runs on the primary's driver. Neither the
+alternate nor the compaction block sends `thinking`, because each names its own model and writes
+none.
+
+**Process transport.** Under `inference.transport: process`, only `inference.effort` and
+`inference.thinking` are valid. `inference.compaction.effort` and `inference.compaction.thinking`
+are refused with `E-MAN-003` "is not valid with transport: process", and `inference.alternates` is
+refused with `E-MAN-003`. `inference.model` is optional: with none, the harness picks its model, no
+`models:` entry matches, only the driver's `inference_settings` applies, and `E-RUN-070` names
+`the harness's default model`. The values reach the process driver in `launch-request.effort` /
+`.thinking` of `murmur:driver/process@0.7.0` on every harness launch; under `transport: http` they
+are the top-level `effort` / `thinking` beside `model` in each driver request.
+
+**Example on a process driver:**
+
+```yaml
+artifacts:
+  - name: murmur/driver-claude-code
+    version: "0.15.0"
+    runtime: driver
+
+capabilities:
+  env:
+    allow: [HOME, PATH]
+  harness:
+    paths:
+      - path: ~/.claude
+        access: read-write
+  network:
+    allow: [api.anthropic.com]
+
+inference:
+  transport: process
+  effort: high
+  driver:
+    artifact: murmur/driver-claude-code
+```
+
+With no `inference.model`, only `driver-claude-code`'s `inference_settings` applies: effort `low`,
+`medium`, `high`, `xhigh`, `max`, and thinking `enabled` only. Adding `thinking: disabled` is
+refused at launch, before `claude` starts:
+`error[E-RUN-070]: inference.thinking is 'disabled', which driver murmur/driver-claude-code@0.15.0 does not take for the harness's default model; it takes: enabled`.
+Name a model whose `models:` entry lists `disabled`, such as `claude-opus-4-8`, to send it.
+
+**Old keys.** `reasoning_effort` and `thinking` never go under `inference.driver.config`. `mur`
+passes `driver.config` through unchanged, and every `murmur/` driver refuses either key there at its
+first call, before any request reaches the provider, so the task ends failed (`E-RUN-040`) with:
+
+```text
+driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead
+driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead
+```
+
+Some drivers also refuse a combination of two declared values at the first call, not at launch:
+`thinking: disabled` with any effort on `driver-deepseek`, `driver-openai`, `driver-huggingface`'s
+Qwen model and `driver-vllm`; `thinking: enabled` with no effort on `driver-openai`'s `gpt-5.4`,
+`gpt-5.4-mini` and `gpt-5.2`; and on `driver-anthropic` `disabled` at effort `xhigh` or `max` on
+`claude-haiku-5-5`, `claude-opus-5` and `claude-sonnet-5-5`. Each driver's row in §10 names its
+own.
 
 ---
 
@@ -875,7 +1062,8 @@ later also shows each artifact's requirement in an `AUTH` column.
 - **The version.** Pin the exact version `facts.json` lists, or the one `mur list` shows installed.
 
 **What an entry needs beyond MAP.** MAP's `grants` is empty for most artifacts, those that need a
-grant included, and MAP does not hold `config:` blocks, the `inference:` settings a driver needs,
+grant included, and MAP does not hold `config:` blocks, the `inference:` settings a driver needs
+(the `effort` and `thinking` values it declares included: §7.1),
 observability settings, `control.secrets`, the `mur` WIT level a tool needs, or which artifacts work
 together. For the artifacts below, add this to the artifact's entry: MAP's snippet where it has one,
 otherwise its `name`, `version` and `runtime`. For an artifact not in this table, read its `grants`
@@ -884,12 +1072,14 @@ and its own README.
 | Artifact | Beyond MAP |
 |---|---|
 | `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` only `enabled`; `driver.config` takes `replay_reasoning`, and refuses any other key |
-| `murmur/driver-claude-code` | `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself |
-| `murmur/driver-anthropic` | `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares, and none on an unlisted model; `driver.config` takes `thinking_budget_tokens` and `beta_features`, and refuses any other key |
-| `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` `enabled` or `disabled`; `driver.config` takes no key |
+| `murmur/driver-claude-code` | `inference.transport: process`, `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.claude, access: read-write}]` and `capabilities.network.allow: [api.anthropic.com]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself. `inference.model` is optional. `inference_settings:` declares `inference.effort` `low`, `medium`, `high`, `xhigh` or `max` and `inference.thinking` `enabled` for any model without its own entry, and for no model. Its `models:` entries add `disabled` to `thinking`: `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-8` and `claude-opus-4-7` take every effort above, `claude-opus-4-6` and `claude-sonnet-4-6` `low`, `medium`, `high` or `max`, `claude-opus-4-5` `low`, `medium` or `high`, and `claude-sonnet-4-5` and `claude-haiku-4-5` no effort (its README, "Effort and thinking"). `driver.config` takes `prompt_suggestions`, and refuses any other key |
+| `murmur/driver-codex-cli` | `inference.transport: process`; its entry takes no `gateway:`, as the `codex` CLI authenticates itself. `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.codex, access: read-write}]`, `capabilities.network.allow: [chatgpt.com, auth.openai.com]`, and a non-empty `capabilities.shell.allow` (`[true]`), which hands `codex` the host's TLS trust store. `inference.model` is optional. `inference.effort` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` on every model, and with no model, declared under `inference_settings:`; it takes no `inference.thinking`. `driver.config` takes `reasoning_summary` (`auto`, `concise`, `detailed` or `none`), and refuses any other key. Its README: "The manifest an operator writes", "Effort and thinking" |
+| `murmur/driver-grok-build` | `inference.transport: process`; its entry takes no `gateway:`, as the `grok` CLI authenticates itself. `capabilities.env.allow: [HOME, PATH]`, `capabilities.harness.paths: [{path: ~/.grok, access: read-write}]`, `capabilities.network.allow: [api.x.ai, auth.x.ai]`, and `capabilities.shell.allow: [cat]`, which hands `grok` the host's TLS trust store. `inference.model` is optional. `inference.effort` takes `low`, `medium`, `high` or `xhigh` on `grok-4.6`, its one `models:` entry, and `low`, `medium` or `high` on any other model and with no model, under `inference_settings:`; it takes no `inference.thinking`. `driver.config` takes no key. Its README: "The manifest an operator writes", "Effort and thinking" |
+| `murmur/driver-anthropic` | `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares, and none on an unlisted model; at the first call it refuses `thinking: disabled` at effort `xhigh` or `max` on `claude-haiku-5-5`, `claude-opus-5` and `claude-sonnet-5-5`. `driver.config` takes `thinking_budget_tokens` and `beta_features`, and refuses any other key |
+| `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` `enabled` or `disabled`, and `disabled` with an effort is refused at the first call; `driver.config` takes no key |
 | `murmur/driver-huggingface` | `inference.model`: `openai/gpt-oss-120b:groq` or `Qwen/Qwen3.8-27B:cerebras`; any other id is refused. `inference.effort` takes `low`, `medium` or `high`, and `inference.thinking` `enabled`, or also `disabled` on the Qwen model, which refuses `disabled` together with an effort; `driver.config` takes `replay_reasoning` (refused on the Groq model), and refuses any other key |
 | `murmur/driver-moonshotai` | `inference.model`: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` or `kimi-k3`, whose `inference.effort` takes `low`, `high` or `max`, or `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` or `kimi-k2.6`, which take no effort (Moonshot retires K2 by the end of December 2026). `inference.thinking` takes `enabled`, and also `disabled` on `kimi-k2.6`; `driver.config` takes `response_format`, and refuses any other key |
-| `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused. `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares; `driver.config` takes `store` and `verbosity`, and refuses any other key |
+| `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused. `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares. At the first call it refuses `thinking: disabled` with any effort, and `thinking: enabled` with no effort on `gpt-5.4`, `gpt-5.4-mini` and `gpt-5.2`; `driver.config` takes `store` and `verbosity`, and refuses any other key |
 | `murmur/driver-vllm` | Any `inference.model` the server serves. `inference.effort` takes `minimal`, `low`, `medium`, `high`, `xhigh` or `max` and `inference.thinking` `enabled` or `disabled`, declared for every model under `inference_settings:`; `disabled` with an effort is refused, and so is either setting with `surface: completions`. `driver.config` takes `surface`, `structured_outputs` and `temperature`, and refuses any other key |
 | `murmur/driver-xai` | `inference.model`: `grok-4.7`, `grok-4.6` or `grok-build-0.1`; any other model is refused. `inference.effort` takes `low`, `medium`, `high` or `xhigh` on `grok-4.7` and `grok-4.6` and none on `grok-build-0.1`, and `inference.thinking` only `enabled`; `driver.config` takes `response_format`, and refuses any other key |
 | `murmur/driver-zai` | `inference.model: glm-5.3` only. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` only `enabled`; `driver.config` takes `replay_reasoning`, and refuses any other key |

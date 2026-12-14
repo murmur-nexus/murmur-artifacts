@@ -53,15 +53,15 @@ cargo build -q -p driver-grok-build --example write_plan
 ./target/debug/examples/write_plan \
   $S/rec12/files $S/rec12/plan.json murmur http://127.0.0.1:28732/mcp rec12-bridge-token \
   echo_tool,session-status,image_tool new 019a7c3e-5b10-7a4c-9e21-3f6d2b8a1c05 \
-  '{"reasoning_effort":"low"}' - '- You are a Murmur capsule. Answer briefly.' \
-  'CALL_TOOL=use_tool:murmur__image_tool'
+  - - '- You are a Murmur capsule. Answer briefly.' \
+  'CALL_TOOL=use_tool:murmur__image_tool' low -
 python3 -I $L/run_plan.py $S/rec12/plan.json /space/scratch/grok-101a/bin/grok $S/rec12/home \
   /usr/bin:/bin http://127.0.0.1:28731/v1 $S/rec12/work $S/rec12/12-bridge-image-result
 ```
 
-The command is the 0.2.0 one. From 0.3.0 the driver refuses `reasoning_effort` in the config;
-the same plan comes from `-` in its place and `low -` appended as the effort and thinking
-arguments.
+The command is in its 0.3.0 form: `-` as the config argument, and `low -` appended as the effort
+and thinking arguments. The recording ran the 0.2.0 form of the same command, whose config argument
+carried the effort as `reasoning_effort`; both plan the same argv, environment switches and files.
 
 The first recording, on 2026-11-11 under `/space/scratch/grok-101a/rec12`, ran the same plan with
 the agent body a fixed line, `You are a Murmur capsule.`. On a new session the override replaces
@@ -206,7 +206,9 @@ no effect could be measured.
 The compiled component under the installed `mur` 0.11.0 (commit `01054923`), on **`scoped`**, with
 a scratch `HOME` for both `mur` and `grok`.
 
-The capsule, `$G/capsule/murmur.yaml` with `G=/space/scratch/grok-101a/guest`:
+The capsule, `$G/capsule/murmur.yaml` with `G=/space/scratch/grok-101a/guest`, in its 0.3.0 form.
+The 2026-11-11 run used 0.1.0, whose `driver.config` carried the effort as `reasoning_effort: low`
+in place of `inference.effort`:
 
 ```yaml
 name: grok-guest
@@ -215,11 +217,10 @@ version: 0.1.0
 inference:
   transport: process
   model: mock
+  effort: low
   system_prompt: "- You are a Murmur capsule under test. Answer briefly."
   driver:
     artifact: local/driver-grok-build
-    config:
-      reasoning_effort: low
   command: /space/scratch/grok-101a/bin/grok
 
 capabilities:
