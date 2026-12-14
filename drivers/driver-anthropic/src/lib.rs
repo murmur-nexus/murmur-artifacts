@@ -125,7 +125,8 @@ struct ModelSettings {
 
 impl ModelSettings {
     /// The `thinking` values `murmur.yaml` declares for the model: `disabled` unless it always
-    /// thinks.
+    /// thinks. Only the drift test reads it; the request path checks `OffShape` directly.
+    #[cfg(test)]
     fn thinking(self) -> &'static [Thinking] {
         match self.off {
             OffShape::Refuse => &[Thinking::Enabled],
