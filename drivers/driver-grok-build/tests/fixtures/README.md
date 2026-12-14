@@ -38,10 +38,11 @@ each run was not kept.** The files are copied byte for byte from the recordings 
 `12-bridge-image-result` was recorded on 2026-11-12 on the build host, as a normal user, with
 `grok` 1.0.77, by the commands in [`../live/README.md`](../live/README.md#recording-12). Its argv,
 environment switches and files are exactly what `launch` planned for a request with bridge server
-`murmur` (tools `echo_tool`, `session-status`, `image_tool`), config `{"reasoning_effort":"low"}`,
-system prompt `- You are a Murmur capsule. Answer briefly.`, no model, task
+`murmur` (tools `echo_tool`, `session-status`, `image_tool`), `inference.effort: low` (planned as
+`--reasoning-effort low`), system prompt `- You are a Murmur capsule. Answer briefly.`, no model, task
 `CALL_TOOL=use_tool:murmur__image_tool` and new session `019a7c3e-5b10-7a4c-9e21-3f6d2b8a1c05`,
-written to disk by `examples/write_plan.rs`. The mock is `../live/mock.py` and the bridge
+written to disk by `examples/write_plan.rs`. The 0.2.0 driver that wrote the fixture took that
+effort from the config, as `reasoning_effort`. The mock is `../live/mock.py` and the bridge
 `../live/bridge.py`, whose `image_tool` answers with a text item and an MCP `image` item holding an
 88-byte PNG. Auth was `XAI_API_KEY=xai-test` with a scratch `HOME` holding no `auth.json`. Paths in
 `init.cwd` are the scratch work folder as recorded; nothing is redacted. The agent file's body is

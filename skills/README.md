@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.27.0"
+    version: "0.28.0"
     runtime: skill
 ```
 
@@ -58,6 +58,22 @@ same checks before anything is listed or packed. A folder is refused when:
 
 Complete `murmur.yaml` schema reference — enables an agent to generate valid
 capsule manifests from plain-language task descriptions.
+
+0.28.0 teaches where `effort` and `thinking` go in a capsule manifest, how a driver declares the
+values it takes, and how to read them, across all twelve drivers, `driver-claude-code` 0.15.0,
+`driver-codex-cli` 0.3.0 and `driver-grok-build` 0.3.0 included:
+
+| What | Where `SKILL.md` teaches it |
+|---|---|
+| A driver's `models.<id>.effort` / `.thinking` and `inference_settings:`, which list applies per key, the value rules, `runtime: driver` only, `E-BLD-005` / `E-REG-011`, and that declaring nothing refuses every value | §2 `driver` |
+| `model` required under `transport: http` and optional under `transport: process`; the `E-MAN-003` value rules; `alternates[]` and `compaction.effort` / `.thinking` rows | §7 |
+| Which call sends which values, and what an alternate or compaction block inherits: one that names its own `model` inherits neither key | §7.1 |
+| How to read a driver's declared values, from its `murmur.yaml`, its README or `E-RUN-070` | §7.1 |
+| An example with an alternate and a compaction model, and one on a process driver with no model | §7.1 |
+| Process transport: only `inference.effort` and `inference.thinking`, checked against `inference_settings` when no model is set | §7.1 |
+| `reasoning_effort` and `thinking` never go under `inference.driver.config`, with both refusal texts | §7.1 |
+| The three process driver versions need the first murmur release after v0.15.0 (`E-WIT-LEVEL-001`) | §7 |
+| Declared values and `driver.config` keys for `driver-claude-code`, and rows for `driver-codex-cli` and `driver-grok-build` | §10 |
 
 0.27.0 teaches `inference.effort` and `inference.thinking` on the six HTTP drivers that took effort
 or thinking as driver-config keys until now: `driver-xai` 0.5.0, `driver-moonshotai` 0.22.0,

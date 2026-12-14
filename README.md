@@ -116,6 +116,32 @@ and the models it accepts without declaring or refuses:
 | `driver-xai` | 0.1.0 | "Model limits", "Models this driver refuses" |
 | `driver-zai` | 0.1.0 | "Model scope" |
 
+### Effort and thinking
+
+Every driver here, the [process drivers](#process-drivers) included, takes `inference.effort` and
+`inference.thinking` from the capsule manifest, declares the values it takes in its own
+`murmur.yaml`, and refuses `reasoning_effort` and `thinking` under `inference.driver.config`. That
+needs murmur 0.16.0 or later, the first release after v0.15.0, whose `mur run` and `mur doctor`
+refuse a value the driver does not declare for the model with `E-RUN-070`; an older `mur` refuses
+these driver versions, except `driver-vllm`, which it runs while dropping both settings. A model's
+`models:` entry declares the values it takes; `inference_settings:` declares them for every model
+without its own list, and for a process capsule that names no model.
+
+| Artifact | Declares in `murmur.yaml` | README section |
+|---|---|---|
+| `driver-anthropic` | `models:`; an unlisted model takes no value | "Effort and thinking" |
+| `driver-baseten` | `models:` | "Effort and thinking" |
+| `driver-claude-code` | `models:` and `inference_settings:` | "Effort and thinking" |
+| `driver-codex-cli` | `inference_settings:` | "Effort and thinking" |
+| `driver-deepseek` | `models:` | "Effort and thinking" |
+| `driver-grok-build` | `models:` and `inference_settings:` | "Effort and thinking" |
+| `driver-huggingface` | `models:` | "Effort and thinking" |
+| `driver-moonshotai` | `models:` | "Effort and thinking" |
+| `driver-openai` | `models:` | "Effort and thinking" |
+| `driver-vllm` | `inference_settings:` | "Effort and thinking" |
+| `driver-xai` | `models:` | "Effort and thinking" |
+| `driver-zai` | `models:` | "Effort and thinking" |
+
 ## Hooks
 
 WASM components (`runtime: hook`) that attach to lifecycle events. Each hook declares its `binding`, `execution_mode`, and `commit_policy` in its own `murmur.yaml`; where a field is omitted the runtime defaults apply (all events, async, no commit).
@@ -144,7 +170,8 @@ grants a process driver nothing at all. A process driver holds no credential and
 transport: a turn spends a subscription rather than an API key.
 
 The exported interface, not the artifact name, is what tells a process driver from an inference
-driver.
+driver. Where each one declares the `inference.effort` and `inference.thinking` values it takes is
+in [Effort and thinking](#effort-and-thinking).
 
 | Artifact | Location | Description |
 |---|---|---|

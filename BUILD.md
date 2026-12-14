@@ -179,10 +179,10 @@ agrees with the driver's README and with any `SUPPORTED_MODELS` or `MODEL_ROUTES
 
 | Driver | Add |
 |---|---|
-| `driver-anthropic` | a `models:` entry and a row in the README's "Model limits" table |
+| `driver-anthropic` | a `MODEL_SETTINGS` row with its `effort` and `thinking` lists, a `models:` entry with its limits and the same lists, a row in the README's "Model limits" table and a row in its "Effort and thinking" table |
 | `driver-baseten` | a `SUPPORTED_MODELS` entry with its limits and its `effort` and `thinking` lists, and a `models:` entry with the same; its README states the limits under "Model scope" and the lists under "Effort and thinking" |
-| `driver-openai` | a `MODEL_ROUTES` row with its endpoint, a `models:` entry, a "Model limits" row and an "Endpoints" row |
-| `driver-deepseek` | the id in `SUPPORTED_MODELS`, a `models:` entry and a "Model limits" row |
+| `driver-openai` | a `MODEL_ROUTES` row with its endpoint and its `effort` and `thinking` lists, a `models:` entry with its limits and the same lists, a "Model limits" row, an "Endpoints" row and a row in the README's "Effort and thinking" table |
+| `driver-deepseek` | a `MODELS` row with its `effort` and `thinking` lists, a `models:` entry with its limits and the same lists, a "Model limits" row and a row in the README's "Effort and thinking" table |
 | `driver-huggingface` | a `SUPPORTED_MODELS` entry with its limits, reasoning field, effort and thinking lists and replay support, and a quoted `models:` entry with the same `effort` and `thinking`; its README states the limits under "Model scope" and the lists under "Effort and thinking" |
 | `driver-vllm` | nothing: it has no model table and passes any model id through to the server unchanged; the capsule sets `inference.max_tokens` and `context.max_tokens` |
 | `driver-moonshotai` | a `SUPPORTED_MODELS` entry with its limits and its `ThinkingControl`, which fixes its `effort` and `thinking` lists, a `models:` entry with the same lists, a "Model limits" row and a row in the README's "Effort and thinking" table |
@@ -199,6 +199,24 @@ every other model; the limits are there only because `mur` requires them of ever
 only `inference_settings:`, so a new model needs no edit there.
 
 Then bump the driver's minor version.
+
+**Declaring effort and thinking.** Every driver declares the `effort` and `thinking` values it
+takes in its own `murmur.yaml`, in the shape murmur's
+[manifest reference](https://docs.murmur.nexus/reference/manifest/#driver-inference-settings) gives,
+and `mur run` and `mur doctor` refuse any other value a capsule sets with `E-RUN-070`. A driver's
+author:
+
+| Does | How |
+|---|---|
+| Declares the values | `models.<id>.effort` and `models.<id>.thinking` on each listed model, from the provider's documentation, or for a process driver from what its CLI is measured to send. `inference_settings:` for a process driver, which may run with no model, and for the models a driver serves unlisted. Per key, a model's entry wins over `inference_settings`, `[]` included. A driver that declares nothing for a model has every value refused for it with `E-RUN-070` |
+| Reads them | from the request's top-level `effort` and `thinking` (`transport: http`), or from `launch-request.effort` and `.thinking` (`murmur:driver/process@0.7.0`) |
+| Sends them | the word unchanged, mapped onto no other value; nothing when the setting is unset |
+| Refuses the moved keys | `reasoning_effort` and `thinking` under `inference.driver.config`, through `libs/murmur-driver-settings`: `read_driver_config` in an HTTP driver, `refuse_unread_keys` in a process driver |
+| Tests the declaration | a unit test that holds the code's table equal to `murmur.yaml`'s lists, values and order, as `driver-deepseek`'s `every_manifest_model_declares_the_effort_and_thinking_of_its_row` does |
+| Documents them | a README "Effort and thinking" table with the same lists, each list's source and the date it was read |
+
+A value added to or removed from the code table goes into `murmur.yaml` and the README in the same
+change, with the driver's minor version bump.
 
 A driver with a `models:` block declares top-level `serves_only_listed_models` in its
 `murmur.yaml`: `true` when its code refuses every id outside the table, so a `mur` that reads the key
