@@ -1,7 +1,8 @@
 # driver-deepseek
 
 DeepSeek inference driver for Murmur agent capsules — `deepseek-flash` and
-`deepseek-v4-pro`, with thinking mode.
+`deepseek-v4-pro`, with thinking mode and effort from `inference.thinking` and
+`inference.effort`.
 
 WASM component (`runtime: driver`, world `driver`, exports `murmur:tool/run`).
 Translates between the Murmur canonical inference format and the DeepSeek API,
@@ -32,7 +33,7 @@ set but empty`. Neither reaches the network. Requests go to
 
 The driver accepts exactly the models DeepSeek lists on its pricing page
 without marking them retired: `deepseek-flash` and `deepseek-v4-pro`
-(`SUPPORTED_MODELS` in `src/lib.rs`). Any other id is refused before a request
+(`MODELS` in `src/lib.rs`). Any other id is refused before a request
 is built, with one message naming the model and the accepted ones:
 
 ```text
@@ -53,7 +54,7 @@ driver: model 'deepseek-v4-flash' is not supported by driver-deepseek. Supported
 
 `murmur.yaml` declares the same numbers under `models:`, each `none` as no
 `max_input_tokens` key, and a test fails if the two disagree or if `models:`
-holds any id other than those in `SUPPORTED_MODELS`. The driver itself keeps no
+holds any id other than those in `MODELS`. The driver itself keeps no
 limits and checks no ceiling.
 
 DeepSeek counts output against the window: "The total length of input tokens and
@@ -84,7 +85,7 @@ This driver refuses every model its `models:` block does not list, and its
 the key (a murmur release after v0.14.0) refuses a capsule naming any other
 model at launch with `E-RUN-068`, before any task; the outcomes below are those of a `mur` that does not.
 
-The driver refuses every id outside `SUPPORTED_MODELS`: the retired and
+The driver refuses every id outside `MODELS`: the retired and
 unlisted ids in [Model scope](#model-scope), and any other id. None of them
 has a `models:` entry. A murmur release after v0.7.0 checks for one at launch,
 before the driver sees a request; on v0.7.0 and earlier every row launches and
@@ -99,6 +100,68 @@ the driver refuses the first inference call:
 In each case that launches, the driver refuses the first inference call with
 `driver: model '<id>' is not supported by driver-deepseek. Supported models:
 deepseek-flash, deepseek-v4-pro.` No request reaches DeepSeek.
+
+## Effort and thinking
+
+The driver reads `inference.effort` and `inference.thinking` from the top level
+of each request, where murmur puts them. It needs a `mur` that sends them:
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
+`mur` refuses the `effort:` and `thinking:` lists on `murmur.yaml`'s `models:`
+entries.
+
+Each model in `murmur.yaml`'s `models:` declares the values it takes, and murmur
+refuses any other value at launch with `E-RUN-070`. Read 2026-12-14 from
+DeepSeek's [thinking mode guide](https://api-docs.deepseek.com/guides/thinking_mode)
+and [chat completion reference](https://api-docs.deepseek.com/api/create-chat-completion):
+
+| Model ids | `effort` | `thinking` |
+|---|---|---|
+| `deepseek-flash`, `deepseek-v4-pro` | `low`, `high`, `max` | `enabled`, `disabled` |
+
+These are DeepSeek's own levels. `none` is `thinking: disabled`. DeepSeek also
+accepts `minimal`, `medium`, `xhigh` and `ultra` as compatibility aliases for
+`low`, `high`, `high` and `max`; they are not declared, so murmur refuses them.
+
+| Setting | Body member |
+|---|---|
+| `inference.effort: E` | `"reasoning_effort": E` |
+| `inference.thinking: T` | `"thinking": {"type": T}` |
+| both unset | neither member |
+
+With both unset DeepSeek thinks at effort `high`, its default. Before 0.23.0 the
+driver sent `"thinking": {"type": "enabled"}` and `"reasoning_effort": "high"`
+on every request; it now leaves both out, which DeepSeek reads the same way.
+`temperature`, `top_p`, `presence_penalty` and `frequency_penalty` are dropped
+from `params` unless `thinking` is `disabled`, since thinking mode ignores them.
+
+A value the model does not take, or a combination whose effort DeepSeek would
+drop, fails the run before any request is sent, never retried. The checks run
+after the model is checked (an unlisted model is refused first), in the order
+of this table:
+
+| Request | Refusal |
+|---|---|
+| `thinking` other than `enabled` / `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| a `thinking` value the model does not list | `driver: thinking: <T> is not available on <model>; driver-deepseek takes thinking enabled, disabled there` |
+| an effort the model does not list | `driver: effort <E> is not available on <model>; driver-deepseek takes effort low, high, max there` |
+| `disabled` with any effort | `driver: inference.effort <E> needs thinking, and inference.thinking is disabled on <model>; remove one of them` |
+
+DeepSeek lets `thinking` decide the mode over `reasoning_effort`, so an effort
+sent with `thinking: disabled` would be dropped rather than rejected; the driver
+refuses the pair instead.
+
+`inference.driver.config` takes no key. It is read before anything else, and
+any content refuses the run:
+
+| Config | Refusal |
+|---|---|
+| not valid JSON | `driver: inference.driver.config is not valid JSON: <error>` |
+| not a JSON object | `driver: inference.driver.config must be a JSON object` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| any other key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: none` |
+
+An absent, blank, `null` or `{}` config is no config.
 
 ## Stop reasons
 

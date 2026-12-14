@@ -32,6 +32,7 @@ fn provider_body(control: &Value) -> Vec<u8> {
         body,
         images,
         computer,
+        ..
     } = build_provider_body(&raw, driver_config.as_deref(), artifact_config.as_deref()).unwrap();
     assert!(
         computer.is_none(),

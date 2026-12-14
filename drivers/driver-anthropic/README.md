@@ -433,25 +433,77 @@ Each captured stream, run through the driver, gave one `tool_call` of the comput
 - The text of a refusal is passed on as the tool wrote it, so a refused coordinate it names is in
   display pixels.
 
+## Effort and thinking
+
+The driver reads `inference.effort` and `inference.thinking` from the top level
+of each request, where murmur puts them. It needs a `mur` that sends them:
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An
+older `mur` refuses the `effort:` and `thinking:` lists on `murmur.yaml`'s
+`models:` entries.
+
+Each model in `murmur.yaml`'s `models:` declares the values it takes, and
+murmur refuses any other value at launch with `E-RUN-070`. A model the table
+does not list declares nothing, so murmur refuses any value on it. The lists
+were checked against Anthropic's
+[effort page](https://platform.claude.com/docs/en/build-with-claude/effort)
+and the per-model table "Thinking support, defaults, and rejected
+configurations by model" on the
+[thinking troubleshooting page](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting),
+both read 2026-12-14:
+
+| Model ids | `effort` | `thinking` | `disabled` sends | Thinks when `thinking` is unset |
+|---|---|---|---|---|
+| `claude-fable-5-1`, `claude-fable-5` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled` | — (the model always thinks) | yes |
+| `claude-opus-5-5` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled` | — (`disabled` is a 400 at every effort) | yes |
+| `claude-sonnet-5-5` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` | `between_tools`, at effort `high` or below | yes |
+| `claude-haiku-5-5`, `claude-opus-5` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` | `disabled`, at effort `high` or below | yes |
+| `claude-sonnet-5` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` | `disabled` | yes |
+| `claude-opus-4-8`, `claude-opus-4-7` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` | `disabled` | no |
+| `claude-opus-4-6`, `claude-sonnet-4-6` | `low`, `medium`, `high`, `max` | `enabled`, `disabled` | `disabled` | no |
+| `claude-opus-4-5-20251101`, `claude-opus-4-5` | `low`, `medium`, `high` | `enabled`, `disabled` | `disabled` | no |
+| `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5`, `claude-haiku-4-5-20251001`, `claude-haiku-4-5` | none | `enabled`, `disabled` | `disabled` | no |
+
+Where each value lands in the Messages API body:
+
+| Setting | Body member |
+|---|---|
+| `inference.effort: E` | `"output_config": {"effort": E}`. Any other member of an `output_config` object in `params` is kept |
+| `inference.thinking` | `"thinking"`, in the shape [Thinking](#thinking) gives for the model |
+| both unset | neither member; `params`' own `output_config` passes through untouched |
+
+Effort is forwarded as written: the driver translates no value. Unset, the
+model runs at its default effort, which is `medium` on `claude-opus-5-5` and
+`claude-haiku-5-5` and `high` elsewhere.
+
+A value the model does not take, a combination Anthropic would answer with
+HTTP 400, or a value on a model outside the table fails the run before any
+request is sent, never retried. The checks run in the order of this table, and
+the first that fails is reported:
+
+| Request | Refusal |
+|---|---|
+| `thinking` other than `enabled` / `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| `thinking_budget_tokens` on an adaptive row, whatever `thinking` says | `driver: thinking_budget_tokens is not available on <model>, which takes no thinking budget; remove thinking_budget_tokens from inference.driver.config` |
+| `thinking` on a model outside the table | `driver: thinking <value> is not available on <model>, which is not in driver-anthropic's model table; remove inference.thinking` |
+| `effort` on a model outside the table | `driver: effort <value> is not available on <model>, which is not in driver-anthropic's model table; remove inference.effort` |
+| `disabled` on `claude-opus-5-5`, `claude-fable-5-1` or `claude-fable-5` | `driver: thinking: disabled is not available on <model>, which always thinks; remove inference.thinking` |
+| an effort the row does not list | `driver: effort <E> is not available on <model>; driver-anthropic takes effort <list> there`, or on a row with none `driver: effort <E> is not available on <model>, which takes no effort; remove inference.effort` |
+| `disabled` at effort `xhigh` or `max` on `claude-haiku-5-5`, `claude-opus-5` or `claude-sonnet-5-5` | `driver: thinking: disabled is not available on <model> at effort <E>; <model> takes thinking: disabled only at effort high or below — lower inference.effort or remove inference.thinking` |
+
+`inference.driver.config` is read first, so its refusals (see
+[Prompt caching](#prompt-caching)) come before all of these.
+
 ## Thinking
 
-`thinking` in `inference.driver.config` takes `enabled` or `disabled`, trimmed
-and in any case. The driver sends each setting in the shape the model accepts,
-from a table holding one row per id in `murmur.yaml`'s `models:`, looked up by
-exact id. Checked against the Messages API thinking reference (the
-model-migration guide's per-model thinking table), read 2026-12-13:
+`inference.thinking` takes `enabled` or `disabled`. The driver sends each
+setting in the shape the model accepts, from the table in
+[Effort and thinking](#effort-and-thinking), which holds one row per id in
+`murmur.yaml`'s `models:`, looked up by exact id:
 
-| Model ids | `enabled` sends | `disabled` sends | Thinks when `thinking` is unset |
-|---|---|---|---|
-| `claude-fable-5-1`, `claude-fable-5` | adaptive | refused: the model always thinks | yes |
-| `claude-opus-5-5` | adaptive | refused: `disabled` is a 400 at every effort | yes |
-| `claude-sonnet-5-5` | adaptive | `between_tools` (`disabled` is a 400) | yes |
-| `claude-haiku-5-5` | adaptive | `disabled` | yes |
-| `claude-opus-5` | adaptive | `disabled` | yes |
-| `claude-sonnet-5` | adaptive | `disabled` | yes |
-| `claude-opus-4-8`, `claude-opus-4-7` | adaptive | `disabled` | no |
-| `claude-opus-4-6`, `claude-sonnet-4-6` | adaptive (`budget_tokens` is deprecated there) | `disabled` | no |
-| `claude-opus-4-5-20251101`, `claude-opus-4-5`, `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5`, `claude-haiku-4-5-20251001`, `claude-haiku-4-5` | budget | `disabled` | no |
+| Model ids | `enabled` sends |
+|---|---|
+| every id from `claude-fable-5-1` to `claude-sonnet-4-6` | adaptive (`budget_tokens` is deprecated on `claude-opus-4-6` and `claude-sonnet-4-6`) |
+| `claude-opus-4-5-20251101`, `claude-opus-4-5`, `claude-sonnet-4-5-20250929`, `claude-sonnet-4-5`, `claude-haiku-4-5-20251001`, `claude-haiku-4-5` | budget |
 
 | Shape | `thinking` member sent |
 |---|---|
@@ -460,32 +512,16 @@ model-migration guide's per-model thinking table), read 2026-12-13:
 | `disabled` | `{"type": "disabled"}` |
 | `between_tools` | `{"type": "between_tools"}` |
 
-With `thinking` unset — absent, `null`, or a config that is not JSON — no
-`thinking` member is sent on any model, and the provider's default applies.
+With `inference.thinking` unset no `thinking` member is sent on any model, and
+the provider's default applies.
 
-| Key | Accepted | Default | Effect |
-|---|---|---|---|
-| `thinking` | `enabled` / `disabled` | unset | The shape from the table above |
-| `thinking_budget_tokens` | a whole number | `1024` | N of a budget row's `enabled` shape, capped at `max_tokens − 1`; refused on an adaptive row |
+`thinking_budget_tokens` in `inference.driver.config` is a whole number, `1024`
+by default: the N of a budget row's `enabled` shape, capped at
+`max_tokens − 1`. It is refused on an adaptive row, and ignored on a model
+outside the table.
 
-An `enabled` shape drops `temperature`, `top_p` and `top_k` from `params`. The
-driver sends no effort, so `disabled` on `claude-haiku-5-5` and
-`claude-opus-5`, which those models accept at effort `high` or below, runs at
-their default effort (`medium` and `high`).
-
-A model outside the table takes no `thinking` setting: `enabled` or `disabled`
-on it is refused, and with `thinking` unset it runs on the provider's default.
-`thinking_budget_tokens` alone is ignored there.
-
-A refused setting fails the run before any request is sent, with one of these
-texts, never retried:
-
-| Config | Refusal |
-|---|---|
-| `disabled` on `claude-opus-5-5`, `claude-fable-5-1` or `claude-fable-5` | `driver: thinking: disabled is not available on <model>, which always thinks; remove thinking from inference.driver.config` |
-| `enabled` or `disabled` on a model outside the table | `driver: thinking: <setting> is not available on <model>, which is not in driver-anthropic's thinking table; remove thinking from inference.driver.config` |
-| `thinking_budget_tokens` on an adaptive row, whatever `thinking` says | `driver: thinking_budget_tokens is not available on <model>, which takes no thinking budget; remove thinking_budget_tokens from inference.driver.config` |
-| `thinking` set to anything but `enabled` or `disabled` | `driver: thinking must be enabled or disabled, got <value>`, with `<value>` in JSON: `"adaptive"`, `true` |
+An `enabled` shape drops `temperature`, `top_p` and `top_k` from `params`.
+Effort changes neither the shape nor this rule.
 
 A signed `thinking` block in history is replayed verbatim, ahead of the rest
 of its assistant turn, whenever the model thinks on the request:
@@ -550,13 +586,31 @@ a missing key, an entry with no `config:` block at all, or config that is not
 valid JSON — falls back to the default. Only the exact value `disabled` or
 `false` turns caching off, so a typo cannot silently disable it.
 
-These two keys are the only ones read from `MURMUR_ARTIFACT_CONFIG`; everything
-else this driver takes — `thinking` and `thinking_budget_tokens` (see
-[Thinking](#thinking)), `anthropic-beta` features, `params` — is read from
-`inference.driver.config`. Caching belongs on the artifact
-because a `cache_control` breakpoint is an Anthropic construct: the other
-drivers have nowhere to put one, since OpenAI and DeepSeek cache a prefix
-automatically with no marker in the request.
+These two keys are the only ones read from `MURMUR_ARTIFACT_CONFIG`. Caching
+belongs on the artifact because a `cache_control` breakpoint is an Anthropic
+construct: the other drivers have nowhere to put one, since OpenAI and DeepSeek
+cache a prefix automatically with no marker in the request.
+
+`inference.driver.config`, delivered as `MURMUR_INFERENCE_DRIVER_CONFIG`, takes
+two keys:
+
+| Key | Accepted | Effect |
+|---|---|---|
+| `thinking_budget_tokens` | a whole number | the budget of a budget row's `enabled` shape (see [Thinking](#thinking)) |
+| `beta_features` | a string or a list of strings | the `anthropic-beta` header, comma-joined |
+
+Anything else fails the run before any request is sent:
+
+| Config | Refusal |
+|---|---|
+| not valid JSON | `driver: inference.driver.config is not valid JSON: <error>` |
+| not a JSON object | `driver: inference.driver.config must be a JSON object` |
+| `reasoning_effort` | `driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead` |
+| `thinking` | `driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead` |
+| any other key | `driver: unrecognised inference.driver.config key(s): <keys, sorted>. Accepted keys: beta_features, thinking_budget_tokens` |
+
+`effort` and `thinking` come from `inference.effort` and `inference.thinking`
+(see [Effort and thinking](#effort-and-thinking)), never from this block.
 
 **The `system` field changes shape with caching on.** It is sent as a
 one-element array of text blocks so a marker has a block to sit on:
@@ -569,8 +623,8 @@ one-element array of text blocks so a marker has a block to sit on:
 
 With `prompt_cache: disabled` it is a bare JSON string, which is the escape
 hatch for an Anthropic-compatible gateway that rejects `cache_control`, and for
-a capsule that supplies its own marker through `inference.driver.config.params`
-— the driver never inspects or reconciles `params`.
+a request whose `params` carry their own marker — the driver never inspects or
+reconciles `params`.
 
 Behaviour worth knowing:
 

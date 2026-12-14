@@ -318,27 +318,76 @@ row launches and the driver refuses the first inference call:
 
 No refused model reaches OpenAI.
 
+## Effort and thinking
+
+The driver reads `inference.effort` and `inference.thinking` from the top level
+of each request, where murmur puts them. It needs a `mur` that sends them:
+murmur 0.16.0 or later, the first release after v0.15.0 (murmur #539). An older
+`mur` refuses the `effort:` and `thinking:` lists on `murmur.yaml`'s `models:`
+entries.
+
+Each model in `murmur.yaml`'s `models:` declares the values it takes, and murmur
+refuses any other value at launch with `E-RUN-070`. A model takes `disabled`
+exactly when its page lists effort `none`, and `enabled` exactly when its page
+lists reasoning token support. Its `effort` list is its page's list without
+`none`. Read 2026-12-14 from `https://developers.openai.com/api/docs/models/<id>.md`
+and the [reasoning guide](https://developers.openai.com/api/docs/guides/reasoning.md):
+
+| Model ids | `effort` | `thinking` | Default effort |
+|---|---|---|---|
+| `gpt-6-astra`, `gpt-6.1-sol` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled` | `medium` (`gpt-6.1-sol`); unstated (`gpt-6-astra`) |
+| `gpt-6-luna`, `gpt-6-sol`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna` | `low`, `medium`, `high`, `xhigh`, `max` | `enabled`, `disabled` | `medium` |
+| `gpt-5.5` | `low`, `medium`, `high`, `xhigh` | `enabled`, `disabled` | `medium` |
+| `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.2` | `low`, `medium`, `high`, `xhigh` | `enabled`, `disabled` | `none` |
+| `gpt-5.5-pro`, `gpt-5.4-pro`, `gpt-5.2-pro` | `medium`, `high`, `xhigh` | `enabled` | `high` (`gpt-5.5-pro`), `medium` (`gpt-5.4-pro`), unstated (`gpt-5.2-pro`) |
+| `gpt-oss-120b`, `gpt-oss-20b` | `low`, `medium`, `high` | `enabled` | unstated |
+| `gpt-5.6-cyber` | none: its page lists no effort levels | `enabled` | unstated |
+| `chat-latest` | none | none: not a reasoning model | — |
+
+Where each value lands (see [Endpoints](#endpoints) for which models go where):
+
+| Setting | `responses` | `chat/completions` (`chat-latest`) |
+|---|---|---|
+| `inference.effort: E` | `"reasoning": {"effort": E}` | `"reasoning_effort": E` |
+| `inference.thinking: enabled` | `"summary": "auto"` in the same `reasoning` object | nothing: Chat Completions returns no reasoning |
+| `inference.thinking: disabled` | `"reasoning": {"effort": "none"}` | `"reasoning_effort": "none"` |
+| both unset | no `reasoning` member | no `reasoning_effort` member |
+
+Effort is forwarded as written; only `thinking: disabled` becomes OpenAI's own
+word, `none`. A `reasoning` object the driver sets replaces any `reasoning`
+under `params` wholesale. `chat-latest` declares no value today, so murmur
+refuses either setting on it.
+
+A value the model does not take, or a combination OpenAI would answer with
+HTTP 400, fails the run before any request is sent, never retried. The checks
+run after the model is routed (an unlisted model is refused first, see
+[Models this driver refuses](#models-this-driver-refuses)), in the order of
+this table:
+
+| Request | Refusal |
+|---|---|
+| `thinking` other than `enabled` / `disabled` | `driver: thinking must be enabled or disabled, got "<value>"` |
+| a `thinking` value the model does not list | `driver: thinking: <T> is not available on <model>; driver-openai takes thinking <list> there`, or on a model with none `driver: thinking: <T> is not available on <model>, which takes no thinking setting; remove inference.thinking` |
+| an effort the model does not list | `driver: effort <E> is not available on <model>; driver-openai takes effort <list> there`, or on a model with none `driver: effort <E> is not available on <model>, which takes no effort; remove inference.effort` |
+| `disabled` with any effort | `driver: inference.effort <E> needs reasoning, and inference.thinking is disabled on <model>; remove one of them` |
+| `enabled` with no effort on `gpt-5.4`, `gpt-5.4-mini` or `gpt-5.2` | `driver: thinking: enabled on <model> needs inference.effort, because <model> does not reason at its default effort (none); set inference.effort to one of low, medium, high, xhigh` |
+
 ## Inference dials
 
-`inference.driver.config` is this driver's operator surface. Four keys are read; any other key
-fails the first inference call, before any request is dispatched.
+`inference.driver.config` holds this driver's own dials. Two keys are read; any
+other key fails the first inference call, before any request is dispatched.
 
 ```yaml
 inference:
   driver:
     artifact: murmur/driver-openai
-    config: { thinking: enabled, reasoning_effort: high }
+    config: { store: true, verbosity: low }
 ```
 
 | Key | Type | Accepted values | Default | Effect |
 |---|---|---|---|---|
 | `store` | boolean | `true` / `false` | `false` | Server-side response retention, and with it the `previous_response_id` continuation feature. |
-| `thinking` | string | `enabled` / `disabled`, trimmed and case-insensitive | `disabled` | `enabled` asks the provider for a reasoning summary. |
-| `reasoning_effort` | string | forwarded verbatim — the provider decides which tiers exist | absent | The quality-against-cost dial on a reasoning model. |
 | `verbosity` | string | forwarded verbatim | absent | Output verbosity. |
-
-`thinking` and `reasoning_effort` are spelled as `driver-anthropic` and
-`driver-deepseek` spell them, so one concept keeps one name across the fleet.
 
 ### Where each dial lands
 
@@ -347,36 +396,41 @@ dials it can carry. A dial the endpoint has no field for is dropped.
 
 | Key | `responses` | `chat/completions` (`chat-latest`) |
 |---|---|---|
-| `thinking: enabled` | `reasoning.summary = "auto"` | dropped |
-| `reasoning_effort` | `reasoning.effort` | dropped |
 | `verbosity` | `text.verbosity` | dropped |
 | `store` | `store` | not applicable |
 
-A dial set here overwrites a same-named key supplied under `params`, and a `reasoning` object
-supplied under `params` is replaced wholesale rather than merged.
-
-Reasoning summaries arrive only on the Responses surface. `chat-latest` documents no reasoning,
-so a capsule on it cannot display reasoning, whatever `thinking` is set to. The key is still
-accepted there rather than rejected, so one manifest survives a model switch; it simply asks for
-nothing.
+A dial set here overwrites a same-named key supplied under `params`.
 
 ### An unrecognised key is an error
 
-A key this driver does not read fails the call with the offending keys and the accepted set:
+`reasoning_effort` and `thinking` are read from `inference.effort` and
+`inference.thinking` (see [Effort and thinking](#effort-and-thinking)), never
+from this block. Either key here fails the call, naming where it went:
 
 ```
-driver: unrecognised inference.driver.config key(s): beta_features, thinking_budget_tokens. Accepted keys: reasoning_effort, store, thinking, verbosity
+driver: inference.driver.config key reasoning_effort is not read; set inference.effort in the capsule's murmur.yaml instead
+driver: inference.driver.config key thinking is not read; set inference.thinking in the capsule's murmur.yaml instead
 ```
 
-A value this driver defines the meaning of is checked too:
+Any other key this driver does not read fails the call with the offending keys
+and the accepted set:
 
 ```
-driver: inference.driver.config 'thinking' must be "enabled" or "disabled", got "on"
-driver: inference.driver.config 'reasoning_effort' must be a string, got 3
+driver: unrecognised inference.driver.config key(s): beta_features, thinking_budget_tokens. Accepted keys: store, verbosity
 ```
 
-`reasoning_effort: xhigh` is accepted and forwarded: only the provider knows which tiers exist,
-so a tier OpenAI ships tomorrow needs no rebuild of this artifact.
+A config that is not a JSON object is refused too:
+
+```
+driver: inference.driver.config is not valid JSON: <error>
+driver: inference.driver.config must be a JSON object
+```
+
+`verbosity` must be a string, and is forwarded as written:
+
+```
+driver: inference.driver.config 'verbosity' must be a string, got true
+```
 
 `store` is the one carve-out. It keeps the lenient parse it has always had — `store: "true"` as
 a string is read as opt-out with no error — so a capsule that relies on that behaviour is

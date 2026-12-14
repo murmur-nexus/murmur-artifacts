@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.25.0"
+  version: "0.26.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -563,6 +563,8 @@ inference:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `model` | string | yes | Model identifier string passed to the driver |
+| `effort` | string | no | The provider's own effort word, sent unchanged to the driver. `mur run` refuses a value the driver's `murmur.yaml` does not declare for the model (`E-RUN-070`). Needs murmur 0.16.0 or later |
+| `thinking` | `enabled` / `disabled` | no | Whether the model thinks, sent to the driver; refused like `effort` when the driver does not declare the value for the model |
 | `driver.artifact` | string | yes | Full name, `<scope>/<name>`, of an `artifacts:` entry with `runtime: driver`, e.g. `murmur/driver-anthropic`. That entry must carry `gateway:` |
 | `driver.config` | mapping | no | Driver-specific configuration passed as JSON (e.g. `temperature`, custom headers) |
 | `system_prompt` | string | no | Inline system prompt. |
@@ -589,12 +591,12 @@ On the driver's `artifacts:` entry:
 value. `mur run` resolves it before the session starts, and fails naming the variable when it
 cannot.
 
-**Example with driver config:**
+**Example with effort:**
 
 ```yaml
 artifacts:
   - name: murmur/driver-openai
-    version: "0.24.0"
+    version: "0.25.0"
     runtime: driver
     gateway:
       endpoint: https://api.openai.com/v1
@@ -602,10 +604,9 @@ artifacts:
 
 inference:
   model: gpt-5.6-luna
+  effort: high
   driver:
     artifact: murmur/driver-openai
-    config:
-      reasoning_effort: high
 ```
 
 `driver-openai` accepts only the OpenAI models its README lists, and refuses any other id,
@@ -877,9 +878,10 @@ and its own README.
 |---|---|
 | `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only; `driver.config` takes `reasoning_effort` |
 | `murmur/driver-claude-code` | `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself |
-| `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused |
+| `murmur/driver-anthropic` | `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares, and none on an unlisted model; `driver.config` takes `thinking_budget_tokens` and `beta_features`, and refuses any other key |
+| `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` `enabled` or `disabled`; `driver.config` takes no key |
 | `murmur/driver-moonshotai` | `inference.model`: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` or `kimi-k3`, which take a `reasoning_effort` `driver.config` key, or `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` or `kimi-k2.6` (Moonshot retires K2 by the end of December 2026); `kimi-k2.6` takes a `thinking` key, and every model takes `response_format` |
-| `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused |
+| `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused. `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares; `driver.config` takes `store` and `verbosity`, and refuses any other key |
 | `murmur/driver-zai` | `inference.model: glm-5.3` only; `driver.config` takes `reasoning_effort` and `thinking` |
 | `murmur/hook-compact` | No grants. Declared as a `runtime: hook` entry; it binds `on-compaction`, so `inference:` does not name it (§7) |
 | `murmur/hook-debug` | `capabilities.filesystem.records: true` (§4.3a) |

@@ -1,8 +1,10 @@
 {
-  "driver_config": {"reasoning_effort": "high", "thinking": "enabled"},
+  "driver_config": null,
   "request": {
     "model": "gpt-5.6-luna",
     "max_tokens": 4096,
+    "effort": "high",
+    "thinking": "enabled",
     "system": "You are a careful assistant.",
     "prompt_cache_key": "task-7f3a",
     "continuation_id": "resp_ignored_without_store",
