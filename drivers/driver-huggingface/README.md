@@ -147,8 +147,8 @@ The driver checks the same lists again, because an older `mur` reaches it too.
 
 | Model | `effort` | `thinking` | Source, read 2026-12-14 |
 |---|---|---|---|
-| `openai/gpt-oss-120b:groq` | `low`, `medium`, `high` | `enabled` | Groq's reasoning guide: `reasoning_effort` `low`, `medium`, `high` for GPT-OSS, default `medium`; reasoning cannot be turned off |
-| `Qwen/Qwen3.8-27B:cerebras` | `low`, `medium`, `high` | `enabled`, `disabled` | Cerebras's reasoning guide: `reasoning_effort` `none`, `low`, `medium`, `high`, default `high`; `none` turns reasoning off |
+| `openai/gpt-oss-120b:groq` | `low`, `medium`, `high` | `enabled` | Groq's [reasoning guide](https://console.groq.com/docs/reasoning): `reasoning_effort` `low`, `medium`, `high` for GPT-OSS, and "`none` and `default` are only supported by Qwen 3.8 27B"; the guide and the [model page](https://console.groq.com/docs/model/openai/gpt-oss-120b) give no way to turn reasoning off |
+| `Qwen/Qwen3.8-27B:cerebras` | `low`, `medium`, `high` | `enabled`, `disabled` | Cerebras's [reasoning guide](https://inference-docs.cerebras.ai/capabilities/reasoning) and [model page](https://inference-docs.cerebras.ai/models/qwen-3.8-27b): `reasoning_effort` `none`, `low`, `medium`, `high`, default `high`; "Set `reasoning_effort` to `none` to disable it" |
 
 `none` is not an effort value: on Qwen, `thinking: disabled` is the off switch,
 and the driver sends it as `reasoning_effort: none`. Every effort word goes to
@@ -156,7 +156,7 @@ the router unchanged; none is mapped onto another.
 
 | `effort` | `thinking` | Body |
 |---|---|---|
-| unset | unset or `enabled` | no `reasoning_effort`: the backend reasons at its own default, `medium` on Groq and `high` on Cerebras |
+| unset | unset or `enabled` | no `reasoning_effort`: the backend reasons at its own default (`high` on Cerebras; Groq's pages name none for GPT-OSS) |
 | `E` | unset or `enabled` | `"reasoning_effort": "E"` |
 | unset | `disabled` (Qwen only) | `"reasoning_effort": "none"` |
 | `E` | `disabled` (Qwen only) | refused |

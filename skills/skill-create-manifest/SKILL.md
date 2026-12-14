@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.26.0"
+  version: "0.27.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -301,7 +301,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.26.0"
+    version: "0.27.0"
     runtime: skill
 ```
 
@@ -616,7 +616,9 @@ Baseten's Model APIs, use `murmur/driver-baseten` with
 `gateway.endpoint: https://inference.baseten.co/v1` and `inference.model: zai-org/GLM-5.3`. Each
 driver's `driver.config` keys are in its row in §10.
 
-`murmur/driver-anthropic` 0.26.0, `murmur/driver-openai` 0.25.0 and `murmur/driver-deepseek` 0.23.0,
+`murmur/driver-anthropic` 0.26.0, `murmur/driver-openai` 0.25.0, `murmur/driver-deepseek` 0.23.0,
+`murmur/driver-xai` 0.5.0, `murmur/driver-moonshotai` 0.22.0, `murmur/driver-zai` 0.13.0,
+`murmur/driver-baseten` 0.11.0, `murmur/driver-huggingface` 0.5.0 and `murmur/driver-vllm` 0.3.0,
 and so the examples here that use them, need murmur 0.16.0 or later, the first release after v0.15.0:
 an older `mur` refuses their manifests.
 
@@ -880,13 +882,16 @@ and its own README.
 
 | Artifact | Beyond MAP |
 |---|---|
-| `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only; `driver.config` takes `reasoning_effort` |
+| `murmur/driver-baseten` | `inference.model: zai-org/GLM-5.3` only. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` only `enabled`; `driver.config` takes `replay_reasoning`, and refuses any other key |
 | `murmur/driver-claude-code` | `inference.transport: process` and `capabilities.env.allow: [HOME, PATH]`; its entry takes no `gateway:`, as the `claude` CLI authenticates itself |
 | `murmur/driver-anthropic` | `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares, and none on an unlisted model; `driver.config` takes `thinking_budget_tokens` and `beta_features`, and refuses any other key |
 | `murmur/driver-deepseek` | `inference.model`: `deepseek-flash` or `deepseek-v4-pro`; any other model is refused. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` `enabled` or `disabled`; `driver.config` takes no key |
-| `murmur/driver-moonshotai` | `inference.model`: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` or `kimi-k3`, which take a `reasoning_effort` `driver.config` key, or `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` or `kimi-k2.6` (Moonshot retires K2 by the end of December 2026); `kimi-k2.6` takes a `thinking` key, and every model takes `response_format` |
+| `murmur/driver-huggingface` | `inference.model`: `openai/gpt-oss-120b:groq` or `Qwen/Qwen3.8-27B:cerebras`; any other id is refused. `inference.effort` takes `low`, `medium` or `high`, and `inference.thinking` `enabled`, or also `disabled` on the Qwen model, which refuses `disabled` together with an effort; `driver.config` takes `replay_reasoning` (refused on the Groq model), and refuses any other key |
+| `murmur/driver-moonshotai` | `inference.model`: `kimi-k3.1-pro`, `kimi-k3.1-pro-highspeed` or `kimi-k3`, whose `inference.effort` takes `low`, `high` or `max`, or `kimi-k2.7-code`, `kimi-k2.7-code-highspeed` or `kimi-k2.6`, which take no effort (Moonshot retires K2 by the end of December 2026). `inference.thinking` takes `enabled`, and also `disabled` on `kimi-k2.6`; `driver.config` takes `response_format`, and refuses any other key |
 | `murmur/driver-openai` | `inference.model`: only an OpenAI model its README lists; any other id, an OpenAI-compatible provider's included, is refused. `inference.effort` and `inference.thinking` take the values its `models:` entry for the model declares; `driver.config` takes `store` and `verbosity`, and refuses any other key |
-| `murmur/driver-zai` | `inference.model: glm-5.3` only; `driver.config` takes `reasoning_effort` and `thinking` |
+| `murmur/driver-vllm` | Any `inference.model` the server serves. `inference.effort` takes `minimal`, `low`, `medium`, `high`, `xhigh` or `max` and `inference.thinking` `enabled` or `disabled`, declared for every model under `inference_settings:`; `disabled` with an effort is refused, and so is either setting with `surface: completions`. `driver.config` takes `surface`, `structured_outputs` and `temperature`, and refuses any other key |
+| `murmur/driver-xai` | `inference.model`: `grok-4.7`, `grok-4.6` or `grok-build-0.1`; any other model is refused. `inference.effort` takes `low`, `medium`, `high` or `xhigh` on `grok-4.7` and `grok-4.6` and none on `grok-build-0.1`, and `inference.thinking` only `enabled`; `driver.config` takes `response_format`, and refuses any other key |
+| `murmur/driver-zai` | `inference.model: glm-5.3` only. `inference.effort` takes `low`, `high` or `max` and `inference.thinking` only `enabled`; `driver.config` takes `replay_reasoning`, and refuses any other key |
 | `murmur/hook-compact` | No grants. Declared as a `runtime: hook` entry; it binds `on-compaction`, so `inference:` does not name it (§7) |
 | `murmur/hook-debug` | `capabilities.filesystem.records: true` (§4.3a) |
 | `murmur/hook-diff-summary` | `capabilities.filesystem.scope: "."`. Pairs with `murmur/tool-write` and `murmur/tool-edit` 0.1.0 or later, whose writes it snapshots |

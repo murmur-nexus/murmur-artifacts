@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.26.0"
+    version: "0.27.0"
     runtime: skill
 ```
 
@@ -58,6 +58,16 @@ same checks before anything is listed or packed. A folder is refused when:
 
 Complete `murmur.yaml` schema reference — enables an agent to generate valid
 capsule manifests from plain-language task descriptions.
+
+0.27.0 teaches `inference.effort` and `inference.thinking` on the six HTTP drivers that took effort
+or thinking as driver-config keys until now: `driver-xai` 0.5.0, `driver-moonshotai` 0.22.0,
+`driver-zai` 0.13.0, `driver-baseten` 0.11.0, `driver-huggingface` 0.5.0 and `driver-vllm` 0.3.0:
+
+| What | Where `SKILL.md` teaches it |
+|---|---|
+| The values `inference.effort` and `inference.thinking` take on each of the six, and the `driver.config` keys each still reads | §10 |
+| Rows for `driver-xai`, `driver-huggingface` and `driver-vllm`, which had none | §10 |
+| Those six driver versions need murmur 0.16.0 or later | §7 |
 
 0.26.0 teaches `inference.effort` and `inference.thinking` in place of the driver-config keys
 `driver-anthropic` 0.26.0, `driver-openai` 0.25.0 and `driver-deepseek` 0.23.0 now refuse:

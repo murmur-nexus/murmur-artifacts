@@ -169,17 +169,22 @@ older `mur` reaches it too.
 | `grok-4.6` | `low`, `medium`, `high`, `xhigh` | `enabled` |
 | `grok-build-0.1` | none | `enabled` |
 
-Sources, read 2026-12-14:
+Sources, read 2026-12-14 (each `docs.x.ai` address now redirects to the same
+path on `docs.grok.com`):
 
 - the effort lists: each model's page,
-  <https://docs.x.ai/developers/models/grok-4.7.md>,
-  <https://docs.x.ai/developers/models/grok-4.6.md> and
-  <https://docs.x.ai/developers/models/grok-build-0.1.md>; the last lists no
-  effort values;
-- `thinking: [enabled]`: every model here reasons, and reasoning cannot be
-  turned off on xAI's reasoning models (reasoning guide,
-  <https://docs.x.ai/developers/model-capabilities/text/reasoning.md>), so
-  `enabled` is the only setting, and `disabled` is refused.
+  <https://docs.x.ai/developers/models/grok-4.7.md> and
+  <https://docs.x.ai/developers/models/grok-4.6.md>, which list
+  `low`, `medium`, `high`, `xhigh` with `high` as the default;
+- `grok-build-0.1`: its page,
+  <https://docs.x.ai/developers/models/grok-build-0.1.md>, listed no effort
+  values when this driver added the model, and answered 404 on 2026-12-14, so
+  the model keeps `effort: []`;
+- `thinking: [enabled]`: the reasoning guide,
+  <https://docs.x.ai/developers/model-capabilities/text/reasoning.md>, says
+  reasoning "cannot be disabled" on these models and that `"none"` (available
+  only on `grok-4.3`) returns `400`, so `enabled` is the only setting, and
+  `disabled` is refused.
 
 What the body carries:
 

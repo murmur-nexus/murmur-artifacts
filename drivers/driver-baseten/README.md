@@ -134,14 +134,15 @@ older `mur` reaches it too.
 |---|---|---|
 | `zai-org/GLM-5.3` | `low`, `high`, `max` | `enabled` |
 
-Source: Baseten's reasoning guide for the GLM 5.3 models, read 2026-12-14.
+Source: Baseten's reasoning guide,
+<https://docs.baseten.co/development/model-apis/reasoning>, read 2026-12-14.
 
 | Fact, from Baseten's reasoning guide | What the driver does |
 |---|---|
-| GLM 5.3 takes `reasoning_effort` of `none`, `low`, `high` or `max`, and defaults to `high` | declares `low`, `high` and `max`, and sends the one set as written |
-| "`none` runs at `low`" on the GLM 5.3 models | does not declare `none`: a capsule asking for no reasoning would get `low` reasoning and pay for it |
-| Reasoning is on by default for GLM 5.3. `chat_template_args.enable_thinking: false` is accepted, "but responses can still include `reasoning_content`" | declares `thinking: [enabled]` only, and never sends `enable_thinking`: there is no off switch to offer |
-| Baseten's gateway accepts `minimal`, `medium` and `xhigh` too, but the guide lists none of them for GLM 5.3 | does not declare them, and never maps one onto another tier |
+| GLM 5.3 supports `reasoning_effort` of `low`, `high` (the default) and `max` | declares `low`, `high` and `max`, and sends the one set as written |
+| "`none` and `minimal` run at `low`" on the GLM 5.3 models | does not declare `none`: a capsule asking for no reasoning would get `low` reasoning and pay for it |
+| Reasoning is "Always on" for GLM 5.3. The models "accept `reasoning_effort: none` and `chat_template_args.enable_thinking: false` but keep reasoning on" | declares `thinking: [enabled]` only, and never sends `enable_thinking`: there is no off switch to offer |
+| Baseten runs `medium` at `high` and `xhigh` at `max` on GLM 5.3 | does not declare them, and never maps one onto another tier: a capsule writes the tier it gets |
 
 What reaches the body:
 

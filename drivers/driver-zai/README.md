@@ -137,9 +137,13 @@ request.
 |---|---|---|
 | `glm-5.3` | `low`, `high`, `max` | `enabled` |
 
-Sources, read 2026-12-14: Z.ai's GLM-5.3 guide, its Deep Thinking guide and its
-chat-completions API reference, and Z.ai's answers on both the standard and the
-Coding Plan endpoint.
+Sources, read 2026-12-14: Z.ai's chat-completions API reference
+(<https://docs.z.ai/api-reference/llm/chat-completion>: "For the `GLM-5.4`
+`GLM-5.3` `GLM-5.3-FLASH` model, only the `low` / `high` / `max` levels are
+supported", and `thinking` "can only be enabled" on them), its Thinking Mode
+guide (<https://docs.z.ai/guides/capabilities/thinking-mode>: `GLM-5.3` uses
+"forced thinking and cannot be disabled"), and Z.ai's answers on both the
+standard and the Coding Plan endpoint.
 
 | Fact | What the driver does |
 |---|---|

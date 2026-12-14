@@ -283,9 +283,11 @@ Sources, read 2026-12-14:
   Efforts" (`--reasoning-effort-map` keys `none, minimal, low, medium, high,
   xhigh, max`); "Request-Level Override" (a request's `chat_template_kwargs`
   beat `--default-chat-template-kwargs`).
-- `vllm/renderers/hf.py` `resolve_chat_template_kwargs`: only the kwargs the
-  served template references are kept, so a name the template does not read is
-  dropped.
+- [`vllm/renderers/hf.py`](https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/renderers/hf.py)
+  `resolve_chat_template_kwargs`: a kwarg is kept only when the served template
+  references it, the tokenizer's `apply_chat_template` names it, or it is a
+  standard Hugging Face template parameter, so `enable_thinking` or `thinking`
+  reaches only a template that reads it, and the other is dropped.
 
 On the chat surface:
 
