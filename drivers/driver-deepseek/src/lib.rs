@@ -910,7 +910,6 @@ fn parse_deepseek_sse_body_with_signals<F: FnMut(&str), G: FnMut(&str)>(
     (result, signals)
 }
 
-#[allow(dead_code)]
 fn error_payload(message: &str) -> Value {
     json!({
         "stop_reason": "error",
@@ -1445,13 +1444,14 @@ mod tests {
 
     #[test]
     fn enabled_with_an_effort_sends_both_members() {
-        let body = build(
-            "deepseek-flash",
-            json!({"effort": "high", "thinking": "enabled"}),
-        )
-        .unwrap();
-        assert_eq!(body["thinking"], json!({"type": "enabled"}));
-        assert_eq!(body["reasoning_effort"], json!("high"));
+        for (model, effort, _) in EXPECTED {
+            for level in *effort {
+                let body = build(model, json!({"effort": level, "thinking": "enabled"}))
+                    .unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                assert_eq!(body["thinking"], json!({"type": "enabled"}), "{model}");
+                assert_eq!(body["reasoning_effort"], json!(level), "{model}");
+            }
+        }
     }
 
     #[test]

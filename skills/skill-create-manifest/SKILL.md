@@ -290,7 +290,7 @@ artifacts:
     runtime: tool
 
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
 
   - name: murmur/hook-debug
@@ -301,7 +301,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: skill
 ```
 
@@ -548,7 +548,7 @@ so the driver never sees it.
 ```yaml
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -566,7 +566,7 @@ inference:
 | `effort` | string | no | The provider's own effort word, sent unchanged to the driver. `mur run` refuses a value the driver's `murmur.yaml` does not declare for the model (`E-RUN-070`). Needs murmur 0.16.0 or later |
 | `thinking` | `enabled` / `disabled` | no | Whether the model thinks, sent to the driver; refused like `effort` when the driver does not declare the value for the model |
 | `driver.artifact` | string | yes | Full name, `<scope>/<name>`, of an `artifacts:` entry with `runtime: driver`, e.g. `murmur/driver-anthropic`. That entry must carry `gateway:` |
-| `driver.config` | mapping | no | Driver-specific configuration passed as JSON (e.g. `temperature`, custom headers) |
+| `driver.config` | mapping | no | Driver-specific configuration passed as JSON. Each driver reads its own keys, and most refuse any other (§10) |
 | `system_prompt` | string | no | Inline system prompt. |
 | `system_prompt_file` | string | no | Path to a `.md` file loaded as the system prompt. |
 | `system_prompt_artifact` | string | no | The `name`, as written, of a declared `artifacts:` entry whose content is read once at launch and bound as the system prompt. That entry is a skill by default; any other entry must declare `prompt_payload: true`, or the launch fails with `E-MAN-003`. The bound skill is not offered as a tool. |
@@ -615,6 +615,10 @@ including an OpenAI-compatible provider's. For Z.ai's GLM, use `murmur/driver-za
 Baseten's Model APIs, use `murmur/driver-baseten` with
 `gateway.endpoint: https://inference.baseten.co/v1` and `inference.model: zai-org/GLM-5.3`. Each
 driver's `driver.config` keys are in its row in §10.
+
+`murmur/driver-anthropic` 0.26.0, `murmur/driver-openai` 0.25.0 and `murmur/driver-deepseek` 0.23.0,
+and so the examples here that use them, need murmur 0.16.0 or later, the first release after v0.15.0:
+an older `mur` refuses their manifests.
 
 ---
 
@@ -697,7 +701,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -743,7 +747,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -791,7 +795,7 @@ artifacts:
     version: "0.7.0"
     runtime: tool
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com

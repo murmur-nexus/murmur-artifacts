@@ -183,12 +183,15 @@ checks, which then do pause for a person.
 
 ## Example capsule
 
+`murmur/driver-anthropic` 0.26.0 needs murmur 0.16.0 or later, the first release after v0.15.0: an
+older `mur` refuses its manifest.
+
 ```yaml
 name: desktop-form
 version: 0.1.0
 artifacts:
   - name: murmur/driver-anthropic
-    version: 0.25.0
+    version: 0.26.0
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com

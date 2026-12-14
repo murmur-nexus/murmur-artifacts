@@ -589,6 +589,12 @@ fn disabled_above_effort_high_is_refused_where_the_off_shape_needs_high_or_below
             )
             .unwrap_or_else(|err| panic!("{model} {level}: {err}"));
             assert_eq!(body["output_config"], json!({"effort": level}));
+            let off = if model == "claude-sonnet-5-5" {
+                "between_tools"
+            } else {
+                "disabled"
+            };
+            assert_eq!(body["thinking"], json!({"type": off}), "{model} {level}");
         }
         // On these rows `enabled` takes every level.
         for level in ["xhigh", "max"] {

@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: skill
 ```
 
@@ -67,6 +67,7 @@ capsule manifests from plain-language task descriptions.
 | `effort` and `thinking` in the inference table, refused with `E-RUN-070` when the driver does not declare the value for the model, and needing murmur 0.16.0 or later | §7 |
 | The driver example sets `inference.effort: high` with no `driver.config`, on `driver-openai` 0.25.0 | §7 |
 | The `driver.config` keys each of the three drivers still reads | §10 |
+| Those three driver versions, and the examples that pin them, need murmur 0.16.0 or later | §7 |
 
 0.24.0 teaches the third OAuth case, a token Murmur signs the person in for and keeps fresh. The
 gateway fields need a `mur` built from murmur commit `6532f433` or later, which is in no murmur

@@ -107,7 +107,7 @@ version: 0.1.0
 
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com
@@ -153,7 +153,8 @@ mur auth login GOOGLE_CALENDAR_TOKEN
 
 A controller such as Nexus can sign the user in and supply the token instead. Bind the token's
 name on the tool's own entry as `gateway.api_key`, and list the same name under the capsule's
-top-level `control.secrets`:
+top-level `control.secrets`. The capsules here and above use `murmur/driver-anthropic` 0.26.0, which
+needs murmur 0.16.0 or later, the first release after v0.15.0:
 
 ```yaml
 name: calendar-agent
@@ -161,7 +162,7 @@ version: 0.1.0
 
 artifacts:
   - name: murmur/driver-anthropic
-    version: "0.25.0"
+    version: "0.26.0"
     runtime: driver
     gateway:
       endpoint: https://api.anthropic.com

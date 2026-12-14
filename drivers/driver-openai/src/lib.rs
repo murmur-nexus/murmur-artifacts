@@ -84,83 +84,64 @@ struct Reasoning {
     /// The `reasoning.effort` values its page lists, without `none` (which `thinking: disabled`
     /// sends), in `murmur.yaml`'s order.
     effort: &'static [&'static str],
-    /// Whether it takes `thinking: enabled`: its page lists reasoning token support.
-    summary: bool,
-    /// Whether it takes `thinking: disabled`: its page lists effort `none`.
-    can_stop: bool,
+    /// The `thinking` values it takes, in `murmur.yaml`'s order: `enabled` when its page lists
+    /// reasoning token support, `disabled` when its page lists effort `none`.
+    thinking: &'static [Thinking],
     /// Whether its default effort is `none`, so it reasons only when an effort is set.
     default_none: bool,
 }
 
-impl Reasoning {
-    /// The `thinking` values `murmur.yaml` declares for the model.
-    fn thinking(self) -> &'static [Thinking] {
-        match (self.summary, self.can_stop) {
-            (true, true) => &[Thinking::Enabled, Thinking::Disabled],
-            (true, false) => &[Thinking::Enabled],
-            (false, true) => &[Thinking::Disabled],
-            (false, false) => &[],
-        }
-    }
-}
-
 const EFFORT_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const EFFORT_TO_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
+const BOTH: &[Thinking] = &[Thinking::Enabled, Thinking::Disabled];
+const ENABLED_ONLY: &[Thinking] = &[Thinking::Enabled];
 
 /// Reasons at every level up to `max` and cannot stop: `none` is a 400.
 const ALWAYS_TO_MAX: Reasoning = Reasoning {
     effort: EFFORT_TO_MAX,
-    summary: true,
-    can_stop: false,
+    thinking: ENABLED_ONLY,
     default_none: false,
 };
 /// Reasons at every level up to `max`, and stops at `none`.
 const STOPS_TO_MAX: Reasoning = Reasoning {
     effort: EFFORT_TO_MAX,
-    summary: true,
-    can_stop: true,
+    thinking: BOTH,
     default_none: false,
 };
 /// Reasons up to `xhigh` and stops at `none`; reasons by default.
 const STOPS_TO_XHIGH: Reasoning = Reasoning {
     effort: EFFORT_TO_XHIGH,
-    summary: true,
-    can_stop: true,
+    thinking: BOTH,
     default_none: false,
 };
 /// Reasons up to `xhigh` and stops at `none`, its default: it reasons only at a set effort.
 const OFF_BY_DEFAULT: Reasoning = Reasoning {
     effort: EFFORT_TO_XHIGH,
-    summary: true,
-    can_stop: true,
+    thinking: BOTH,
     default_none: true,
 };
 /// The pro models: `medium` to `xhigh`, no `none`.
 const PRO: Reasoning = Reasoning {
     effort: &["medium", "high", "xhigh"],
-    summary: true,
-    can_stop: false,
+    thinking: ENABLED_ONLY,
     default_none: false,
 };
 /// The open-weight models: `low` to `high`, no `none`.
 const OPEN_WEIGHT: Reasoning = Reasoning {
     effort: &["low", "medium", "high"],
-    summary: true,
-    can_stop: false,
+    thinking: ENABLED_ONLY,
     default_none: false,
 };
 /// Reasons, but its page lists no effort levels.
 const REASONS_NO_EFFORT: Reasoning = Reasoning {
     effort: &[],
-    summary: true,
-    can_stop: false,
+    thinking: ENABLED_ONLY,
     default_none: false,
 };
 /// Not a reasoning model: takes neither setting.
 const NO_REASONING: Reasoning = Reasoning {
     effort: &[],
-    summary: false,
-    can_stop: false,
+    thinking: &[],
     default_none: false,
 };
 
@@ -658,7 +639,7 @@ fn check_reasoning(
     thinking: Option<Thinking>,
 ) -> Result<(), String> {
     if let Some(thinking) = thinking {
-        check_thinking("driver-openai", model, thinking, reasoning.thinking())?;
+        check_thinking("driver-openai", model, thinking, reasoning.thinking)?;
     }
     if let Some(effort) = effort {
         check_effort("driver-openai", model, effort, reasoning.effort)?;
@@ -5138,14 +5119,19 @@ mod tests {
 
     #[test]
     fn enabled_with_an_effort_sends_both_in_one_reasoning_object() {
-        for model in ["gpt-5.4", "gpt-5.6-luna", "gpt-6-astra", "gpt-oss-20b"] {
-            let body =
-                settings_body(model, json!({"effort": "low", "thinking": "enabled"})).unwrap();
-            assert_eq!(
-                body["reasoning"],
-                json!({"effort": "low", "summary": "auto"}),
-                "{model}"
-            );
+        for (model, effort, thinking, _) in expected_reasoning() {
+            if !thinking.contains(&"enabled") {
+                continue;
+            }
+            for level in effort {
+                let body = settings_body(model, json!({"effort": level, "thinking": "enabled"}))
+                    .unwrap_or_else(|err| panic!("{model} {level}: {err}"));
+                assert_eq!(
+                    body["reasoning"],
+                    json!({"effort": level, "summary": "auto"}),
+                    "{model}"
+                );
+            }
         }
     }
 
@@ -5383,7 +5369,7 @@ mod tests {
                     row.id.to_string(),
                     row.reasoning.effort.iter().map(|e| e.to_string()).collect(),
                     row.reasoning
-                        .thinking()
+                        .thinking
                         .iter()
                         .map(|t| t.as_str().to_string())
                         .collect(),
