@@ -11,9 +11,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use wasmtime::component::{Component, Linker, ResourceTable};
@@ -102,7 +103,13 @@ static BUILD: Once = Once::new();
 /// Path to the compiled component, building it if absent. `cargo test --workspace` (CI)
 /// runs before the separate wasm build step, so the test cannot assume the artifact
 /// already exists.
+///
+/// `TOOL_GITHUB_COMPONENT` names a prebuilt component to run instead, unbuilt: the timing
+/// tests below compare an earlier release's component with this one that way.
 fn component_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("TOOL_GITHUB_COMPONENT") {
+        return PathBuf::from(path);
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -159,10 +166,22 @@ fn run_component_with_env(
     data: &str,
     extra_env: &[(&str, &str)],
 ) -> ToolResult {
+    run_component_hooked(dir, gateway, config, data, extra_env, Hooks::default()).0
+}
+
+/// [`run_component_with_env`], with how long the guest's `run` call took: compiling and
+/// instantiating the component is not counted.
+fn run_component_timed(
+    dir: &Path,
+    gateway: Option<&str>,
+    config: Option<&str>,
+    data: &str,
+    extra_env: &[(&str, &str)],
+) -> (ToolResult, Duration) {
     run_component_hooked(dir, gateway, config, data, extra_env, Hooks::default())
 }
 
-/// [`run_component_with_env`] with the host's `wasi:http` behaviour set by `hooks`.
+/// [`run_component_timed`] with the host's `wasi:http` behaviour set by `hooks`.
 fn run_component_hooked(
     dir: &Path,
     gateway: Option<&str>,
@@ -170,7 +189,7 @@ fn run_component_hooked(
     data: &str,
     extra_env: &[(&str, &str)],
     hooks: Hooks,
-) -> ToolResult {
+) -> (ToolResult, Duration) {
     let mut engine_config = Config::new();
     engine_config.wasm_component_model(true);
     let engine = Engine::new(&engine_config).expect("engine");
@@ -207,15 +226,17 @@ fn run_component_hooked(
         data: Some(data.to_string()),
         log_path: None,
     };
+    let started = Instant::now();
     let result = tool
         .murmur_tool_run()
         .call_run(&mut store, &input)
         .expect("call run");
+    let elapsed = started.elapsed();
     assert!(
         result.attachments.is_empty(),
         "this tool attaches no image, so ToolResult.attachments is empty"
     );
-    result
+    (result, elapsed)
 }
 
 /// [`run_component_in_dir`] on a spawned thread, failing once `deadline` passes: a guest that
@@ -1749,7 +1770,8 @@ fn the_wasm_component_reports_a_refused_log_host_either_way_the_host_refuses_it(
             Hooks {
                 deny: Some(deny(storage.port)),
             },
-        );
+        )
+        .0;
         assert!(
             matches!(result.status, Status::Error),
             "{}",
@@ -1773,4 +1795,325 @@ fn the_wasm_component_reports_a_refused_log_host_either_way_the_host_refuses_it(
         assert!(storage.requests().is_empty());
         assert_eq!(github.requests().len(), 1);
     }
+}
+
+// ── fetch over a slow network: several requests in flight ────────────────────────────────────
+
+/// A fake GitHub answering from a fixed table like [`RoutedGithub`], but serving every
+/// connection on its own thread and holding each response back by `latency`, the way a distant
+/// API does. It counts the requests it answered and the most connections it held open at once.
+struct SlowGithub {
+    endpoint: String,
+    requests: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+impl SlowGithub {
+    fn start(routes: std::collections::HashMap<String, String>, latency: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let routes = Arc::new(routes);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let open = Arc::new(AtomicUsize::new(0));
+        let (counted, peaked) = (Arc::clone(&requests), Arc::clone(&peak));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (routes, counted, peaked, open) = (
+                    Arc::clone(&routes),
+                    Arc::clone(&counted),
+                    Arc::clone(&peaked),
+                    Arc::clone(&open),
+                );
+                thread::spawn(move || {
+                    let now_open = open.fetch_add(1, Ordering::SeqCst) + 1;
+                    peaked.fetch_max(now_open, Ordering::SeqCst);
+                    if let Some(request) = read_request(&mut stream) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(latency);
+                        let path = request.request_line.split(' ').nth(1).unwrap_or_default();
+                        let (status_line, body) = match routes.get(path) {
+                            Some(body) => ("HTTP/1.1 200 OK", body.clone()),
+                            None => (
+                                "HTTP/1.1 404 Not Found",
+                                json!({"message": format!("unhandled path {path}")}).to_string(),
+                            ),
+                        };
+                        let response = format!(
+                            "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            endpoint,
+            requests,
+            peak,
+        }
+    }
+}
+
+/// Files the first commit of [`wide_source`] writes into each of its four directories.
+const WIDE_FILES_PER_DIR: usize = 5;
+
+/// A repository of `commits` commits on `main`: the first writes [`WIDE_FILES_PER_DIR`] files
+/// into each of four directories plus two at the root; each later one changes a file in two of
+/// the directories and one at the root, so it adds three blobs, three trees and itself. Returns
+/// the repository and its tip.
+fn wide_source(commits: usize) -> (tempfile::TempDir, String) {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    git(root, &["init", "-q"]);
+    let commit = |message: &str| {
+        git(root, &["add", "-A"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Wide",
+                "-c",
+                "user.email=wide@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    };
+    for dir in 0..4 {
+        std::fs::create_dir(root.join(format!("d{dir}"))).unwrap();
+        for file in 0..WIDE_FILES_PER_DIR {
+            std::fs::write(
+                root.join(format!("d{dir}/f{file}.txt")),
+                format!("d{dir} f{file}\n"),
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(root.join("r0.txt"), "r0\n").unwrap();
+    std::fs::write(root.join("r1.txt"), "r1\n").unwrap();
+    commit("c1");
+    for n in 2..=commits {
+        for path in [
+            format!("d{}/f0.txt", n % 4),
+            format!("d{}/f1.txt", (n + 1) % 4),
+            format!("r{}.txt", n % 2),
+        ] {
+            let mut text = std::fs::read_to_string(root.join(&path)).unwrap();
+            text.push_str(&format!("changed in c{n}\n"));
+            std::fs::write(root.join(&path), text).unwrap();
+        }
+        commit(&format!("c{n}"));
+    }
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    (repo, tip)
+}
+
+/// Every object reachable from `tip` in `target` reads back with the bytes `source` holds.
+/// Returns how many there are.
+fn assert_fetched_byte_for_byte(target: &Path, source: &Path, tip: &str) -> usize {
+    use tool_github::git::object::{parse_commit, parse_tree, ObjectKind};
+    use tool_github::git::store::ObjectStore;
+
+    let fetched = ObjectStore::open(target).unwrap();
+    let source = ObjectStore::open(source).unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![tip.to_string()];
+    while let Some(sha) = stack.pop() {
+        if !seen.insert(sha.clone()) {
+            continue;
+        }
+        let object = fetched
+            .read(&sha)
+            .unwrap_or_else(|e| panic!("{sha} was not written: {e:?}"));
+        assert_eq!(object.content, source.read(&sha).unwrap().content, "{sha}");
+        match object.kind {
+            ObjectKind::Commit => {
+                let commit = parse_commit(&object.content).unwrap();
+                stack.push(commit.tree);
+                stack.extend(commit.parents);
+            }
+            ObjectKind::Tree => stack.extend(
+                parse_tree(&object.content)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.sha),
+            ),
+            _ => {}
+        }
+    }
+    seen.len()
+}
+
+/// One fetch of `commits` commits of [`wide_source`] into an empty repository through `fake`
+/// answering after `latency`: the fetch's result, how long the guest's call took, how many
+/// objects it rebuilt, and the fake's request count and peak concurrency.
+struct SlowFetch {
+    result: ToolResult,
+    elapsed: Duration,
+    objects: usize,
+    requests: usize,
+    peak: usize,
+}
+
+fn fetch_through_a_slow_fake(commits: usize, latency: Duration) -> SlowFetch {
+    let (source, tip) = wide_source(commits);
+    let source_git = source.path().join(".git");
+    let fake = SlowGithub::start(read_routes(&source_git, &tip), latency);
+    let target = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(target.path().join("objects")).unwrap();
+
+    let (result, elapsed) = run_component_timed(
+        target.path(),
+        Some(&fake.endpoint),
+        Some(CONFIG),
+        r#"{"op":"fetch","branch":"main"}"#,
+        &[],
+    );
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?} {:?}",
+        result.summary,
+        result.data
+    );
+    let objects = assert_fetched_byte_for_byte(target.path(), &source_git, &tip);
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    assert_eq!(data["objects_written"], json!(objects), "{data}");
+    SlowFetch {
+        result,
+        elapsed,
+        objects,
+        requests: fake.requests.load(Ordering::SeqCst),
+        peak: fake.peak.load(Ordering::SeqCst),
+    }
+}
+
+/// Fetching through a GitHub that answers each request after 300 ms sends several requests at
+/// once: one at a time, 35 objects would take over ten seconds.
+#[test]
+fn the_wasm_component_fetches_several_objects_at_once() {
+    const LATENCY: Duration = Duration::from_millis(300);
+    let run = fetch_through_a_slow_fake(2, LATENCY);
+    assert!(
+        run.objects >= 30,
+        "the fixture needs 30 objects: {}",
+        run.objects
+    );
+    assert!(
+        run.peak > 1,
+        "requests went one at a time: peak {} over {} requests",
+        run.peak,
+        run.requests
+    );
+    let one_at_a_time = LATENCY * run.objects as u32;
+    assert!(
+        run.elapsed < one_at_a_time / 3,
+        "{} objects took {:?}; one request at a time would take {one_at_a_time:?}",
+        run.objects,
+        run.elapsed
+    );
+    eprintln!(
+        "fetched {} objects in {:?} over {} requests, at most {} at once",
+        run.objects, run.elapsed, run.requests, run.peak
+    );
+    let _ = run.result;
+}
+
+/// Where a fetch's time goes, printed rather than asserted: about 150 objects through the slow
+/// fake at `TOOL_GITHUB_FAKE_LATENCY_MS` (default 300) and at no latency at all, so the
+/// difference is the time spent waiting on GitHub. Set `TOOL_GITHUB_COMPONENT` to time another
+/// build of the component.
+#[test]
+#[ignore = "a measurement: run by name and read its output"]
+fn measure_a_fetch_through_a_slow_fake() {
+    let latency_ms: u64 = std::env::var("TOOL_GITHUB_FAKE_LATENCY_MS")
+        .ok()
+        .map_or(300, |value| value.parse().unwrap());
+    for latency in [Duration::ZERO, Duration::from_millis(latency_ms)] {
+        let run = fetch_through_a_slow_fake(19, latency);
+        eprintln!(
+            "MEASURE latency={latency:?} objects={} requests={} peak_in_flight={} elapsed={:.2}s",
+            run.objects,
+            run.requests,
+            run.peak,
+            run.elapsed.as_secs_f64()
+        );
+    }
+}
+
+// ── fetch from GitHub itself ──────────────────────────────────────────────────────────────────
+
+/// `git <args>` in `dir` with stdout and stderr, whether it succeeded or not.
+fn git_output(dir: &Path, args: &[&str]) -> (bool, String) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .expect("spawning git");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// Fetches `main` of `TOOL_GITHUB_LIVE_REPO` (default `murmur-nexus/murmur`) from GitHub into
+/// the clone at `TOOL_GITHUB_LIVE_CLONE`, its token read from `TOOL_GITHUB_LIVE_TOKEN` and sent
+/// on the direct route. The clone's `HEAD` is the commit it is behind at; afterwards the fetch
+/// must have written exactly what `git rev-list --objects HEAD..origin/main` names there, the
+/// clone must pass `git fsck --connectivity-only`, and the call must take under 20 seconds.
+#[test]
+#[ignore = "needs a GitHub token and network: run by name"]
+fn a_live_fetch_from_github_writes_what_the_clone_lacks_quickly() {
+    let token = std::env::var("TOOL_GITHUB_LIVE_TOKEN")
+        .expect("TOOL_GITHUB_LIVE_TOKEN must hold a token that can read the repository");
+    let clone = PathBuf::from(
+        std::env::var("TOOL_GITHUB_LIVE_CLONE")
+            .expect("TOOL_GITHUB_LIVE_CLONE must name the clone to fetch into"),
+    );
+    let repo =
+        std::env::var("TOOL_GITHUB_LIVE_REPO").unwrap_or_else(|_| "murmur-nexus/murmur".into());
+    let owner = repo.split('/').next().unwrap();
+    let config = json!({"config_version": 1, "repo": repo, "owners": {owner: "LIVE_GITHUB_TOKEN"}})
+        .to_string();
+    let head = git(&clone, &["rev-parse", "HEAD"]);
+
+    let (result, elapsed) = run_component_timed(
+        &clone,
+        Some("http://127.0.0.1:9"),
+        Some(&config),
+        r#"{"op":"fetch","branch":"main"}"#,
+        &[("LIVE_GITHUB_TOKEN", &token)],
+    );
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    eprintln!("LIVE elapsed={:.2}s data={data}", elapsed.as_secs_f64());
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?} {data}",
+        result.summary
+    );
+    let range = format!("{head}..refs/remotes/origin/main");
+    let listed = git(&clone, &["rev-list", "--objects", &range])
+        .lines()
+        .count();
+    let (fsck_ok, fsck) = git_output(&clone, &["fsck", "--connectivity-only"]);
+    eprintln!(
+        "LIVE head={head} tip={} rev-list --objects {range}: {listed}; fsck --connectivity-only \
+         exit ok={fsck_ok} output={fsck:?}",
+        data["head_sha"]
+    );
+    assert_eq!(data["objects_written"], json!(listed), "{data}");
+    assert!(
+        fsck_ok && !fsck.contains("missing") && !fsck.contains("broken link"),
+        "{fsck}"
+    );
+    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
 }

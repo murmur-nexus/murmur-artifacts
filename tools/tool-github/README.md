@@ -189,8 +189,9 @@ murmur brokers the requests but **does not meter** them. Every launch warns `W-S
 requests count toward neither `inference.max_session_tokens` nor
 `spend.machine_tokens_per_day`. GitHub's own API rate limit applies, and a refusal under it is
 `rate_limited`. One push sends one request per uploaded object, plus one lookup per commit on the
-walk back to history GitHub already has. One fetch sends one GraphQL request per 100 commits, and
-one request per tree and blob the local repository lacks.
+walk back to history GitHub already has. One fetch sends one GraphQL request per 100 commits its
+walk needs, usually one, and one request per tree and blob the local repository lacks, up to 16
+at a time.
 
 ## Pinning the repo
 
@@ -304,11 +305,23 @@ Every refusal in this section happens before the first upload.
 ## Fetch
 
 `fetch` is `git fetch` for one branch, the repo's default branch when `branch` is omitted. It
-writes every commit, tree and blob the local repository lacks as loose objects, verifying that
-each hashes to the SHA GitHub named. A mismatch is `response_invalid`. It then points
+writes the commits the branch gained since the local history, and the trees and blobs under them
+that the local repository lacks, as loose objects. Each object is verified to hash to the SHA
+GitHub named. A mismatch is `response_invalid`, and nothing is written. It then points
 `refs/remotes/<remote>/<branch>` (`remote` defaults to `origin`) at the branch tip, only after
 every object is written. It never touches a local branch, the index or the work tree: merge or
 reset onto the remote-tracking ref afterwards as usual.
+
+The walk back from the tip follows every parent of a merge commit and stops at:
+
+- any commit the local repository holds
+- a shallow clone's boundary: the parents of the commits `.git/shallow` lists
+- any commit that, in the history GitHub returned, is an ancestor of either
+
+So a `git clone --depth 1` a few commits behind fetches only those commits, never the history
+below its boundary. A fetched commit whose parent is cut off that way, such as a merged side
+branch that forked below the boundary, is added to `.git/shallow` before the ref moves, so
+`git fsck` stays clean. A fetch that cuts no parent leaves `.git/shallow` as it was.
 
 A blob over about 6 MB exceeds the 8 MiB response size the tool reads. A branch more than 10,000
 commits ahead of the local repository is refused with `operation_not_allowed`.
@@ -779,7 +792,7 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `credential_missing` | The call's repo owner has no token: `owners` maps it to a variable that is unset, empty or blank in the tool's environment, or `owners` is set, does not list it, and the entry has no `gateway:`. The message names the owner, and the variable when there is one. Nothing is sent |
 | `repo_not_allowed` | The call's `repo` is not pinned, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it |
 | `repo_unreadable` | The local repository has no objects directory, uses alternates, has an unpaired pack, a pack set over 256 MiB, or lacks or cannot decode an object the operation needs |
-| `repo_unwritable` | `fetch` could not write an object or update the remote-tracking ref |
+| `repo_unwritable` | `fetch` could not write an object or `.git/shallow`, or update the remote-tracking ref |
 | `operation_not_allowed` | A `config:` gate refuses the call: merging, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, or a fetch over 10,000 commits |
 | `conflict` | A non-fast-forward push without `force`, GitHub refused the ref update, or a `commit_identity` merge found GitHub's test merge out of date or the base moved |
 | `not_mergeable` | GitHub answered the merge with HTTP 405, or a `commit_identity` merge found the PR not open or not (yet) mergeable |
@@ -827,7 +840,7 @@ Not changed:
 
 | Item | Location |
 |---|---|
-| Transport | `wasm_tool` in `src/lib.rs`: blocking requests over `wasi:http` to the gateway or `api_url`, `job_log`'s one download, and the crate's only environment reads |
+| Transport | `wasm_tool` in `src/lib.rs`: requests over `wasi:http` to the gateway or `api_url`, one at a time or a batch with up to 16 in flight, `job_log`'s one download, and the crate's only environment reads |
 | Direct-route header | `authorization_header` in `src/lib.rs`, the only function that puts a token in a header |
 | Everything else | Host-testable modules that take their inputs as parameters: `config`, `input`, `ops`, `github`, `footer`, `trailer`, `log` (the job-log tail buffer, terminal-code stripping and cut), and the object store and push planner under `git/` |
 
@@ -839,9 +852,10 @@ Not changed:
 | `tests/ci_runs.rs` | `run_list`, `run_jobs`, `job_log` and `run_rerun_failed` against a fake that records every request and download: the redirect rules, the cut, `log_host_not_allowed`, and the `allow_rerun` gate |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
+| `tests/fetch_shallow.rs` | fetch into a `git clone --depth` a few commits behind takes exactly what `git rev-list --objects` names, merges and side branches forking below the boundary included, and leaves `git fsck --connectivity-only` clean. Builds its repositories with the system `git` at test time |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
-| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, and per-owner routing with the request record |
+| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, per-owner routing with the request record, and a fetch with several requests in flight through a slow fake. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |
 | `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace; a granted log host serves `job_log` without the token, and an ungranted one is `log_host_not_allowed` with no connection made |
 
 ```bash

@@ -12,7 +12,7 @@
 //! reaches only the direct request's header and [`redact_response`], which replaces it with
 //! [`REDACTED`] anywhere in the result.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -24,10 +24,10 @@ use crate::config::{
     self, is_loopback_host, is_valid_host, parse_port, repo_owner, split_host_port, CommitIdentity,
     Config, MergeMethod,
 };
-use crate::git::object::ObjectKind;
+use crate::git::object::{parse_commit, ObjectKind};
 use crate::git::pack::OpenError as PackOpenError;
-use crate::git::rebuild;
-use crate::git::store::{ObjectStore, ReadError};
+use crate::git::rebuild::{self, RemoteCommit};
+use crate::git::store::ObjectStore;
 use crate::git::walk::{self, PlanError};
 use crate::git::write;
 use crate::github;
@@ -155,6 +155,39 @@ pub trait Transport {
             "this transport does not follow log redirects".into(),
         ))
     }
+
+    /// Send every request of `requests` by `route` and return one result per request, in the
+    /// same order. An implementation may keep several in flight at once; the default sends them
+    /// one at a time with [`Transport::request_via`], so a transport that only implements that
+    /// keeps working unchanged.
+    fn request_many(
+        &mut self,
+        route: &Route<'_>,
+        requests: &[HttpRequest],
+    ) -> Vec<Result<HttpReply, String>> {
+        requests
+            .iter()
+            .map(|request| {
+                self.request_via(
+                    route,
+                    &request.method,
+                    &request.path,
+                    &request.headers,
+                    request.body.as_ref(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// One request of a [`Transport::request_many`] batch: what [`Transport::request_via`] takes,
+/// owned. `headers` is complete, as there, so on [`Route::Direct`] it holds the token: the type
+/// deliberately implements no `Debug`.
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Value>,
 }
 
 /// What a [`Transport::download`] read: the status, the `Location` header (set on a redirect),
@@ -451,6 +484,16 @@ struct Reply {
     sent: Sent,
 }
 
+/// The headers one request of `link` carries: [`standard_headers`], and on the direct route the
+/// token header.
+fn request_headers(link: &Link<'_>, body_len: Option<usize>) -> Vec<(String, String)> {
+    let mut headers = standard_headers(body_len);
+    if let Route::Direct { secret, .. } = link.route {
+        headers.push(crate::authorization_header(secret));
+    }
+    headers
+}
+
 /// Send one request and return its reply, or a ready-made failure [`Response`].
 fn send(
     link: &mut Link<'_>,
@@ -459,6 +502,12 @@ fn send(
     body: Option<&Value>,
 ) -> Result<Reply, Response> {
     let (reply, sent) = send_raw(link, method, path, body)?;
+    accept(link, reply, sent)
+}
+
+/// `reply` as [`send`] returns it: a redirect is refused, and anything else goes through
+/// [`parse_reply`].
+fn accept(link: &Link<'_>, reply: HttpReply, sent: Sent) -> Result<Reply, Response> {
     if (300..400).contains(&reply.status) {
         let location = reply
             .location
@@ -485,20 +534,78 @@ fn send_raw(
     body: Option<&Value>,
 ) -> Result<(HttpReply, Sent), Response> {
     let body_text = body.map(|value| value.to_string());
-    let mut headers = standard_headers(body_text.as_ref().map(String::len));
-    if let Route::Direct { secret, .. } = link.route {
-        headers.push(crate::authorization_header(secret));
-    }
+    let headers = request_headers(link, body_text.as_ref().map(String::len));
     let reply = link
         .transport
-        .request_via(&link.route, method, path, &headers, body)
-        .map_err(|e| {
-            failure(
-                kind::TRANSPORT_ERROR,
-                transport_error_message(&link.route, &e),
-                Map::new(),
-            )
-        })?;
+        .request_via(&link.route, method, path, &headers, body);
+    record(link, method, path, body_text, reply)
+}
+
+/// One request of a [`send_all`] batch.
+struct Ask {
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+}
+
+impl Ask {
+    fn get(path: String) -> Self {
+        Self {
+            method: "GET",
+            path,
+            body: None,
+        }
+    }
+}
+
+/// [`send`] for every request of `asks` at once, through [`Transport::request_many`]: one result
+/// per ask, in the same order, each handled exactly as [`send`] handles its one reply. A caller
+/// that stops at the first failure in this order reports the failure of the earliest request,
+/// whichever reply arrived first.
+fn send_all(link: &mut Link<'_>, asks: Vec<Ask>) -> Vec<Result<Reply, Response>> {
+    let bodies: Vec<Option<String>> = asks
+        .iter()
+        .map(|ask| ask.body.as_ref().map(Value::to_string))
+        .collect();
+    let requests: Vec<HttpRequest> = asks
+        .into_iter()
+        .zip(&bodies)
+        .map(|(ask, text)| HttpRequest {
+            method: ask.method.to_string(),
+            headers: request_headers(link, text.as_ref().map(String::len)),
+            path: ask.path,
+            body: ask.body,
+        })
+        .collect();
+    let replies = link.transport.request_many(&link.route, &requests);
+    debug_assert_eq!(replies.len(), requests.len());
+    requests
+        .iter()
+        .zip(bodies)
+        .zip(replies)
+        .map(|((request, text), reply)| {
+            let (reply, sent) = record(link, &request.method, &request.path, text, reply)?;
+            accept(link, reply, sent)
+        })
+        .collect()
+}
+
+/// `reply` — the transport's answer to `method path` with `body_text` — paired with the record
+/// of what was sent, or the `transport_error` failure when there was no answer.
+fn record(
+    link: &Link<'_>,
+    method: &str,
+    path: &str,
+    body_text: Option<String>,
+    reply: Result<HttpReply, String>,
+) -> Result<(HttpReply, Sent), Response> {
+    let reply = reply.map_err(|e| {
+        failure(
+            kind::TRANSPORT_ERROR,
+            transport_error_message(&link.route, &e),
+            Map::new(),
+        )
+    })?;
     let sent = Sent {
         method: method.to_string(),
         path: path.to_string(),
@@ -1084,44 +1191,210 @@ fn resolve_git_dir(repo_path: &Path) -> PathBuf {
 /// call spends, far above what a branch gains between two fetches.
 const MAX_FETCH_COMMITS: usize = 10_000;
 
-/// Objects a fetch has rebuilt and verified, in the order they are written: every tree and blob
-/// before the commits, and the remote-tracking ref only after all of them.
+/// Objects a fetch has rebuilt and verified, written only once all of them are: every tree and
+/// blob before the commits, the `shallow` lines after both, and the remote-tracking ref last.
 struct Fetched<'a> {
     repo: &'a str,
+    git_dir: &'a Path,
     store: ObjectStore<'a>,
+    /// Trees and blobs already requested or found held, so each is considered once.
     seen: HashSet<String>,
+    /// Trees and blobs in the order they were requested: one level of the trees under the
+    /// fetched commits after another, top level first.
     contents: Vec<(ObjectKind, String, Vec<u8>)>,
+    /// Fetched commits, the branch tip first.
     commits: Vec<(String, Vec<u8>)>,
+    /// Fetched commits with a parent the repository neither holds nor fetches: a shallow
+    /// clone's new edge, added to its `shallow` file.
+    grafts: Vec<String>,
 }
 
-impl Fetched<'_> {
-    /// Whether the local repository already holds `sha`. A held commit is taken to have its
-    /// whole history, as git itself assumes.
-    fn is_local(&self, sha: &str) -> Result<bool, Response> {
-        match self.store.read(sha) {
-            Ok(_) => Ok(true),
-            Err(ReadError::NotFound(_)) => Ok(false),
-            Err(ReadError::Corrupt(sha)) => Err(failure(
+/// The commit graph one fetch has learned from GitHub, and where the local repository's history
+/// stops: what decides which commits a fetch takes.
+///
+/// A commit is taken when it is reachable from the branch tip through commits the repository
+/// lacks, stopping at any commit it holds and at its shallow boundary, and is not an ancestor —
+/// in the graph GitHub has returned so far — of a held commit or of a boundary commit. That last
+/// rule is how git itself keeps the history below a shallow clone's edge out of a fetch: such a
+/// commit is not held, yet the clone's history contains it.
+struct CommitWalk {
+    /// Every commit of every GraphQL history batch this fetch received, by sha.
+    known: HashMap<String, RemoteCommit>,
+    /// The known commits the repository holds: where exclusion starts, with `boundary`.
+    known_held: Vec<String>,
+    /// The parents of each commit `shallow` lists: commits a shallow clone's history reaches but
+    /// does not hold. Empty for a full clone.
+    boundary: HashSet<String>,
+    /// Shas a GraphQL history query was sent for.
+    asked: HashSet<String>,
+}
+
+/// What [`CommitWalk::select`] found from the tip.
+struct Selection {
+    /// The commits to fetch, the tip first, each before its parents along the walk.
+    commits: Vec<String>,
+    /// Shas the walk reached but no batch has described yet, so it cannot tell whether to take
+    /// them or what their parents are.
+    unknown: Vec<String>,
+    /// Whether a taken commit has no parents at all: the walk reached the start of the history.
+    reaches_a_root: bool,
+}
+
+impl CommitWalk {
+    /// An empty graph for the repository `store` holds, its shallow boundary read from
+    /// `<git_dir>/shallow`: each listed commit is read from the store for its parents, and one
+    /// the store cannot read is `repo_unreadable`.
+    fn open(git_dir: &Path, store: &ObjectStore<'_>) -> Result<Self, Response> {
+        let shallow = write::read_shallow(git_dir).map_err(|e| {
+            failure(
                 kind::REPO_UNREADABLE,
-                format!("object {sha} could not be read as a well-formed git object"),
+                format!("could not read {}: {e}", git_dir.join("shallow").display()),
                 Map::new(),
-            )),
+            )
+        })?;
+        let mut boundary = HashSet::new();
+        for sha in &shallow {
+            let unreadable = || {
+                failure(
+                    kind::REPO_UNREADABLE,
+                    format!(
+                        "shallow commit {sha} listed in {} could not be read as a commit",
+                        git_dir.join("shallow").display()
+                    ),
+                    Map::new(),
+                )
+            };
+            let raw = store.read(sha).map_err(|_| unreadable())?;
+            if raw.kind != ObjectKind::Commit {
+                return Err(unreadable());
+            }
+            let commit = parse_commit(&raw.content).map_err(|_| unreadable())?;
+            boundary.extend(commit.parents);
+        }
+        Ok(Self {
+            known: HashMap::new(),
+            known_held: Vec::new(),
+            boundary,
+            asked: HashSet::new(),
+        })
+    }
+
+    /// Add one history batch's commits to the graph.
+    fn learn(&mut self, batch: Vec<RemoteCommit>, store: &ObjectStore<'_>) {
+        for commit in batch {
+            if self.known.contains_key(&commit.sha) {
+                continue;
+            }
+            if store.contains(&commit.sha) {
+                self.known_held.push(commit.sha.clone());
+            }
+            self.known.insert(commit.sha.clone(), commit);
         }
     }
 
-    /// Every commit reachable from `tip` that the local repository lacks, rebuilt from GitHub's
-    /// GraphQL history 100 commits at a time.
+    /// The known commits that are held or on the boundary, and every known ancestor of them.
+    fn excluded(&self) -> HashSet<&str> {
+        let mut excluded = HashSet::new();
+        let mut stack: Vec<&str> = self
+            .known_held
+            .iter()
+            .chain(&self.boundary)
+            .map(String::as_str)
+            .collect();
+        while let Some(sha) = stack.pop() {
+            if !excluded.insert(sha) {
+                continue;
+            }
+            if let Some(commit) = self.known.get(sha) {
+                stack.extend(commit.parents.iter().map(String::as_str));
+            }
+        }
+        excluded
+    }
+
+    /// Walk the known graph from `tip` and pick what to fetch, as the type's doc describes.
+    fn select(&self, tip: &str, store: &ObjectStore<'_>) -> Selection {
+        let excluded = self.excluded();
+        let mut selection = Selection {
+            commits: Vec::new(),
+            unknown: Vec::new(),
+            reaches_a_root: false,
+        };
+        let mut visited = HashSet::new();
+        let mut stack = vec![tip];
+        while let Some(sha) = stack.pop() {
+            if !visited.insert(sha) || excluded.contains(sha) || store.contains(sha) {
+                continue;
+            }
+            let Some(commit) = self.known.get(sha) else {
+                selection.unknown.push(sha.to_string());
+                continue;
+            };
+            selection.commits.push(sha.to_string());
+            selection.reaches_a_root |= commit.parents.is_empty();
+            // Reversed so the first parent is walked first.
+            stack.extend(commit.parents.iter().rev().map(String::as_str));
+        }
+        selection
+    }
+
+    /// The next sha to ask GitHub's history for, or `None` when `selection` is final.
+    ///
+    /// The tip comes first. After it, a sha the walk reached but no batch described comes
+    /// next — unless the repository is shallow and a boundary commit's history has not been
+    /// asked for yet, which goes first: once known, the commits below the boundary are excluded
+    /// rather than walked into. The same holds when the walk would take a root commit from a
+    /// shallow clone, which the tip's batch alone makes it do when the boundary lies outside
+    /// that batch.
+    fn next_query(&self, selection: &Selection) -> Option<String> {
+        if selection.unknown.is_empty() && !selection.reaches_a_root {
+            return None;
+        }
+        if self.known.is_empty() {
+            return selection.unknown.first().cloned();
+        }
+        let mut boundary: Vec<&String> = self
+            .boundary
+            .iter()
+            .filter(|sha| !self.known.contains_key(*sha) && !self.asked.contains(*sha))
+            .collect();
+        boundary.sort();
+        boundary
+            .first()
+            .map(|sha| sha.to_string())
+            .or_else(|| selection.unknown.first().cloned())
+    }
+}
+
+impl Fetched<'_> {
+    /// Every commit [`CommitWalk`] takes from `tip`, rebuilt from GitHub's GraphQL history (one
+    /// request per sha the walk needs and no batch has described) and kept in `commits`; the
+    /// root tree of each, for [`Fetched::contents_of`].
     fn commits_from(
         &mut self,
         tip: &str,
         transport: &mut Link<'_>,
     ) -> Result<Vec<String>, Response> {
-        let mut trees = Vec::new();
-        let mut frontier = vec![tip.to_string()];
-        while let Some(sha) = frontier.pop() {
-            if self.seen.contains(&sha) || self.is_local(&sha)? {
-                continue;
+        if self.store.contains(tip) {
+            return Ok(Vec::new());
+        }
+        let mut walk = CommitWalk::open(self.git_dir, &self.store)?;
+        let selection = loop {
+            let selection = walk.select(tip, &self.store);
+            if selection.commits.len() > MAX_FETCH_COMMITS {
+                return Err(failure(
+                    kind::OPERATION_NOT_ALLOWED,
+                    format!(
+                        "the branch is more than {MAX_FETCH_COMMITS} commits ahead of this \
+                         repository; clone it outside the capsule instead"
+                    ),
+                    Map::new(),
+                ));
             }
+            let Some(sha) = walk.next_query(&selection) else {
+                break selection;
+            };
+            walk.asked.insert(sha.clone());
             let body = github::commit_history_body(self.repo, &sha);
             let reply = send(transport, "POST", github::GRAPHQL_PATH, Some(&body))?;
             let (status, response) = (reply.status, &reply.body);
@@ -1141,73 +1414,80 @@ impl Fetched<'_> {
                     "GitHub's history for {sha} does not include it"
                 )));
             }
-            for commit in history {
-                if self.seen.contains(&commit.sha) || self.is_local(&commit.sha)? {
-                    continue;
-                }
-                let content = rebuild::rebuild_commit(&commit).map_err(response_invalid)?;
-                self.seen.insert(commit.sha.clone());
-                frontier.extend(commit.parents.iter().cloned());
-                trees.push(commit.tree.clone());
-                self.commits.push((commit.sha, content));
-                if self.commits.len() > MAX_FETCH_COMMITS {
-                    return Err(failure(
-                        kind::OPERATION_NOT_ALLOWED,
-                        format!(
-                            "the branch is more than {MAX_FETCH_COMMITS} commits ahead of this \
-                             repository; clone it outside the capsule instead"
-                        ),
-                        Map::new(),
-                    ));
-                }
+            walk.learn(history, &self.store);
+        };
+
+        let taken: HashSet<&str> = selection.commits.iter().map(String::as_str).collect();
+        let mut trees = Vec::new();
+        for sha in &selection.commits {
+            let commit = &walk.known[sha];
+            let content = rebuild::rebuild_commit(commit).map_err(response_invalid)?;
+            if commit
+                .parents
+                .iter()
+                .any(|parent| !taken.contains(parent.as_str()) && !self.store.contains(parent))
+            {
+                self.grafts.push(sha.clone());
             }
+            trees.push(commit.tree.clone());
+            self.commits.push((sha.clone(), content));
         }
         Ok(trees)
     }
 
-    /// `sha` and everything under it that the local repository lacks. Gitlinks name commits in
-    /// another repository and are not followed.
-    fn tree(&mut self, sha: &str, transport: &mut Link<'_>) -> Result<(), Response> {
-        if !self.seen.insert(sha.to_string()) || self.is_local(sha)? {
-            return Ok(());
-        }
-        let path = github::get_tree_path(self.repo, sha);
-        let reply = send(transport, "GET", &path, None)?;
-        let (status, response) = (reply.status, &reply.body);
-        if status != 200 {
-            return Err(refusal(&reply));
-        }
-        let entries = github::parse_tree_response(response).map_err(response_invalid)?;
-        let content = rebuild::encode_tree(&entries).map_err(response_invalid)?;
-        let content =
-            rebuild::verified(ObjectKind::Tree, sha, content).map_err(response_invalid)?;
-        for entry in &entries {
-            if entry.is_tree() {
-                self.tree(&entry.sha, transport)?;
-            } else if !entry.is_gitlink() {
-                self.blob(&entry.sha, transport)?;
+    /// Every tree and blob under `trees` that the local repository lacks, breadth first: each
+    /// level's missing trees and blobs are requested together through [`send_all`], then the
+    /// next level's. Gitlinks name commits in another repository and are not followed.
+    fn contents_of(
+        &mut self,
+        trees: Vec<String>,
+        transport: &mut Link<'_>,
+    ) -> Result<(), Response> {
+        let mut level: Vec<(ObjectKind, String)> = trees
+            .into_iter()
+            .map(|sha| (ObjectKind::Tree, sha))
+            .collect();
+        while !level.is_empty() {
+            let wanted: Vec<(ObjectKind, String)> = level
+                .into_iter()
+                .filter(|(_, sha)| self.seen.insert(sha.clone()) && !self.store.contains(sha))
+                .collect();
+            let asks = wanted
+                .iter()
+                .map(|(object_kind, sha)| {
+                    Ask::get(match object_kind {
+                        ObjectKind::Tree => github::get_tree_path(self.repo, sha),
+                        _ => github::get_blob_path(self.repo, sha),
+                    })
+                })
+                .collect();
+            let replies = send_all(transport, asks);
+            let mut next = Vec::new();
+            for ((object_kind, sha), reply) in wanted.into_iter().zip(replies) {
+                let reply = reply?;
+                if reply.status != 200 {
+                    return Err(refusal(&reply));
+                }
+                let content = if object_kind == ObjectKind::Tree {
+                    let entries =
+                        github::parse_tree_response(&reply.body).map_err(response_invalid)?;
+                    for entry in &entries {
+                        if entry.is_tree() {
+                            next.push((ObjectKind::Tree, entry.sha.clone()));
+                        } else if !entry.is_gitlink() {
+                            next.push((ObjectKind::Blob, entry.sha.clone()));
+                        }
+                    }
+                    rebuild::encode_tree(&entries).map_err(response_invalid)?
+                } else {
+                    github::parse_blob_response(&reply.body).map_err(response_invalid)?
+                };
+                let content =
+                    rebuild::verified(object_kind, &sha, content).map_err(response_invalid)?;
+                self.contents.push((object_kind, sha, content));
             }
+            level = next;
         }
-        self.contents
-            .push((ObjectKind::Tree, sha.to_string(), content));
-        Ok(())
-    }
-
-    fn blob(&mut self, sha: &str, transport: &mut Link<'_>) -> Result<(), Response> {
-        if !self.seen.insert(sha.to_string()) || self.is_local(sha)? {
-            return Ok(());
-        }
-        let path = github::get_blob_path(self.repo, sha);
-        let reply = send(transport, "GET", &path, None)?;
-        let (status, response) = (reply.status, &reply.body);
-        if status != 200 {
-            return Err(refusal(&reply));
-        }
-        let content = github::parse_blob_response(response).map_err(response_invalid)?;
-        let content =
-            rebuild::verified(ObjectKind::Blob, sha, content).map_err(response_invalid)?;
-        self.contents
-            .push((ObjectKind::Blob, sha.to_string(), content));
         Ok(())
     }
 }
@@ -1258,24 +1538,30 @@ fn fetch(
 
     let mut fetched = Fetched {
         repo,
+        git_dir: &git_dir,
         store,
         seen: HashSet::new(),
         contents: Vec::new(),
         commits: Vec::new(),
+        grafts: Vec::new(),
     };
-    for tree in fetched.commits_from(&tip, transport)? {
-        fetched.tree(&tree, transport)?;
-    }
+    let trees = fetched.commits_from(&tip, transport)?;
+    fetched.contents_of(trees, transport)?;
 
+    // Everything is verified. The deepest trees and blobs are written first and the oldest
+    // commits before newer ones, so an interrupted write never leaves an object whose
+    // dependencies are missing.
     let objects = fetched.contents.len() + fetched.commits.len();
     let written = fetched
         .contents
         .iter()
+        .rev()
         .map(|(kind, sha, content)| (*kind, sha, content))
         .chain(
             fetched
                 .commits
                 .iter()
+                .rev()
                 .map(|(sha, content)| (ObjectKind::Commit, sha, content)),
         );
     for (object_kind, sha, content) in written {
@@ -1291,6 +1577,17 @@ fn fetch(
             )
         })?;
     }
+
+    write::add_shallow(&git_dir, &fetched.grafts).map_err(|e| {
+        failure(
+            kind::REPO_UNWRITABLE,
+            format!(
+                "could not record the fetched history's shallow edge in {}: {e}",
+                git_dir.join("shallow").display()
+            ),
+            Map::new(),
+        )
+    })?;
 
     let remote_ref = format!("refs/remotes/{}/{branch}", input.remote);
     let previous = write::read_ref(&git_dir, &remote_ref);
