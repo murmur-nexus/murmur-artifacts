@@ -56,8 +56,9 @@ description: |
   writes the commits the branch gained and their new trees and blobs as loose objects, then
   points refs/remotes/<remote>/<branch> (remote defaults to origin) at its tip. The walk back
   from the tip follows every parent of a merge and stops at any commit the repository holds
-  and at a shallow clone's boundary; a fetched commit whose parent lies below that boundary
-  is added to .git/shallow. It never touches a local branch, the index or the working tree.
+  and at a shallow clone's boundary; a fetched commit whose parents all lie below that
+  boundary is added to .git/shallow, and a merge with one parent below it fetches that parent
+  too. It never touches a local branch, the index or the working tree.
   Each object is rebuilt from GitHub's API and written only if it hashes to the sha GitHub
   named (response_invalid otherwise); the ref moves only after every object is written. A
   blob over about 6 MB exceeds the response size this tool reads.

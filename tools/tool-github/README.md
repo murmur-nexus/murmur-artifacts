@@ -190,8 +190,9 @@ requests count toward neither `inference.max_session_tokens` nor
 `spend.machine_tokens_per_day`. GitHub's own API rate limit applies, and a refusal under it is
 `rate_limited`. One push sends one request per uploaded object, plus one lookup per commit on the
 walk back to history GitHub already has. One fetch sends one GraphQL request per 100 commits its
-walk needs, usually one, and one request per tree and blob the local repository lacks, up to 16
-at a time.
+walk needs, usually one, plus one per 100 commits of a shallow clone's history below its boundary
+that has to be read past an older side branch, and one request per tree and blob the local
+repository lacks, up to 16 at a time.
 
 ## Pinning the repo
 
@@ -319,9 +320,17 @@ The walk back from the tip follows every parent of a merge commit and stops at:
 - any commit that, in the history GitHub returned, is an ancestor of either
 
 So a `git clone --depth 1` a few commits behind fetches only those commits, never the history
-below its boundary. A fetched commit whose parent is cut off that way, such as a merged side
-branch that forked below the boundary, is added to `.git/shallow` before the ref moves, so
-`git fsck` stays clean. A fetch that cuts no parent leaves `.git/shallow` as it was.
+below its boundary. When a fetched commit is older than the part of the boundary's history GitHub
+has returned, such as the first commit of a side branch that forked long ago, the boundary's
+history is read further back, past that commit's date, before the fetch decides whether the
+commit lies below the boundary.
+
+A fetched commit whose parents are all cut off that way, such as the first commit of a merged
+side branch that forked below the boundary, is added to `.git/shallow` before the ref moves, so
+`git fsck` stays clean. git ignores every parent of a commit `.git/shallow` lists, so a merge
+with one parent fetched or held and another below the boundary is never listed there: that
+parent is fetched too and listed in its place, and the clone's history stays connected to the
+fetched tip. A fetch that cuts no parent leaves `.git/shallow` as it was.
 
 A blob over about 6 MB exceeds the 8 MiB response size the tool reads. A branch more than 10,000
 commits ahead of the local repository is refused with `operation_not_allowed`.

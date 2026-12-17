@@ -5,119 +5,25 @@
 //!
 //! The source repository is built once by the system `git` with a fixed identity and date per
 //! commit, so every sha is the same on every run; each test clones it with `git clone --depth`.
-//! A missing `git` is a failure, not a skip. `Git` is a trimmed copy of
-//! `tests/shallow_clone.rs`'s and `Mirror` an extended copy of `tests/fetch.rs`'s: each test file
-//! is its own compilation unit against the compiled rlib.
+//! A missing `git` is a failure, not a skip. `Git` and the fake GitHub `Mirror` live in
+//! `tests/common/mod.rs`.
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use tool_github::git::date::to_iso8601;
 use tool_github::git::object::{parse_commit, parse_tree, ObjectKind};
 use tool_github::git::store::ObjectStore;
-use tool_github::ops::{self, HttpReply, Response, Transport};
+use tool_github::ops::{self, Response};
+
+pub mod common;
+use common::{Git, Mirror};
 
 const CONFIG: &str = r#"{"config_version":1,"repo":"acme/widgets"}"#;
-
-// ── the system git, isolated ─────────────────────────────────────────────────
-
-/// The system `git`, run with a scratch `HOME` and no system or global config.
-struct Git {
-    home: TempDir,
-}
-
-impl Git {
-    fn new() -> Self {
-        Self {
-            home: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    fn command(&self, dir: &Path, args: &[&str], date: Option<&str>) -> Command {
-        let mut command = Command::new("git");
-        command
-            .current_dir(dir)
-            .env("HOME", self.home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-                "-c",
-                "protocol.file.allow=always",
-            ])
-            .args(args);
-        if let Some(date) = date {
-            command
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_AUTHOR_DATE", date)
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_DATE", date);
-        }
-        command
-    }
-
-    /// `git <args>` in `dir`, whether it succeeded, and its stdout and stderr together.
-    fn output(&self, dir: &Path, args: &[&str]) -> (bool, String) {
-        let output = self
-            .command(dir, args, None)
-            .output()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "could not run the system `git` ({err}). These tests build their repositories \
-                 with the git CLI, so a missing git is a failure, not a skip."
-                )
-            });
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        (output.status.success(), text)
-    }
-
-    /// Run `git <args>` in `dir` at `date` (none: no identity set); panic with its output unless
-    /// it succeeds. Returns stdout, trimmed.
-    fn run_with_date(&self, dir: &Path, args: &[&str], date: Option<&str>) -> String {
-        let output = self
-            .command(dir, args, date)
-            .output()
-            .unwrap_or_else(|err| {
-                panic!(
-                    "could not run the system `git` ({err}). These tests build their repositories \
-                 with the git CLI, so a missing git is a failure, not a skip."
-                )
-            });
-        assert!(
-            output.status.success(),
-            "git {args:?} in {} failed\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            dir.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    fn run(&self, dir: &Path, args: &[&str]) -> String {
-        self.run_with_date(dir, args, None)
-    }
-}
 
 // ── the source repository ────────────────────────────────────────────────────
 
@@ -131,6 +37,8 @@ impl Git {
 ///   `c58`.
 /// - `merged4`: `M4`, the same with a side branch `s1_4`, `s2_4` forked from `c3`.
 /// - `rewritten`: `r1`, `r2` on top of `c55`, not descending from `c57`.
+/// - `mixed`: a merge commit with parents `c3` and `c60` and `c60`'s tree, as `git merge
+///   --no-ff` run on a branch at `c3` makes it; no branch points at it.
 struct Source {
     git: Git,
     dir: TempDir,
@@ -139,6 +47,7 @@ struct Source {
     s3: (String, String, String),
     s4: (String, String, String),
     rewritten: (String, String),
+    mixed: String,
 }
 
 fn date(n: usize) -> String {
@@ -230,6 +139,20 @@ fn source() -> &'static Source {
         let r1 = commit_file(&git, root, "top0/mid0/file.txt", "r1\n", "r1", 300);
         let r2 = commit_file(&git, root, "top1/mid1/file.txt", "r2\n", "r2", 301);
         git.run(root, &["checkout", "-q", "main"]);
+        let mixed = git.run_with_date(
+            root,
+            &[
+                "commit-tree",
+                &format!("{}^{{tree}}", c[60]),
+                "-p",
+                &c[3],
+                "-p",
+                &c[60],
+                "-m",
+                "merge c60 into c3",
+            ],
+            Some(&date(400)),
+        );
         Source {
             git,
             dir,
@@ -237,6 +160,7 @@ fn source() -> &'static Source {
             s3,
             s4,
             rewritten: (r1, r2),
+            mixed,
         }
     })
 }
@@ -270,149 +194,6 @@ impl Source {
         let clone = parent.path().join("clone");
         assert_eq!(self.git.run(&clone, &["rev-parse", "HEAD"]), self.c[57]);
         (parent, clone)
-    }
-}
-
-// ── a fake GitHub reading the source ─────────────────────────────────────────
-
-/// A fake GitHub answering from the source's objects: GraphQL history depth first from the
-/// asked oid, `page` commits at most (GitHub's is 100), and REST trees and blobs.
-struct Mirror {
-    source: PathBuf,
-    refs: HashMap<String, String>,
-    page: usize,
-    /// Blob shas whose content is served altered, as a response that must not be written.
-    tampered: Vec<String>,
-    requests: RefCell<Vec<(String, String)>>,
-    /// The `oid` of each GraphQL history query, in order.
-    oids: RefCell<Vec<String>>,
-}
-
-impl Mirror {
-    fn new(source: &Source, branches: &[(&str, &str)]) -> Self {
-        Self {
-            source: source.git_dir(),
-            refs: branches
-                .iter()
-                .map(|(name, sha)| (name.to_string(), sha.to_string()))
-                .collect(),
-            page: 100,
-            tampered: Vec::new(),
-            requests: RefCell::new(Vec::new()),
-            oids: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn read(&self, sha: &str) -> (ObjectKind, Vec<u8>) {
-        let raw = ObjectStore::open(&self.source).unwrap().read(sha).unwrap();
-        (raw.kind, raw.content)
-    }
-
-    fn commit_node(&self, sha: &str) -> Value {
-        let (_, content) = self.read(sha);
-        let commit = parse_commit(&content).unwrap();
-        let identity = |id: &tool_github::git::date::Identity| json!({"name": id.name, "email": id.email, "date": to_iso8601(id)});
-        json!({
-            "oid": sha,
-            "message": commit.message.strip_suffix('\n').unwrap_or(&commit.message),
-            "tree": {"oid": commit.tree},
-            "parents": {"nodes": commit.parents.iter().map(|p| json!({"oid": p})).collect::<Vec<_>>()},
-            "author": identity(&commit.author),
-            "committer": identity(&commit.committer),
-            "signature": null,
-        })
-    }
-
-    fn history(&self, tip: &str) -> Vec<Value> {
-        let mut nodes = Vec::new();
-        let mut stack = vec![tip.to_string()];
-        let mut seen = HashSet::new();
-        while let Some(sha) = stack.pop() {
-            if nodes.len() == self.page || !seen.insert(sha.clone()) {
-                continue;
-            }
-            let (_, content) = self.read(&sha);
-            stack.extend(parse_commit(&content).unwrap().parents);
-            nodes.push(self.commit_node(&sha));
-        }
-        nodes
-    }
-
-    /// The tree and blob shas requested, in no particular order.
-    fn contents_requested(&self) -> BTreeSet<String> {
-        self.requests
-            .borrow()
-            .iter()
-            .filter_map(|(_, path)| {
-                path.strip_prefix("/repos/acme/widgets/git/trees/")
-                    .or_else(|| path.strip_prefix("/repos/acme/widgets/git/blobs/"))
-                    .map(str::to_string)
-            })
-            .collect()
-    }
-}
-
-impl Transport for Mirror {
-    fn request(
-        &mut self,
-        method: &str,
-        path: &str,
-        _headers: &[(String, String)],
-        body: Option<&Value>,
-    ) -> Result<HttpReply, String> {
-        self.requests
-            .borrow_mut()
-            .push((method.to_string(), path.to_string()));
-        let reply = |status: u16, body: Value| HttpReply {
-            status,
-            location: None,
-            body: body.to_string().into_bytes(),
-        };
-
-        if let Some(branch) = path.strip_prefix("/repos/acme/widgets/git/refs/heads/") {
-            return Ok(match self.refs.get(branch) {
-                Some(sha) => reply(200, json!({"object": {"sha": sha}})),
-                None => reply(404, json!({"message": "Not Found"})),
-            });
-        }
-        if path == "/graphql" {
-            let oid = body.unwrap()["variables"]["oid"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            self.oids.borrow_mut().push(oid.clone());
-            let nodes = self.history(&oid);
-            return Ok(reply(
-                200,
-                json!({"data": {"repository": {"object": {"history": {"nodes": nodes}}}}}),
-            ));
-        }
-        if let Some(sha) = path.strip_prefix("/repos/acme/widgets/git/trees/") {
-            let (_, content) = self.read(sha);
-            let entries: Vec<Value> = parse_tree(&content)
-                .unwrap()
-                .into_iter()
-                .map(|e| json!({"path": e.name, "mode": e.api_mode(), "type": e.api_type(), "sha": e.sha}))
-                .collect();
-            return Ok(reply(
-                200,
-                json!({"sha": sha, "tree": entries, "truncated": false}),
-            ));
-        }
-        if let Some(sha) = path.strip_prefix("/repos/acme/widgets/git/blobs/") {
-            let (_, mut content) = self.read(sha);
-            if self.tampered.iter().any(|t| t == sha) {
-                content.push(b'!');
-            }
-            return Ok(reply(
-                200,
-                json!({"sha": sha, "content": String::from_utf8(content).unwrap(), "encoding": "utf-8"}),
-            ));
-        }
-        Ok(reply(
-            404,
-            json!({"message": format!("unhandled {method} {path}")}),
-        ))
     }
 }
 
@@ -501,7 +282,7 @@ fn three_behind(depth: u32) {
     let shallow_before = shallow_bytes(&clone);
     assert!(shallow_before.is_some(), "a --depth clone lists its edge");
     let loose_before = loose_objects(&clone);
-    let mut mirror = Mirror::new(source, &[("main", &source.c[60])]);
+    let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
 
     let value = fetch(&mut mirror, &clone, "main");
     assert_eq!(value["ok"], json!(true), "{value}");
@@ -563,7 +344,7 @@ fn s3_a_merge_from_held_history_fetches_both_sides_down_to_the_held_commit() {
     let (_parent, clone) = source.clone(50);
     let shallow_before = shallow_bytes(&clone);
     let loose_before = loose_objects(&clone);
-    let mut mirror = Mirror::new(source, &[("main", merge)]);
+    let mut mirror = Mirror::new(source.git_dir(), merge);
 
     let value = fetch(&mut mirror, &clone, "main");
     assert_eq!(value["ok"], json!(true), "{value}");
@@ -602,13 +383,13 @@ fn s3_a_merge_from_held_history_fetches_both_sides_down_to_the_held_commit() {
 
 /// S4: a merge whose side branch forks from `c3`, below the clone's boundary: the side branch's
 /// first commit becomes a new shallow edge rather than pulling in `c3` and its history.
-fn side_branch_below_the_boundary(page: usize) -> Mirror {
+fn side_branch_below_the_boundary(depth: u32, page: usize) -> Mirror {
     let source = source();
     let (s1, s2, merge) = &source.s4;
-    let (_parent, clone) = source.clone(50);
+    let (_parent, clone) = source.clone(depth);
     let shallow_before = fs::read_to_string(clone.join(".git/shallow")).unwrap();
     let loose_before = loose_objects(&clone);
-    let mut mirror = Mirror::new(source, &[("main", merge)]);
+    let mut mirror = Mirror::new(source.git_dir(), merge);
     mirror.page = page;
 
     let value = fetch(&mut mirror, &clone, "main");
@@ -658,7 +439,7 @@ fn side_branch_below_the_boundary(page: usize) -> Mirror {
 
 #[test]
 fn s4_a_side_branch_forking_below_the_boundary_is_cut_at_a_new_shallow_edge() {
-    let mirror = side_branch_below_the_boundary(100);
+    let mirror = side_branch_below_the_boundary(50, 100);
     assert_eq!(mirror.oids.borrow().len(), 1, "{:?}", mirror.oids.borrow());
 }
 
@@ -668,11 +449,25 @@ fn s4_a_side_branch_forking_below_the_boundary_is_cut_at_a_new_shallow_edge() {
 #[test]
 fn a_fork_below_the_boundary_outside_the_first_page_is_excluded_by_the_boundary_history() {
     let source = source();
-    let mirror = side_branch_below_the_boundary(10);
+    let mirror = side_branch_below_the_boundary(50, 10);
     assert_eq!(
         *mirror.oids.borrow(),
         vec![source.s4.2.clone(), source.c[7].clone()],
         "the merge's history, then the boundary's"
+    );
+}
+
+/// A depth-1 clone whose boundary is `c56`, four commits per history page: the fork point `c3`
+/// lies thirteen pages below the boundary, and the boundary's history is paged back until it
+/// reaches `c3` rather than `c3`'s history being fetched down to the root.
+#[test]
+fn a_fork_several_pages_below_the_boundary_is_excluded_by_paging_the_boundary_history() {
+    let source = source();
+    let mirror = side_branch_below_the_boundary(1, 4);
+    let oids = mirror.oids.borrow();
+    assert!(
+        oids.len() > 10 && oids[1] == source.c[56],
+        "the merge's history, then the boundary's page after page: {oids:?}"
     );
 }
 
@@ -687,7 +482,7 @@ fn s5_a_tampered_blob_refuses_the_fetch_and_nothing_is_written() {
         source.dir.path(),
         &["rev-parse", &format!("{}:{}", source.c[60], main_path(60))],
     );
-    let mut mirror = Mirror::new(source, &[("main", &source.c[60])]);
+    let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
     mirror.tampered.push(blob.clone());
 
     let value = fetch(&mut mirror, &clone, "main");
@@ -710,7 +505,8 @@ fn a_rewritten_branch_stops_at_the_held_commit_it_reaches() {
     let (_parent, clone) = source.clone(50);
     let shallow_before = shallow_bytes(&clone);
     let loose_before = loose_objects(&clone);
-    let mut mirror = Mirror::new(source, &[("rewritten", r2)]);
+    let mut mirror = Mirror::new(source.git_dir(), r2);
+    mirror.refs.insert("rewritten".to_string(), r2.clone());
 
     let value = fetch(&mut mirror, &clone, "rewritten");
     assert_eq!(value["ok"], json!(true), "{value}");
@@ -729,7 +525,7 @@ fn a_shallow_commit_the_clone_cannot_read_is_repo_unreadable() {
     let unreadable = "0123456789abcdef0123456789abcdef01234567";
     fs::write(clone.join(".git/shallow"), format!("{unreadable}\n")).unwrap();
     let loose_before = loose_objects(&clone);
-    let mut mirror = Mirror::new(source, &[("main", &source.c[60])]);
+    let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
 
     let value = fetch(&mut mirror, &clone, "main");
     assert_eq!(value["error_kind"], json!("repo_unreadable"), "{value}");
@@ -739,4 +535,167 @@ fn a_shallow_commit_the_clone_cannot_read_is_repo_unreadable() {
     );
     assert_eq!(loose_objects(&clone), loose_before);
     assert!(!clone.join(".git/refs/remotes/origin/main").exists());
+}
+
+/// A merge whose first parent `c3` lies below the boundary and whose second parent `c60` is
+/// fetched: `git` ignores every parent of a commit listed in `shallow`, so the merge must not be
+/// listed. `c3` is fetched as well and becomes the new edge, and the clone's `HEAD` stays an
+/// ancestor of the fetched tip.
+fn a_merge_with_one_parent_below_the_boundary(depth: u32) {
+    let source = source();
+    let (_parent, clone) = source.clone(depth);
+    let shallow_before = fs::read_to_string(clone.join(".git/shallow")).unwrap();
+    let loose_before = loose_objects(&clone);
+    let mut mirror = Mirror::new(source.git_dir(), &source.mixed);
+
+    let value = fetch(&mut mirror, &clone, "main");
+    assert_eq!(value["ok"], json!(true), "{value}");
+
+    assert_eq!(
+        commits_written(&clone, &loose_before),
+        set(&[
+            &source.mixed,
+            &source.c[60],
+            &source.c[59],
+            &source.c[58],
+            &source.c[3]
+        ])
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/shallow")).unwrap(),
+        format!("{shallow_before}{}\n", source.c[3])
+    );
+    let git_dir = clone.join(".git");
+    let store = ObjectStore::open(&git_dir).unwrap();
+    for line in fs::read_to_string(clone.join(".git/shallow"))
+        .unwrap()
+        .lines()
+    {
+        let commit = parse_commit(&store.read(line).unwrap().content).unwrap();
+        for parent in &commit.parents {
+            assert!(
+                !store.contains(parent),
+                "shallow lists {line}, whose parent {parent} the clone holds"
+            );
+        }
+    }
+    let (commits, contents) = rev_list(&source.git, &clone, "refs/remotes/origin/main");
+    assert_eq!(
+        value["objects_written"],
+        json!(commits.len() + contents.len()),
+        "{value}"
+    );
+    assert_eq!(
+        source
+            .git
+            .run(&clone, &["merge-base", "HEAD", "origin/main"]),
+        source.c[57]
+    );
+    let (merged, output) = source
+        .git
+        .output(&clone, &["merge", "--ff-only", "origin/main"]);
+    assert!(merged, "git merge --ff-only origin/main:\n{output}");
+    assert_fsck_clean(&source.git, &clone);
+}
+
+#[test]
+fn a_merge_with_one_parent_below_the_boundary_takes_that_parent_as_the_new_edge() {
+    a_merge_with_one_parent_below_the_boundary(50);
+}
+
+#[test]
+fn a_merge_with_one_parent_below_a_depth_1_boundary_takes_that_parent_as_the_new_edge() {
+    a_merge_with_one_parent_below_the_boundary(1);
+}
+
+/// A source of three commits where the blob `shared` is first written under the subtree `d` by
+/// `c2` and then, by `c3`, directly under the root tree: a breadth-first walk meets it beside
+/// `d`, one level above where `d` names it. Returns the source and its objects by name: `c2`,
+/// `c3`, `root2`, `root3`, `d`, `shared`.
+fn shared_blob_source(git: &Git) -> (TempDir, HashMap<&'static str, String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git.run(root, &["init", "-q"]);
+    commit_file(git, root, "base.txt", "base\n", "c1", 1);
+    git.run(root, &["branch", "old"]);
+    let c2 = commit_file(git, root, "d/y.txt", "shared\n", "c2", 2);
+    git.run(root, &["rm", "-q", "d/y.txt"]);
+    let c3 = commit_file(git, root, "x.txt", "shared\n", "c3", 3);
+    let name = |spec: &str| git.run(root, &["rev-parse", spec]);
+    let objects = HashMap::from([
+        ("root2", name(&format!("{c2}^{{tree}}"))),
+        ("root3", name(&format!("{c3}^{{tree}}"))),
+        ("d", name(&format!("{c2}:d"))),
+        ("shared", name(&format!("{c3}:x.txt"))),
+        ("c2", c2),
+        ("c3", c3),
+    ]);
+    (dir, objects)
+}
+
+/// Whatever object a fetch fails to write, every object it did write names only objects the
+/// clone holds, so a later fetch can treat each of them as complete: a retry of the same fetch
+/// then succeeds and leaves the clone connected.
+#[test]
+fn a_write_that_fails_part_way_leaves_no_object_naming_a_missing_one() {
+    let git = Git::new();
+    let (source, objects) = shared_blob_source(&git);
+    let tip = &objects["c3"];
+    for blocked in ["shared", "d", "root2", "root3", "c2", "c3"] {
+        let parent = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", source.path().display());
+        git.run(
+            parent.path(),
+            &[
+                "clone", "-q", "--depth", "1", "--branch", "old", &url, "clone",
+            ],
+        );
+        let clone = parent.path().join("clone");
+        let loose_before = loose_objects(&clone);
+        // A plain file where the object's fan-out directory belongs makes its write fail.
+        let shard = clone.join(".git/objects").join(&objects[blocked][..2]);
+        assert!(
+            !shard.exists(),
+            "{blocked}'s fan-out directory already exists"
+        );
+        fs::write(&shard, b"").unwrap();
+        let mut mirror = Mirror::new(source.path().join(".git"), tip);
+
+        let value = fetch(&mut mirror, &clone, "main");
+        assert_eq!(
+            value["error_kind"],
+            json!("repo_unwritable"),
+            "{blocked}: {value}"
+        );
+        assert!(!clone.join(".git/refs/remotes/origin/main").exists());
+        let git_dir = clone.join(".git");
+        let store = ObjectStore::open(&git_dir).unwrap();
+        for sha in loose_objects(&clone).difference(&loose_before) {
+            let raw = store.read(sha).unwrap();
+            let names: Vec<String> = match raw.kind {
+                ObjectKind::Tree => parse_tree(&raw.content)
+                    .unwrap()
+                    .into_iter()
+                    .map(|entry| entry.sha)
+                    .collect(),
+                ObjectKind::Commit => {
+                    let commit = parse_commit(&raw.content).unwrap();
+                    std::iter::once(commit.tree).chain(commit.parents).collect()
+                }
+                _ => Vec::new(),
+            };
+            for name in names {
+                assert!(
+                    store.contains(&name),
+                    "with {blocked} unwritable, {sha} was written but {name}, which it names, \
+                     was not"
+                );
+            }
+        }
+
+        fs::remove_file(&shard).unwrap();
+        let value = fetch(&mut mirror, &clone, "main");
+        assert_eq!(value["ok"], json!(true), "{blocked}: {value}");
+        assert_fsck_clean(&git, &clone);
+    }
 }

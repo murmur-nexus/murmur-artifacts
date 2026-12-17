@@ -24,7 +24,8 @@ use crate::config::{
     self, is_loopback_host, is_valid_host, parse_port, repo_owner, split_host_port, CommitIdentity,
     Config, MergeMethod,
 };
-use crate::git::object::{parse_commit, ObjectKind};
+use crate::git::date;
+use crate::git::object::{parse_commit, parse_tree, ObjectKind};
 use crate::git::pack::OpenError as PackOpenError;
 use crate::git::rebuild::{self, RemoteCommit};
 use crate::git::store::ObjectStore;
@@ -578,7 +579,11 @@ fn send_all(link: &mut Link<'_>, asks: Vec<Ask>) -> Vec<Result<Reply, Response>>
         })
         .collect();
     let replies = link.transport.request_many(&link.route, &requests);
-    debug_assert_eq!(replies.len(), requests.len());
+    assert_eq!(
+        replies.len(),
+        requests.len(),
+        "the transport answered a batch with a different number of replies"
+    );
     requests
         .iter()
         .zip(bodies)
@@ -1191,8 +1196,8 @@ fn resolve_git_dir(repo_path: &Path) -> PathBuf {
 /// call spends, far above what a branch gains between two fetches.
 const MAX_FETCH_COMMITS: usize = 10_000;
 
-/// Objects a fetch has rebuilt and verified, written only once all of them are: every tree and
-/// blob before the commits, the `shallow` lines after both, and the remote-tracking ref last.
+/// Objects a fetch has rebuilt and verified, written only once all of them are and in the order
+/// [`Fetched::write_order`] gives, then the `shallow` lines, and the remote-tracking ref last.
 struct Fetched<'a> {
     repo: &'a str,
     git_dir: &'a Path,
@@ -1202,7 +1207,7 @@ struct Fetched<'a> {
     /// Trees and blobs in the order they were requested: one level of the trees under the
     /// fetched commits after another, top level first.
     contents: Vec<(ObjectKind, String, Vec<u8>)>,
-    /// Fetched commits, the branch tip first.
+    /// Fetched commits, in [`Selection::commits`] order.
     commits: Vec<(String, Vec<u8>)>,
     /// Fetched commits with a parent the repository neither holds nor fetches: a shallow
     /// clone's new edge, added to its `shallow` file.
@@ -1212,38 +1217,58 @@ struct Fetched<'a> {
 /// The commit graph one fetch has learned from GitHub, and where the local repository's history
 /// stops: what decides which commits a fetch takes.
 ///
-/// A commit is taken when it is reachable from the branch tip through commits the repository
-/// lacks, stopping at any commit it holds and at its shallow boundary, and is not an ancestor —
-/// in the graph GitHub has returned so far — of a held commit or of a boundary commit. That last
-/// rule is how git itself keeps the history below a shallow clone's edge out of a fetch: such a
-/// commit is not held, yet the clone's history contains it.
+/// The walk from the branch tip goes through commits the repository lacks and stops at any
+/// commit it holds and at its shallow boundary. It also stops at a commit that is an ancestor —
+/// in the graph GitHub has returned so far — of a held commit or of a boundary commit: such a
+/// commit is not held, yet the clone's history contains it, and leaving it out is how git itself
+/// keeps the history below a shallow clone's edge out of a fetch. A walked commit whose
+/// committer date is not newer than what the boundary's unexplored history may hold could still
+/// be such an ancestor, so the boundary's history is paged back past that date before the walk
+/// is final.
+///
+/// A taken commit with one parent held or taken and another below the boundary also takes that
+/// cut parent: git ignores every parent of a commit its `shallow` file lists, so only a commit
+/// whose parents are all cut can become the clone's new edge.
 struct CommitWalk {
     /// Every commit of every GraphQL history batch this fetch received, by sha.
     known: HashMap<String, RemoteCommit>,
     /// The known commits the repository holds: where exclusion starts, with `boundary`.
     known_held: Vec<String>,
-    /// The parents of each commit `shallow` lists: commits a shallow clone's history reaches but
-    /// does not hold. Empty for a full clone.
-    boundary: HashSet<String>,
+    /// The parents of each commit `shallow` lists — commits a shallow clone's history reaches
+    /// but does not hold — each with the committer time of the listed commit, which bounds the
+    /// dates of its ancestors. Empty for a full clone.
+    boundary: HashMap<String, i64>,
     /// Shas a GraphQL history query was sent for.
     asked: HashSet<String>,
 }
 
 /// What [`CommitWalk::select`] found from the tip.
 struct Selection {
-    /// The commits to fetch, the tip first, each before its parents along the walk.
+    /// The commits to fetch: first the ones the walk from the tip took, then the cut parents
+    /// of the mixed merges among them.
     commits: Vec<String>,
+    /// How many of `commits` the walk from the tip took.
+    walked: usize,
     /// Shas the walk reached but no batch has described yet, so it cannot tell whether to take
     /// them or what their parents are.
     unknown: Vec<String>,
-    /// Whether a taken commit has no parents at all: the walk reached the start of the history.
-    reaches_a_root: bool,
+    /// The excluded shas no batch has described yet and the repository does not hold — where
+    /// the history below the boundary continues — each with the newest committer time any of
+    /// its ancestors can have.
+    frontier: Vec<(String, i64)>,
+}
+
+/// `commit`'s committer time in seconds since the epoch, if GitHub's date parses.
+fn committer_time(commit: &RemoteCommit) -> Option<i64> {
+    date::from_iso8601(&commit.committer.date)
+        .ok()
+        .map(|(seconds, _, _)| seconds)
 }
 
 impl CommitWalk {
     /// An empty graph for the repository `store` holds, its shallow boundary read from
-    /// `<git_dir>/shallow`: each listed commit is read from the store for its parents, and one
-    /// the store cannot read is `repo_unreadable`.
+    /// `<git_dir>/shallow`: each listed commit is read from the store for its parents and
+    /// committer time, and one the store cannot read is `repo_unreadable`.
     fn open(git_dir: &Path, store: &ObjectStore<'_>) -> Result<Self, Response> {
         let shallow = write::read_shallow(git_dir).map_err(|e| {
             failure(
@@ -1252,7 +1277,7 @@ impl CommitWalk {
                 Map::new(),
             )
         })?;
-        let mut boundary = HashSet::new();
+        let mut boundary: HashMap<String, i64> = HashMap::new();
         for sha in &shallow {
             let unreadable = || {
                 failure(
@@ -1269,7 +1294,10 @@ impl CommitWalk {
                 return Err(unreadable());
             }
             let commit = parse_commit(&raw.content).map_err(|_| unreadable())?;
-            boundary.extend(commit.parents);
+            for parent in commit.parents {
+                let newest = boundary.entry(parent).or_insert(commit.committer.seconds);
+                *newest = (*newest).max(commit.committer.seconds);
+            }
         }
         Ok(Self {
             known: HashMap::new(),
@@ -1292,84 +1320,137 @@ impl CommitWalk {
         }
     }
 
-    /// The known commits that are held or on the boundary, and every known ancestor of them.
-    fn excluded(&self) -> HashSet<&str> {
+    /// The known commits that are held or on the boundary and every known ancestor of them,
+    /// and the frontier of that set: see [`Selection::frontier`].
+    fn excluded(&self, store: &ObjectStore<'_>) -> (HashSet<&str>, Vec<(String, i64)>) {
         let mut excluded = HashSet::new();
-        let mut stack: Vec<&str> = self
+        let mut frontier = Vec::new();
+        let mut stack: Vec<(&str, i64)> = self
             .known_held
             .iter()
-            .chain(&self.boundary)
-            .map(String::as_str)
+            .map(|sha| (sha.as_str(), i64::MAX))
+            .chain(
+                self.boundary
+                    .iter()
+                    .map(|(sha, time)| (sha.as_str(), *time)),
+            )
             .collect();
-        while let Some(sha) = stack.pop() {
+        while let Some((sha, newest)) = stack.pop() {
             if !excluded.insert(sha) {
                 continue;
             }
-            if let Some(commit) = self.known.get(sha) {
-                stack.extend(commit.parents.iter().map(String::as_str));
+            match self.known.get(sha) {
+                Some(commit) => {
+                    // An unreadable date bounds nothing: its parents may be as new as any.
+                    let time = committer_time(commit).unwrap_or(i64::MAX);
+                    stack.extend(commit.parents.iter().map(|parent| (parent.as_str(), time)));
+                }
+                None if !store.contains(sha) => frontier.push((sha.to_string(), newest)),
+                None => {}
             }
         }
-        excluded
+        (excluded, frontier)
     }
 
     /// Walk the known graph from `tip` and pick what to fetch, as the type's doc describes.
     fn select(&self, tip: &str, store: &ObjectStore<'_>) -> Selection {
-        let excluded = self.excluded();
-        let mut selection = Selection {
-            commits: Vec::new(),
-            unknown: Vec::new(),
-            reaches_a_root: false,
-        };
+        let (excluded, frontier) = self.excluded(store);
+        let mut commits: Vec<String> = Vec::new();
+        let mut taken: HashSet<&str> = HashSet::new();
+        let mut unknown: Vec<String> = Vec::new();
         let mut visited = HashSet::new();
         let mut stack = vec![tip];
         while let Some(sha) = stack.pop() {
             if !visited.insert(sha) || excluded.contains(sha) || store.contains(sha) {
                 continue;
             }
-            let Some(commit) = self.known.get(sha) else {
-                selection.unknown.push(sha.to_string());
+            let Some((sha, commit)) = self.known.get_key_value(sha) else {
+                unknown.push(sha.to_string());
                 continue;
             };
-            selection.commits.push(sha.to_string());
-            selection.reaches_a_root |= commit.parents.is_empty();
+            taken.insert(sha);
+            commits.push(sha.clone());
             // Reversed so the first parent is walked first.
             stack.extend(commit.parents.iter().rev().map(String::as_str));
         }
-        selection
+        let walked = commits.len();
+
+        // A cut parent is excluded and not held; a commit with both kinds of parent takes its
+        // cut ones, which can make another taken commit mixed in turn.
+        loop {
+            let mut cut_parents: Vec<&str> = Vec::new();
+            for sha in &commits {
+                let parents = &self.known[sha].parents;
+                let cut: Vec<&str> = parents
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|parent| {
+                        excluded.contains(parent)
+                            && !taken.contains(parent)
+                            && !store.contains(parent)
+                    })
+                    .collect();
+                if !cut.is_empty() && cut.len() < parents.len() {
+                    cut_parents.extend(cut);
+                }
+            }
+            let mut grew = false;
+            for parent in cut_parents {
+                match self.known.get_key_value(parent) {
+                    Some((sha, _)) if taken.insert(sha) => {
+                        commits.push(sha.clone());
+                        grew = true;
+                    }
+                    Some(_) => {}
+                    None if !unknown.iter().any(|sha| sha == parent) => {
+                        unknown.push(parent.to_string());
+                    }
+                    None => {}
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        Selection {
+            commits,
+            walked,
+            unknown,
+            frontier,
+        }
     }
 
     /// The next sha to ask GitHub's history for, or `None` when `selection` is final.
     ///
-    /// The tip comes first. After it, a sha the walk reached but no batch described comes
-    /// next — unless the repository is shallow and a boundary commit's history has not been
-    /// asked for yet, which goes first: once known, the commits below the boundary are excluded
-    /// rather than walked into. The same holds when the walk would take a root commit from a
-    /// shallow clone, which the tip's batch alone makes it do when the boundary lies outside
-    /// that batch.
+    /// The boundary's history comes first, while a walked commit may still lie in it: the
+    /// frontier sha whose ancestors can be newest is asked, as long as they can be as new as
+    /// the oldest walked commit. A sha the walk reached but no batch described comes next; the
+    /// branch tip is the first of those.
     fn next_query(&self, selection: &Selection) -> Option<String> {
-        if selection.unknown.is_empty() && !selection.reaches_a_root {
-            return None;
-        }
-        if self.known.is_empty() {
-            return selection.unknown.first().cloned();
-        }
-        let mut boundary: Vec<&String> = self
-            .boundary
+        let oldest_walked = selection.commits[..selection.walked]
             .iter()
-            .filter(|sha| !self.known.contains_key(*sha) && !self.asked.contains(*sha))
-            .collect();
-        boundary.sort();
-        boundary
-            .first()
-            .map(|sha| sha.to_string())
-            .or_else(|| selection.unknown.first().cloned())
+            .map(|sha| committer_time(&self.known[sha]).unwrap_or(i64::MIN))
+            .min();
+        if let Some(oldest) = oldest_walked {
+            let newest_frontier = selection
+                .frontier
+                .iter()
+                .filter(|(sha, newest)| *newest >= oldest && !self.asked.contains(sha))
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+            if let Some((sha, _)) = newest_frontier {
+                return Some(sha.clone());
+            }
+        }
+        selection.unknown.first().cloned()
     }
 }
 
 impl Fetched<'_> {
-    /// Every commit [`CommitWalk`] takes from `tip`, rebuilt from GitHub's GraphQL history (one
-    /// request per sha the walk needs and no batch has described) and kept in `commits`; the
-    /// root tree of each, for [`Fetched::contents_of`].
+    /// Every commit [`CommitWalk`] takes from `tip`, rebuilt from GitHub's GraphQL history and
+    /// kept in `commits`; the root tree of each, for [`Fetched::contents_of`]. One history
+    /// request goes out per sha [`CommitWalk::next_query`] names, each a sha no earlier batch
+    /// described. A taken commit whose parents are all cut is recorded in `grafts`.
     fn commits_from(
         &mut self,
         tip: &str,
@@ -1490,6 +1571,92 @@ impl Fetched<'_> {
         }
         Ok(())
     }
+
+    /// Every fetched object, each after every fetched object it names: all blobs, then the
+    /// trees with each subtree before the trees containing it, then the commits with each
+    /// parent before its children. A write interrupted part way leaves no written object that
+    /// names one still missing, so a later fetch may treat everything written as complete.
+    fn write_order(&self) -> Vec<(ObjectKind, &str, &[u8])> {
+        let blobs = self
+            .contents
+            .iter()
+            .filter(|(object_kind, _, _)| *object_kind != ObjectKind::Tree);
+        let trees: Vec<(&str, &[u8])> = self
+            .contents
+            .iter()
+            .filter(|(object_kind, _, _)| *object_kind == ObjectKind::Tree)
+            .map(|(_, sha, content)| (sha.as_str(), content.as_slice()))
+            .collect();
+        let commits: Vec<(&str, &[u8])> = self
+            .commits
+            .iter()
+            .map(|(sha, content)| (sha.as_str(), content.as_slice()))
+            .collect();
+        // Every tree and commit here was rebuilt by this tool and verified against its sha;
+        // content that did not parse would name no dependency.
+        let subtrees = |content: &[u8]| -> Vec<String> {
+            parse_tree(content)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.is_tree())
+                .map(|entry| entry.sha)
+                .collect()
+        };
+        let parents =
+            |content: &[u8]| parse_commit(content).map_or_else(|_| Vec::new(), |c| c.parents);
+
+        blobs
+            .map(|(object_kind, sha, content)| (*object_kind, sha.as_str(), content.as_slice()))
+            .chain(
+                dependencies_first(&trees, subtrees)
+                    .into_iter()
+                    .map(|(sha, content)| (ObjectKind::Tree, sha, content)),
+            )
+            .chain(
+                dependencies_first(&commits, parents)
+                    .into_iter()
+                    .map(|(sha, content)| (ObjectKind::Commit, sha, content)),
+            )
+            .collect()
+    }
+}
+
+/// `objects` reordered so each comes after every other member of `objects` that
+/// `dependencies` names in its content: a depth-first post-order over the graph they form.
+fn dependencies_first<'a>(
+    objects: &[(&'a str, &'a [u8])],
+    dependencies: impl Fn(&[u8]) -> Vec<String>,
+) -> Vec<(&'a str, &'a [u8])> {
+    let index: HashMap<&str, usize> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, (sha, _))| (*sha, i))
+        .collect();
+    let mut entered = vec![false; objects.len()];
+    let mut order = Vec::with_capacity(objects.len());
+    for root in 0..objects.len() {
+        // `(i, false)` enters object i; `(i, true)` places it once its dependencies are placed.
+        let mut stack = vec![(root, false)];
+        while let Some((i, ready)) = stack.pop() {
+            if ready {
+                order.push(objects[i]);
+                continue;
+            }
+            if entered[i] {
+                continue;
+            }
+            entered[i] = true;
+            stack.push((i, true));
+            for dependency in dependencies(objects[i].1) {
+                if let Some(&j) = index.get(dependency.as_str()) {
+                    if !entered[j] {
+                        stack.push((j, false));
+                    }
+                }
+            }
+        }
+    }
+    order
 }
 
 fn fetch(
@@ -1548,23 +1715,9 @@ fn fetch(
     let trees = fetched.commits_from(&tip, transport)?;
     fetched.contents_of(trees, transport)?;
 
-    // Everything is verified. The deepest trees and blobs are written first and the oldest
-    // commits before newer ones, so an interrupted write never leaves an object whose
-    // dependencies are missing.
+    // Everything is verified.
     let objects = fetched.contents.len() + fetched.commits.len();
-    let written = fetched
-        .contents
-        .iter()
-        .rev()
-        .map(|(kind, sha, content)| (*kind, sha, content))
-        .chain(
-            fetched
-                .commits
-                .iter()
-                .rev()
-                .map(|(sha, content)| (ObjectKind::Commit, sha, content)),
-        );
-    for (object_kind, sha, content) in written {
+    for (object_kind, sha, content) in fetched.write_order() {
         write::write_loose(&git_dir, object_kind, sha, content).map_err(|e| {
             failure(
                 kind::REPO_UNWRITABLE,

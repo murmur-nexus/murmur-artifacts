@@ -1951,10 +1951,9 @@ fn assert_fetched_byte_for_byte(target: &Path, source: &Path, tip: &str) -> usiz
 }
 
 /// One fetch of `commits` commits of [`wide_source`] into an empty repository through `fake`
-/// answering after `latency`: the fetch's result, how long the guest's call took, how many
-/// objects it rebuilt, and the fake's request count and peak concurrency.
+/// answering after `latency`: how long the guest's call took, how many objects it rebuilt, and
+/// the fake's request count and peak concurrency.
 struct SlowFetch {
-    result: ToolResult,
     elapsed: Duration,
     objects: usize,
     requests: usize,
@@ -1985,7 +1984,6 @@ fn fetch_through_a_slow_fake(commits: usize, latency: Duration) -> SlowFetch {
     let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
     assert_eq!(data["objects_written"], json!(objects), "{data}");
     SlowFetch {
-        result,
         elapsed,
         objects,
         requests: fake.requests.load(Ordering::SeqCst),
@@ -2021,7 +2019,6 @@ fn the_wasm_component_fetches_several_objects_at_once() {
         "fetched {} objects in {:?} over {} requests, at most {} at once",
         run.objects, run.elapsed, run.requests, run.peak
     );
-    let _ = run.result;
 }
 
 /// Where a fetch's time goes, printed rather than asserted: about 150 objects through the slow

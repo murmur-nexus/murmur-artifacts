@@ -4,18 +4,19 @@
 //! a signed commit split into signature and payload), and the fetch must rebuild every object
 //! in a second repository byte for byte.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use tool_github::git::date::to_iso8601;
 use tool_github::git::object::{parse_commit, parse_tree, ObjectKind};
 use tool_github::git::store::ObjectStore;
 use tool_github::git::test_fixture::Fixture;
-use tool_github::ops::{self, HttpReply, Response, Transport};
+use tool_github::ops::{self, Response};
+
+pub mod common;
+use common::Mirror;
 
 const CONFIG: &str = r#"{"config_version":1,"repo":"acme/widgets"}"#;
 
@@ -30,168 +31,6 @@ fn fixture_dir(name: &str) -> PathBuf {
 
 fn data(response: &Response) -> Value {
     serde_json::from_str(&response.data).unwrap()
-}
-
-/// A fake GitHub answering from `source`'s objects.
-struct Mirror {
-    source: PathBuf,
-    refs: HashMap<String, String>,
-    /// Blob shas whose content is served altered, as a response that must not be written.
-    tampered: Vec<String>,
-    requests: RefCell<Vec<(String, String)>>,
-}
-
-impl Mirror {
-    fn new(source: PathBuf, main: &str) -> Self {
-        Self {
-            source,
-            refs: HashMap::from([("main".to_string(), main.to_string())]),
-            tampered: Vec::new(),
-            requests: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn read(&self, sha: &str) -> (ObjectKind, Vec<u8>) {
-        let store = ObjectStore::open(&self.source).unwrap();
-        let raw = store.read(sha).unwrap();
-        (raw.kind, raw.content)
-    }
-
-    fn commit_node(&self, sha: &str) -> Value {
-        let (_, content) = self.read(sha);
-        let commit = parse_commit(&content).unwrap();
-        let text = String::from_utf8(content).unwrap();
-        let signature = text.find("\ngpgsig ").map(|start| {
-            let (headers, message) = text.split_once("\n\n").unwrap();
-            let armor: Vec<&str> = headers[start + 1..]
-                .split('\n')
-                .enumerate()
-                .map(|(i, line)| {
-                    if i == 0 {
-                        line.strip_prefix("gpgsig ").unwrap()
-                    } else {
-                        line.strip_prefix(' ').unwrap()
-                    }
-                })
-                .collect();
-            json!({
-                "signature": format!("{}\n", armor.join("\n")),
-                "payload": format!("{}\n\n{message}", &headers[..start]),
-            })
-        });
-        let identity = |id: &tool_github::git::date::Identity| json!({"name": id.name, "email": id.email, "date": to_iso8601(id)});
-        json!({
-            "oid": sha,
-            "message": commit.message.strip_suffix('\n').unwrap_or(&commit.message),
-            "tree": {"oid": commit.tree},
-            "parents": {"nodes": commit.parents.iter().map(|p| json!({"oid": p})).collect::<Vec<_>>()},
-            "author": identity(&commit.author),
-            "committer": identity(&commit.committer),
-            "signature": signature,
-        })
-    }
-
-    fn history(&self, tip: &str) -> Vec<Value> {
-        let mut nodes = Vec::new();
-        let mut stack = vec![tip.to_string()];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(sha) = stack.pop() {
-            if nodes.len() == 100 || !seen.insert(sha.clone()) {
-                continue;
-            }
-            let (_, content) = self.read(&sha);
-            stack.extend(parse_commit(&content).unwrap().parents);
-            nodes.push(self.commit_node(&sha));
-        }
-        nodes
-    }
-}
-
-impl Transport for Mirror {
-    fn request(
-        &mut self,
-        method: &str,
-        path: &str,
-        _headers: &[(String, String)],
-        body: Option<&Value>,
-    ) -> Result<HttpReply, String> {
-        self.requests
-            .borrow_mut()
-            .push((method.to_string(), path.to_string()));
-        let reply = |status: u16, body: Value| HttpReply {
-            status,
-            location: None,
-            body: body.to_string().into_bytes(),
-        };
-
-        if path == "/repos/acme/widgets" {
-            return Ok(reply(200, json!({"default_branch": "main"})));
-        }
-        if let Some(branch) = path.strip_prefix("/repos/acme/widgets/git/refs/heads/") {
-            return Ok(match self.refs.get(branch) {
-                Some(sha) => reply(200, json!({"object": {"sha": sha}})),
-                None => reply(404, json!({"message": "Not Found"})),
-            });
-        }
-        if path == "/graphql" {
-            let oid = body.unwrap()["variables"]["oid"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let nodes = self.history(&oid);
-            return Ok(reply(
-                200,
-                json!({"data": {"repository": {"object": {"history": {"nodes": nodes}}}}}),
-            ));
-        }
-        if let Some(sha) = path.strip_prefix("/repos/acme/widgets/git/trees/") {
-            let (_, content) = self.read(sha);
-            let entries: Vec<Value> = parse_tree(&content)
-                .unwrap()
-                .into_iter()
-                .map(|e| json!({"path": e.name, "mode": e.api_mode(), "type": e.api_type(), "sha": e.sha}))
-                .collect();
-            return Ok(reply(
-                200,
-                json!({"sha": sha, "tree": entries, "truncated": false}),
-            ));
-        }
-        if let Some(sha) = path.strip_prefix("/repos/acme/widgets/git/blobs/") {
-            let (_, mut content) = self.read(sha);
-            if self.tampered.iter().any(|t| t == sha) {
-                content.push(b'!');
-            }
-            return Ok(reply(
-                200,
-                json!({"sha": sha, "content": wrapped_base64(&content), "encoding": "base64"}),
-            ));
-        }
-        Ok(reply(
-            404,
-            json!({"message": format!("unhandled {method} {path}")}),
-        ))
-    }
-}
-
-fn wrapped_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                TABLE[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out.as_bytes()
-        .chunks(60)
-        .map(|line| format!("{}\n", std::str::from_utf8(line).unwrap()))
-        .collect()
 }
 
 /// An empty repository: just the `objects` directory a git dir needs to be recognised.
