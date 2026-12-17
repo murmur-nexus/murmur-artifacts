@@ -516,13 +516,17 @@ fn a_rewritten_branch_stops_at_the_held_commit_it_reaches() {
     assert_fsck_clean(&source.git, &clone);
 }
 
-/// A `shallow` line naming a commit the clone cannot read is `repo_unreadable`, with nothing
-/// written.
+/// A `shallow` line naming an object the clone holds that is not a commit is
+/// `repo_unreadable`, with nothing written.
 #[test]
 fn a_shallow_commit_the_clone_cannot_read_is_repo_unreadable() {
     let source = source();
     let (_parent, clone) = source.clone(50);
-    let unreadable = "0123456789abcdef0123456789abcdef01234567";
+    let unreadable = source.git.run(
+        &clone,
+        &["rev-parse", &format!("{}^{{tree}}", source.c[57])],
+    );
+    let unreadable = unreadable.as_str();
     fs::write(clone.join(".git/shallow"), format!("{unreadable}\n")).unwrap();
     let loose_before = loose_objects(&clone);
     let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
@@ -535,6 +539,104 @@ fn a_shallow_commit_the_clone_cannot_read_is_repo_unreadable() {
     );
     assert_eq!(loose_objects(&clone), loose_before);
     assert!(!clone.join(".git/refs/remotes/origin/main").exists());
+}
+
+/// A `shallow` line naming a commit the clone does not hold — what a fetch interrupted after
+/// recording its new edge leaves — is skipped: the fetch goes on as if the line were absent.
+#[test]
+fn a_shallow_line_naming_an_absent_commit_is_skipped() {
+    let source = source();
+    let (_parent, clone) = source.clone(50);
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let mut shallow = fs::read_to_string(clone.join(".git/shallow")).unwrap();
+    shallow.push_str(&format!("{absent}\n"));
+    fs::write(clone.join(".git/shallow"), &shallow).unwrap();
+    let loose_before = loose_objects(&clone);
+    let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
+
+    let value = fetch(&mut mirror, &clone, "main");
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert_eq!(
+        commits_written(&clone, &loose_before),
+        set(&[&source.c[58], &source.c[59], &source.c[60]])
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/shallow")).unwrap(),
+        shallow
+    );
+    assert_fsck_clean(&source.git, &clone);
+}
+
+/// A remote branch whose tip the clone lacks but whose history lies at or below the clone's
+/// shallow boundary — a stale or already merged branch — is fetched as a new shallow edge: the
+/// tip is taken with the trees and blobs the clone lacks, listed in `shallow`, and the
+/// remote-tracking ref then names a commit the clone holds.
+///
+/// The count is checked against the objects of the tip's tree the clone lacked, not against
+/// `git rev-list --objects HEAD..origin/stale`: the tip is not connected to `HEAD` there, and
+/// `rev-list` subtracts only the trees of the excluded commits it meets as parents, so it also
+/// names objects `HEAD`'s tree holds.
+fn a_tip_below_the_boundary(depth: u32, n: usize) {
+    let source = source();
+    let tip = &source.c[n];
+    let (_parent, clone) = source.clone(depth);
+    let shallow_before = fs::read_to_string(clone.join(".git/shallow")).unwrap();
+    let loose_before = loose_objects(&clone);
+    let lacked: BTreeSet<String> = {
+        let git_dir = clone.join(".git");
+        let store = ObjectStore::open(&git_dir).unwrap();
+        let root = format!("{tip}^{{tree}}");
+        std::iter::once(source.git.run(source.dir.path(), &["rev-parse", &root]))
+            .chain(
+                source
+                    .git
+                    .run(source.dir.path(), &["ls-tree", "-r", "-t", tip])
+                    .lines()
+                    .map(|line| line.split_whitespace().nth(2).unwrap().to_string()),
+            )
+            .filter(|sha| !store.contains(sha))
+            .collect()
+    };
+    assert!(!lacked.is_empty());
+    let mut mirror = Mirror::new(source.git_dir(), &source.c[60]);
+    mirror.refs.insert("stale".to_string(), tip.clone());
+
+    let value = fetch(&mut mirror, &clone, "stale");
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert_eq!(value["head_sha"], json!(tip));
+    assert!(value["objects_written"].as_u64().unwrap() > 0, "{value}");
+    assert_eq!(commits_written(&clone, &loose_before), set(&[tip]));
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/refs/remotes/origin/stale")).unwrap(),
+        format!("{tip}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(clone.join(".git/shallow")).unwrap(),
+        format!("{shallow_before}{tip}\n")
+    );
+    let written: BTreeSet<String> = loose_objects(&clone)
+        .difference(&loose_before)
+        .filter(|sha| *sha != tip)
+        .cloned()
+        .collect();
+    assert_eq!(written, lacked);
+    assert_eq!(value["objects_written"], json!(1 + lacked.len()), "{value}");
+    assert_fsck_clean(&source.git, &clone);
+}
+
+#[test]
+fn a_tip_on_a_depth_1_boundary_is_fetched_as_a_new_shallow_edge() {
+    a_tip_below_the_boundary(1, 56);
+}
+
+#[test]
+fn a_tip_below_a_depth_50_boundary_is_fetched_as_a_new_shallow_edge() {
+    a_tip_below_the_boundary(50, 3);
+}
+
+#[test]
+fn a_tip_below_a_depth_1_boundary_is_fetched_as_a_new_shallow_edge() {
+    a_tip_below_the_boundary(1, 3);
 }
 
 /// A merge whose first parent `c3` lies below the boundary and whose second parent `c60` is
@@ -697,5 +799,72 @@ fn a_write_that_fails_part_way_leaves_no_object_naming_a_missing_one() {
         let value = fetch(&mut mirror, &clone, "main");
         assert_eq!(value["ok"], json!(true), "{blocked}: {value}");
         assert_fsck_clean(&git, &clone);
+    }
+}
+
+/// S4's fetch, with its new shallow edge `s1`, interrupted by an unwritable `shallow.lock` and
+/// by each fetched commit's unwritable fan-out directory in turn: the clone stays connected, and
+/// a retry records the edge and succeeds.
+#[test]
+fn an_interrupted_fetch_with_a_new_shallow_edge_is_completed_by_a_retry() {
+    let source = source();
+    let (s1, s2, merge) = &source.s4;
+    let commits = [
+        &source.c[58],
+        &source.c[59],
+        &source.c[60],
+        &source.c[61],
+        s1,
+        s2,
+        merge,
+    ];
+    let blocks = std::iter::once(None).chain(commits.iter().map(|sha| Some(*sha)));
+    for blocked in blocks {
+        let (_parent, clone) = source.clone(50);
+        let shallow_before = fs::read_to_string(clone.join(".git/shallow")).unwrap();
+        let block = match blocked {
+            // A directory where the lock file belongs makes the `shallow` write fail.
+            None => {
+                let lock = clone.join(".git/shallow.lock");
+                fs::create_dir(&lock).unwrap();
+                lock
+            }
+            // A plain file where the commit's fan-out directory belongs makes its write fail.
+            Some(sha) => {
+                let shard = clone.join(".git/objects").join(&sha[..2]);
+                assert!(!shard.exists(), "{sha}'s fan-out directory already exists");
+                fs::write(&shard, b"").unwrap();
+                shard
+            }
+        };
+        let label = blocked.map_or("shallow.lock", String::as_str);
+        let mut mirror = Mirror::new(source.git_dir(), merge);
+
+        let value = fetch(&mut mirror, &clone, "main");
+        assert_eq!(
+            value["error_kind"],
+            json!("repo_unwritable"),
+            "{label}: {value}"
+        );
+        assert!(!clone.join(".git/refs/remotes/origin/main").exists());
+        if block.is_dir() {
+            fs::remove_dir(&block).unwrap();
+        } else {
+            fs::remove_file(&block).unwrap();
+        }
+        assert_fsck_clean(&source.git, &clone);
+
+        let value = fetch(&mut mirror, &clone, "main");
+        assert_eq!(value["ok"], json!(true), "{label}: {value}");
+        assert_eq!(
+            fs::read_to_string(clone.join(".git/shallow")).unwrap(),
+            format!("{shallow_before}{s1}\n"),
+            "{label}"
+        );
+        assert_eq!(
+            fs::read_to_string(clone.join(".git/refs/remotes/origin/main")).unwrap(),
+            format!("{merge}\n")
+        );
+        assert_fsck_clean(&source.git, &clone);
     }
 }

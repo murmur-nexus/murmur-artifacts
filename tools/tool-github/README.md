@@ -319,6 +319,10 @@ The walk back from the tip follows every parent of a merge commit and stops at:
 - a shallow clone's boundary: the parents of the commits `.git/shallow` lists
 - any commit that, in the history GitHub returned, is an ancestor of either
 
+The branch tip itself is never skipped this way. A tip the local repository lacks is fetched even
+when it lies at or below the boundary, as a stale or already merged branch can, and becomes a new
+edge of the shallow clone.
+
 So a `git clone --depth 1` a few commits behind fetches only those commits, never the history
 below its boundary. When a fetched commit is older than the part of the boundary's history GitHub
 has returned, such as the first commit of a side branch that forked long ago, the boundary's
@@ -326,8 +330,10 @@ history is read further back, past that commit's date, before the fetch decides 
 commit lies below the boundary.
 
 A fetched commit whose parents are all cut off that way, such as the first commit of a merged
-side branch that forked below the boundary, is added to `.git/shallow` before the ref moves, so
-`git fsck` stays clean. git ignores every parent of a commit `.git/shallow` lists, so a merge
+side branch that forked below the boundary, is added to `.git/shallow` after the trees and blobs
+are written and before the first commit is, so `git fsck` stays clean even when a write fails part
+way, and a retry completes the fetch. A `.git/shallow` line naming a commit the repository lacks,
+which such a failure can leave, is ignored, as git ignores it. git ignores every parent of a commit `.git/shallow` lists, so a merge
 with one parent fetched or held and another below the boundary is never listed there: that
 parent is fetched too and listed in its place, and the clone's history stays connected to the
 fetched tip. A fetch that cuts no parent leaves `.git/shallow` as it was.
@@ -861,7 +867,7 @@ Not changed:
 | `tests/ci_runs.rs` | `run_list`, `run_jobs`, `job_log` and `run_rerun_failed` against a fake that records every request and download: the redirect rules, the cut, `log_host_not_allowed`, and the `allow_rerun` gate |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
-| `tests/fetch_shallow.rs` | fetch into a `git clone --depth` a few commits behind takes exactly what `git rev-list --objects` names, merges and side branches forking below the boundary included, and leaves `git fsck --connectivity-only` clean. Builds its repositories with the system `git` at test time |
+| `tests/fetch_shallow.rs` | fetch into a `git clone --depth` a few commits behind takes exactly what `git rev-list --objects` names, merges, side branches forking below the boundary, a tip below the boundary and a retry after a failed write included, and leaves `git fsck --connectivity-only` clean. Builds its repositories with the system `git` at test time |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
 | `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, per-owner routing with the request record, and a fetch with several requests in flight through a slow fake. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |

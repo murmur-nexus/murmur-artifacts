@@ -1196,8 +1196,9 @@ fn resolve_git_dir(repo_path: &Path) -> PathBuf {
 /// call spends, far above what a branch gains between two fetches.
 const MAX_FETCH_COMMITS: usize = 10_000;
 
-/// Objects a fetch has rebuilt and verified, written only once all of them are and in the order
-/// [`Fetched::write_order`] gives, then the `shallow` lines, and the remote-tracking ref last.
+/// Objects a fetch has rebuilt and verified, written only once all of them are: the trees and
+/// blobs in the order [`Fetched::write_order`] gives, then the `shallow` lines, then the
+/// commits, and the remote-tracking ref last.
 struct Fetched<'a> {
     repo: &'a str,
     git_dir: &'a Path,
@@ -1225,6 +1226,10 @@ struct Fetched<'a> {
 /// committer date is not newer than what the boundary's unexplored history may hold could still
 /// be such an ancestor, so the boundary's history is paged back past that date before the walk
 /// is final.
+///
+/// The branch tip is the exception: one the repository lacks is always taken, even at or below
+/// the boundary — a stale or already merged branch — and, its parents being cut, it becomes a
+/// new edge of the shallow clone.
 ///
 /// A taken commit with one parent held or taken and another below the boundary also takes that
 /// cut parent: git ignores every parent of a commit its `shallow` file lists, so only a commit
@@ -1268,7 +1273,9 @@ fn committer_time(commit: &RemoteCommit) -> Option<i64> {
 impl CommitWalk {
     /// An empty graph for the repository `store` holds, its shallow boundary read from
     /// `<git_dir>/shallow`: each listed commit is read from the store for its parents and
-    /// committer time, and one the store cannot read is `repo_unreadable`.
+    /// committer time. A listed sha the store does not contain is skipped, as git does — a fetch
+    /// interrupted after recording its new edge leaves one; a listed object the store holds but
+    /// cannot read as a commit is `repo_unreadable`.
     fn open(git_dir: &Path, store: &ObjectStore<'_>) -> Result<Self, Response> {
         let shallow = write::read_shallow(git_dir).map_err(|e| {
             failure(
@@ -1278,7 +1285,7 @@ impl CommitWalk {
             )
         })?;
         let mut boundary: HashMap<String, i64> = HashMap::new();
-        for sha in &shallow {
+        for sha in shallow.iter().filter(|sha| store.contains(sha)) {
             let unreadable = || {
                 failure(
                     kind::REPO_UNREADABLE,
@@ -1361,7 +1368,8 @@ impl CommitWalk {
         let mut visited = HashSet::new();
         let mut stack = vec![tip];
         while let Some(sha) = stack.pop() {
-            if !visited.insert(sha) || excluded.contains(sha) || store.contains(sha) {
+            if !visited.insert(sha) || (sha != tip && excluded.contains(sha)) || store.contains(sha)
+            {
                 continue;
             }
             let Some((sha, commit)) = self.known.get_key_value(sha) else {
@@ -1574,8 +1582,12 @@ impl Fetched<'_> {
 
     /// Every fetched object, each after every fetched object it names: all blobs, then the
     /// trees with each subtree before the trees containing it, then the commits with each
-    /// parent before its children. A write interrupted part way leaves no written object that
-    /// names one still missing, so a later fetch may treat everything written as complete.
+    /// parent before its children. `fetch` records the new shallow edge ([`Fetched::grafts`])
+    /// between the last tree and the first commit, so a write interrupted part way leaves no
+    /// written object that names one still missing and no written commit whose cut parent is
+    /// unlisted, and a later fetch may treat everything written as complete. Such a write can
+    /// leave a `shallow` line naming a commit not yet written, which git and
+    /// [`CommitWalk::open`] skip.
     fn write_order(&self) -> Vec<(ObjectKind, &str, &[u8])> {
         let blobs = self
             .contents
@@ -1715,22 +1727,33 @@ fn fetch(
     let trees = fetched.commits_from(&tip, transport)?;
     fetched.contents_of(trees, transport)?;
 
-    // Everything is verified.
+    // Everything is verified. The shallow clone's new edge is recorded after the trees and blobs
+    // and before the first commit, so no written commit ever lacks its `shallow` line.
     let objects = fetched.contents.len() + fetched.commits.len();
-    for (object_kind, sha, content) in fetched.write_order() {
-        write::write_loose(&git_dir, object_kind, sha, content).map_err(|e| {
-            failure(
-                kind::REPO_UNWRITABLE,
-                format!(
-                    "could not write {} {sha} into {}: {e}",
-                    object_kind.as_str(),
-                    git_dir.display()
-                ),
-                Map::new(),
-            )
-        })?;
-    }
+    let order = fetched.write_order();
+    let first_commit = order
+        .iter()
+        .position(|(object_kind, _, _)| *object_kind == ObjectKind::Commit)
+        .unwrap_or(order.len());
+    let (contents, commits) = order.split_at(first_commit);
+    let write_all = |objects: &[(ObjectKind, &str, &[u8])]| -> Result<(), Response> {
+        for &(object_kind, sha, content) in objects {
+            write::write_loose(&git_dir, object_kind, sha, content).map_err(|e| {
+                failure(
+                    kind::REPO_UNWRITABLE,
+                    format!(
+                        "could not write {} {sha} into {}: {e}",
+                        object_kind.as_str(),
+                        git_dir.display()
+                    ),
+                    Map::new(),
+                )
+            })?;
+        }
+        Ok(())
+    };
 
+    write_all(contents)?;
     write::add_shallow(&git_dir, &fetched.grafts).map_err(|e| {
         failure(
             kind::REPO_UNWRITABLE,
@@ -1741,6 +1764,7 @@ fn fetch(
             Map::new(),
         )
     })?;
+    write_all(commits)?;
 
     let remote_ref = format!("refs/remotes/{}/{branch}", input.remote);
     let previous = write::read_ref(&git_dir, &remote_ref);
