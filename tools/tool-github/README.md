@@ -291,7 +291,7 @@ commits ahead of the local repository is refused with `operation_not_allowed`.
 | `pr_create` | Opens a pull request from `head` into `base`. `draft: true` opens it as a draft |
 | `pr_edit` | Changes an existing pull request's title, body or both with one `PATCH /repos/{repo}/pulls/{n}` carrying only the fields given |
 | `pr_view` | Reads one pull request: its title, body, branches, draft flag, mergeability, head SHA, whether and when it was merged, reviews, check runs and commit statuses, conversation comments, and how many of its commits are unsigned. A part that cannot be read is left out and listed in `missing` (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) |
-| `pr_list` | Lists pull requests, filtered by `state`, `head` and `base`, with one request. Each item carries its `head_sha`, `url`, `merged` and `merged_at`. A merged pull request is `state: closed` with `merged: true`; one closed without merging is `state: closed` with `merged: false`. GitHub has no `merged` filter: list with `state: closed` and read `merged` |
+| `pr_list` | Lists pull requests, filtered by `state`, `head` and `base`, with one request. Each item carries its `head_sha`, `url`, `merged` and `merged_at`. A merged pull request is `state: closed` with `merged: true`; one closed without merging is `state: closed` with `merged: false`. GitHub has no `merged` filter: list with `state: closed` and read `merged`. Give `head` as `owner:branch`: GitHub ignores a bare branch name and lists every pull request |
 | `pr_merge` | Merges one pull request, if `allow_merge` and `merge_methods` allow it |
 
 ### Body from a file
@@ -405,6 +405,7 @@ whose `commit.verification.verified` is not `true`, a commit with no verificatio
 | Comments read | 1,000: ten pages of 100; a further page is read only after a full one |
 | Commits counted | 250, GitHub's own limit for this list: three pages of 100 |
 | Check runs read | The first 30, GitHub's default page |
+| Commit statuses read | The first 100 contexts, from one page |
 
 If any page of comments or commits fails, the whole part is missing. A page that answers 200 with
 something other than a list counts as an empty page.
