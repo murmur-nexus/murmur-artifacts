@@ -399,6 +399,28 @@ pub fn check_runs_path(repo: &str, head_sha: &str) -> String {
     format!("{}/commits/{head_sha}/check-runs", repo_base(repo))
 }
 
+/// The head commit's combined status, whose `statuses` holds the latest status per context.
+pub fn combined_status_path(repo: &str, head_sha: &str) -> String {
+    format!("{}/commits/{head_sha}/status?per_page=100", repo_base(repo))
+}
+
+/// One page of a pull request's conversation comments, oldest first. GitHub keeps these on
+/// the issue the pull request is; inline review comments live elsewhere.
+pub fn issue_comments_path(repo: &str, number: u64, per_page: usize, page: usize) -> String {
+    format!(
+        "{}/issues/{number}/comments?per_page={per_page}&page={page}",
+        repo_base(repo)
+    )
+}
+
+/// One page of a pull request's commits. GitHub lists at most 250.
+pub fn pr_commits_path(repo: &str, number: u64, per_page: usize, page: usize) -> String {
+    format!(
+        "{}/pulls/{number}/commits?per_page={per_page}&page={page}",
+        repo_base(repo)
+    )
+}
+
 pub fn merge_pr_path(repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}/merge", repo_base(repo))
 }
@@ -443,6 +465,10 @@ pub struct PullRequest {
     pub head_repo: Option<String>,
     /// The base repository's default branch (`base.repo.default_branch`).
     pub default_branch: Option<String>,
+    /// When the PR was merged (`merged_at`), `None` when it was not or the value is not a
+    /// string. Both `GET .../pulls/{number}` and the list endpoint carry it, so it is the one
+    /// test of "merged" every op shares.
+    pub merged_at: Option<String>,
 }
 
 pub fn parse_pull_request(body: &Value) -> Result<PullRequest, String> {
@@ -489,6 +515,7 @@ pub fn parse_pull_request(body: &Value) -> Result<PullRequest, String> {
         merge_commit_sha: optional_text(body.get("merge_commit_sha")),
         head_repo: optional_text(head.pointer("/repo/full_name")),
         default_branch: optional_text(base.pointer("/repo/default_branch")),
+        merged_at: optional_text(body.get("merged_at")),
     })
 }
 
@@ -588,6 +615,40 @@ mod tests {
             path,
             "/repos/acme/widgets/pulls?state=open&head=acme%3Afeature"
         );
+    }
+
+    #[test]
+    fn builds_the_status_comment_and_commit_paths_with_their_page_sizes() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            combined_status_path("acme/widgets", &sha),
+            format!("/repos/acme/widgets/commits/{sha}/status?per_page=100")
+        );
+        assert_eq!(
+            issue_comments_path("acme/widgets", 7, 100, 2),
+            "/repos/acme/widgets/issues/7/comments?per_page=100&page=2"
+        );
+        assert_eq!(
+            pr_commits_path("acme/widgets", 7, 100, 3),
+            "/repos/acme/widgets/pulls/7/commits?per_page=100&page=3"
+        );
+    }
+
+    #[test]
+    fn merged_at_is_read_only_when_it_is_a_string() {
+        let mut body = json!({
+            "number": 7, "state": "closed", "merged_at": "2026-12-01T10:00:00Z",
+            "head": {"sha": "a".repeat(40), "ref": "feature-x"},
+            "base": {"ref": "main"},
+        });
+        let pr = parse_pull_request(&body).unwrap();
+        assert_eq!(pr.merged_at.as_deref(), Some("2026-12-01T10:00:00Z"));
+        for odd in [Value::Null, json!(1), json!(true)] {
+            body["merged_at"] = odd;
+            assert_eq!(parse_pull_request(&body).unwrap().merged_at, None);
+        }
+        body.as_object_mut().unwrap().remove("merged_at");
+        assert_eq!(parse_pull_request(&body).unwrap().merged_at, None);
     }
 
     #[test]

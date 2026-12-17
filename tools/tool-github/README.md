@@ -16,7 +16,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.13.0
+mur install -g murmur/tool-github@0.14.0
 ```
 
 ## Binding the token
@@ -27,7 +27,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.13.0
+    version: 0.14.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -50,7 +50,7 @@ The token needs these permissions on the pinned repo:
 
 | Token | Permissions |
 |---|---|
-| Fine-grained (recommended), limited to the pinned repo | Contents: read and write (`push`, `fetch`); Pull requests: read and write (`pr_*`); Metadata: read |
+| Fine-grained (recommended), limited to the pinned repo | Contents: read and write (`push`, `fetch`); Pull requests: read and write (`pr_*`); Metadata: read; optionally Commit statuses: read (the commit statuses in `pr_view`'s `checks`) |
 | Classic | `repo` |
 
 An entry with no `gateway:` sends nothing. Every call returns `gateway_missing`:
@@ -107,7 +107,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.13.0
+    version: 0.14.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -290,8 +290,8 @@ commits ahead of the local repository is refused with `operation_not_allowed`.
 |---|---|
 | `pr_create` | Opens a pull request from `head` into `base`. `draft: true` opens it as a draft |
 | `pr_edit` | Changes an existing pull request's title, body or both with one `PATCH /repos/{repo}/pulls/{n}` carrying only the fields given |
-| `pr_view` | Reads one pull request: its title, body, branches, draft flag, mergeability, head SHA, reviews and check runs. A reviews or check-runs part that cannot be read is `null` and listed in `missing` (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) |
-| `pr_list` | Lists pull requests, filtered by `state`, `head` and `base` |
+| `pr_view` | Reads one pull request: its title, body, branches, draft flag, mergeability, head SHA, whether and when it was merged, reviews, check runs and commit statuses, conversation comments, and how many of its commits are unsigned. A part that cannot be read is left out and listed in `missing` (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) |
+| `pr_list` | Lists pull requests, filtered by `state`, `head` and `base`, with one request. Each item carries its `head_sha`, `url`, `merged` and `merged_at`. A merged pull request is `state: closed` with `merged: true`; one closed without merging is `state: closed` with `merged: false`. GitHub has no `merged` filter: list with `state: closed` and read `merged`. Give `head` as `owner:branch`: GitHub ignores a bare branch name and lists every pull request |
 | `pr_merge` | Merges one pull request, if `allow_merge` and `merge_methods` allow it |
 
 ### Body from a file
@@ -337,27 +337,30 @@ or `squash` commit is built by the tool instead, as described in
 
 ### What pr_view needs from the token
 
-`pr_view` sends three requests, in this order. Each answers some of its output fields:
+`pr_view` sends six kinds of request, in this order. Each answers some of its output fields:
 
 | Fields | Request | Fine-grained | Classic |
 |---|---|---|---|
-| `number`, `state`, `mergeable`, `mergeable_state`, `draft`, `head_sha`, `head_ref`, `base_ref`, `title`, `body`, `url` | `GET /repos/{repo}/pulls/{n}` | Pull requests: read (Contents: read also suffices) | `repo` |
+| `number`, `state`, `merged`, `merged_at`, `mergeable`, `mergeable_state`, `draft`, `head_sha`, `head_ref`, `base_ref`, `title`, `body`, `url` | `GET /repos/{repo}/pulls/{n}` | Pull requests: read (Contents: read also suffices) | `repo` |
 | `reviews` | `GET /repos/{repo}/pulls/{n}/reviews` | Pull requests: read | `repo` |
-| `checks` | `GET /repos/{repo}/commits/{head_sha}/check-runs` | None on a private repo (see below) | `repo` |
+| `checks`, its check runs | `GET /repos/{repo}/commits/{head_sha}/check-runs` | Checks: read, which a fine-grained token cannot hold (see below) | `repo` |
+| `checks`, its commit statuses | `GET /repos/{repo}/commits/{head_sha}/status?per_page=100` | Commit statuses: read | `repo` |
+| `comments` | `GET /repos/{repo}/issues/{n}/comments?per_page=100&page=N` | Pull requests: read (Issues: read also suffices) | `repo` |
+| `unverified_commits` | `GET /repos/{repo}/pulls/{n}/commits?per_page=100&page=N` | Pull requests: read | `repo` |
 
 Only the pull request itself is essential. If its request fails, the call fails with that
-request's `error_kind`, and nothing further is sent. A reviews or check-runs request that fails
-for any reason (a 403, a 404, a rate limit, a 5xx, a redirect, a transport error or an
-unparsable body) leaves that field `null`. The call still passes, and an entry naming the field
-is added to `missing`, which is always present and `[]` when every field was read:
+request's `error_kind`, and nothing further is sent. Any other request that fails for any reason
+(a 403, a 404, a rate limit, a 5xx, a redirect, a transport error or an unparsable body) leaves
+its part out. The call still passes, and an entry naming the field is added to `missing`, which
+is always present and `[]` when every part was read:
 
 | Key | Holds |
 |---|---|
-| `field` | `reviews` or `checks` |
-| `error_kind` | The kind the call would have failed with had the field been essential |
+| `field` | `reviews`, `checks`, `comments` or `unverified_commits` |
+| `error_kind` | The kind the call would have failed with had the part been essential |
 | `message` | That failure's message, GitHub's `errors` list included |
 | `http_status` | GitHub's HTTP status; absent for a transport error, a redirect or an unparsable body |
-| `needs` | The permission the field's request needs: `Pull requests: read` or `Checks: read` |
+| `needs` | The permission the part's request needs: `Pull requests: read`, `Checks: read` or `Commit statuses: read` |
 
 ```json
 {"field": "checks", "error_kind": "upstream_forbidden", "http_status": 403,
@@ -365,14 +368,49 @@ is added to `missing`, which is always present and `[]` when every field was rea
  "needs": "Checks: read"}
 ```
 
-The summary names each missing field, as in
-`PR #1 is open; missing checks (HTTP 403, needs Checks: read)`.
+The summary names each missing part, as in
+`PR #1 is open; missing checks (HTTP 403, needs Checks: read)`. A merged pull request reads
+`PR #1 is merged` in place of `PR #1 is closed`.
+
+| Field | When its request fails |
+|---|---|
+| `reviews` | `null` |
+| `checks` | Holds whichever of check runs and commit statuses was read; `null` only when neither was |
+| `comments` | `null` |
+| `unverified_commits` | `null` |
+
+`checks` comes from two requests, and each adds its own `checks` entry to `missing` when it
+fails. A `checks` list can therefore be incomplete: `missing`, not `checks: null`, says whether
+it is. Check runs come first, as `kind: "check_run"`, then commit statuses, as `kind: "status"`:
+
+| Commit status `state` | `checks` entry |
+|---|---|
+| `pending` | `{name: <context>, kind: "status", status: "pending", conclusion: null}` |
+| `success`, `failure` or `error` | `{name: <context>, kind: "status", status: "completed", conclusion: <state>}` |
 
 Checks: read is GitHub's own name for the permission the check-runs request needs. GitHub grants
 it to GitHub App tokens, but a fine-grained personal access token has no Checks permission to
-grant. With the recommended token, `checks` is therefore `null` on a private repo, and is read on
-a public one. A classic token with `repo` reads check runs. `mergeable_state` needs no extra
-permission and summarises what the checks mean for merging:
+grant. With the recommended token, check runs are therefore never read on a private repo, and
+are read on a public one. Add Commit statuses: read to that token and `checks` holds the head
+commit's commit statuses, still with a `checks` entry in `missing` for the check runs. GitHub
+Actions reports through check runs, not commit statuses. A classic token with `repo` reads both.
+
+`comments` holds the pull request's conversation comments, oldest first, as
+`[{user, body, created_at}]`: the comments `gh pr comment` and `gh pr close --comment` write.
+Inline review comments are not included. `unverified_commits` counts the pull request's commits
+whose `commit.verification.verified` is not `true`, a commit with no verification included.
+
+| Limit | Value |
+|---|---|
+| Comments read | 1,000: ten pages of 100; a further page is read only after a full one |
+| Commits counted | 250, GitHub's own limit for this list: three pages of 100 |
+| Check runs read | The first 30, GitHub's default page |
+| Commit statuses read | The first 100 contexts, from one page |
+
+If any page of comments or commits fails, the whole part is missing. A page that answers 200 with
+something other than a list counts as an empty page.
+
+`mergeable_state` needs no extra permission and summarises what the checks mean for merging:
 
 | `mergeable_state` | Means |
 |---|---|
@@ -384,8 +422,6 @@ permission and summarises what the checks mean for merging:
 | `draft` | The pull request is a draft |
 | `has_hooks` | Mergeable, its checks pass, and the repo has pre-receive hooks |
 | `unknown` | GitHub has not determined it yet; ask again shortly |
-
-The tool never reads commit statuses.
 
 ## Commit identity
 
@@ -493,8 +529,8 @@ A success returns `data` as compact JSON with `"ok": true`:
 | `fetch` | `branch`, `remote_ref`, `head_sha`, `previous_sha` (the ref's earlier value, or `null`), `objects_written` |
 | `pr_create` | `number`, `url`, `head_sha`; with `body_file`, also `body_file`, `body_bytes`, `body_verified: true` |
 | `pr_edit` | `number`, `url`, `head_sha`, `state`; with `body_file`, also `body_file`, `body_bytes`, `body_verified: true` |
-| `pr_view` | `number`, `state`, `title`, `body` (`""` when the PR has none), `url`, `head_ref`, `base_ref`, `draft`, `mergeable` (`true`, `false` or `null`), `mergeable_state` (a string, or `null`), `head_sha`, `reviews` (`[{user, state}]`, or `null`), `checks` (`[{name, status, conclusion}]`, or `null`), `missing` (always present, `[]` when complete) |
-| `pr_list` | `prs` |
+| `pr_view` | `number`, `state` (GitHub's `open` or `closed`), `merged` (`true` when GitHub records a merge time), `merged_at` (GitHub's timestamp, or `null`), `title`, `body` (`""` when the PR has none), `url`, `head_ref`, `base_ref`, `draft`, `mergeable` (`true`, `false` or `null`), `mergeable_state` (a string, or `null`), `head_sha`, `reviews` (`[{user, state}]`, or `null`), `checks` (`[{name, kind, status, conclusion}]`, `kind` being `check_run` or `status`; `null` only when neither part was read), `comments` (`[{user, body, created_at}]`, oldest first, or `null`), `unverified_commits` (a count, or `null`), `missing` (always present, `[]` when complete) |
+| `pr_list` | `prs`: `[{number, state, title, head_ref, base_ref, head_sha, merged, merged_at, url}]` |
 | `pr_merge` | `merged`, `merge_sha`, `trailer` (the trailer line sent, or `null`), `identity` (`{name, email}`; present only when `commit_identity` is configured, and `null` for a rebase) |
 
 ## Errors
@@ -619,6 +655,7 @@ Not changed:
 |---|---|
 | unit tests (`src/`) | config, input, footer and trailer rules, the object reader and push planner, and source invariants: environment reads limited to the two `MURMUR_*` variables and the owner lookup, the token header built in one function, no GitHub host outside one constant, no predecessor-product name |
 | `tests/ops_scenarios.rs` | every op and `error_kind` against a recording fake, including a fake GitHub that recomputes real git ids |
+| `tests/readme_tables.rs` | this README's `## Output` rows, `pr_view` permission table and `missing` table, and the `murmur.yaml` description, name every key, `field` and `needs` the code emits, taken from running the ops against a fake |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |

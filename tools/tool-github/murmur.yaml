@@ -1,5 +1,5 @@
 name: tool-github
-version: 0.13.0
+version: 0.14.0
 runtime: tool
 implementation: wasm
 description: |
@@ -16,8 +16,8 @@ description: |
     fetch      {repo_path?, branch?, remote?}  -> {branch, remote_ref, head_sha, previous_sha, objects_written}
     pr_create  {title, body? | body_file?, head, base, draft?}  -> {number, url, head_sha, body_file?, body_bytes?, body_verified?}
     pr_edit    {number, title?, body? | body_file?}  -> {number, url, head_sha, state, body_file?, body_bytes?, body_verified?}
-    pr_view    {number}  -> {number, state, mergeable, mergeable_state, draft, head_sha, head_ref, base_ref, title, body, url, checks, reviews, missing}
-    pr_list    {state?, head?, base?}  -> {prs}
+    pr_view    {number}  -> {number, state, merged, merged_at, mergeable, mergeable_state, draft, head_sha, head_ref, base_ref, title, body, url, checks, reviews, comments, unverified_commits, missing}
+    pr_list    {state?, head?, base?}  -> {prs: [{number, state, title, head_ref, base_ref, head_sha, merged, merged_at, url}]}
     pr_merge   {number, expected_head_sha, method?, message?}  -> {merged, merge_sha, trailer, identity?}
 
   Every op also takes repo: the pinned repo the call is for, as owner/name (any case). It is
@@ -58,13 +58,29 @@ description: |
   for review. head is a branch of the pinned repo; a head naming another owner's fork is
   refused with repo_not_allowed. The body is sent as given unless config: sets pr_footer.
 
-  pr_view's checks needs the token's Checks: read, which a fine-grained token cannot hold, so
-  with one checks is null on a private repo; reviews needs Pull requests: read. A reviews or
-  checks request that is refused or fails sets that field to null and adds {field, error_kind,
-  message, http_status?, needs} to missing (always present) instead of failing the call; a
-  failure reading the pull request itself still fails it. mergeable_state (clean, unstable,
-  blocked, dirty, behind, draft, has_hooks, unknown) needs no extra permission and summarises
-  the checks.
+  state is GitHub's own open or closed, in pr_view and in every pr_list item: a merged pull
+  request is state closed with merged true and merged_at its merge time, one closed without
+  merging is closed with merged false and merged_at null. pr_list sends one request however
+  many pull requests it returns; GitHub has no merged filter, so list state closed and read
+  merged. pr_view's summary says "PR #<n> is merged" for a merged pull request.
+
+  pr_view reads the pull request, then five optional parts, each with its own permission:
+  reviews ([{user, state}]; Pull requests: read); the head commit's check runs (Checks: read,
+  which a fine-grained token cannot hold, so never read on a private repo with one) and its
+  commit statuses (Commit statuses: read), together in checks as [{name, kind, status,
+  conclusion}] with kind check_run first, then kind status (a pending status is status pending
+  with conclusion null, any other is status completed with its state as the conclusion);
+  comments, the conversation comments oldest first as [{user, body, created_at}], at most
+  1000 (Pull requests: read); and unverified_commits, how many of the pull request's commits
+  (at most 250) have no verified signature (Pull requests: read). A part whose request is
+  refused or fails adds {field, error_kind, message, http_status?, needs} to missing (always
+  present, [] when complete) instead of failing the call: reviews, comments and
+  unverified_commits are then null, and checks holds whichever of its two parts was read,
+  null only when neither was. missing, not checks: null, says whether checks is complete; with
+  a fine-grained token and Commit statuses: read, checks holds the statuses and missing names
+  the check runs. A failure reading the pull request itself still fails the call.
+  mergeable_state (clean, unstable, blocked, dirty, behind, draft, has_hooks, unknown) needs no
+  extra permission and summarises the checks.
 
   pr_edit changes an existing pull request's title, body or both with one PATCH carrying only
   the fields given; it needs number and at least one of title, body, body_file, and the same
@@ -211,7 +227,7 @@ input_schema:
       description: "pr_view, pr_merge, pr_edit only. The pull request number."
     state:
       type: string
-      description: "pr_list only. Filter by state: open, closed or all."
+      description: "pr_list only. Filter by state: open, closed or all. A merged pull request is closed; there is no merged filter, so read each item's merged."
     method:
       type: string
       description: "pr_merge only. One of merge, squash, rebase. Must be listed under config.merge_methods; defaults to the first one listed."

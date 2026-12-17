@@ -183,11 +183,22 @@ fn sha(c: char) -> String {
     c.to_string().repeat(40)
 }
 
+/// 200 replies for every request `pr_view` sends: the pull request, its reviews, check runs,
+/// combined status, comments and commits.
 fn pr_view_replies(repo: &str) -> Vec<Scripted> {
+    let mut replies = vec![ok(pr_json(7, repo, &sha('a')))];
+    replies.extend(pr_view_tail());
+    replies
+}
+
+/// 200 replies for the five optional requests `pr_view` sends after the pull request.
+fn pr_view_tail() -> Vec<Scripted> {
     vec![
-        ok(pr_json(7, repo, &sha('a'))),
         ok(json!([])),
         ok(json!({"check_runs": []})),
+        ok(json!({"state": "pending", "total_count": 0, "statuses": []})),
+        ok(json!([])),
+        ok(json!([])),
     ]
 }
 
@@ -241,7 +252,7 @@ fn a_mapped_owner_goes_direct_with_its_token_and_never_to_the_gateway() {
     let value = data(&response);
     assert_eq!(value["ok"], json!(true), "{value}");
     assert_eq!(response.status, ops::OpStatus::Passed);
-    assert_eq!(fake.sent.len(), 3);
+    assert_eq!(fake.sent.len(), 6);
     let mut expected_headers = ops::standard_headers(None);
     expected_headers.push(("authorization".to_string(), format!("Bearer {VALUE}")));
     for sent in &fake.sent {
@@ -349,7 +360,7 @@ fn an_unmapped_owner_goes_through_the_gateway_and_never_reads_the_environment() 
     );
     assert_eq!(data(&response)["ok"], json!(true));
     assert_eq!(calls.get(), 0, "the lookup was called");
-    assert_eq!(fake.sent.len(), 3);
+    assert_eq!(fake.sent.len(), 6);
     for sent in &fake.sent {
         assert_eq!(sent.direct_to, None, "{sent:?}");
         assert!(sent.path.starts_with("/repos/acme/widgets/"), "{sent:?}");
@@ -508,7 +519,9 @@ fn a_token_in_a_successful_result_is_redacted() {
     let mut pr = pr_json(7, "globex/gadgets", &sha('a'));
     pr["title"] = json!(format!("title {VALUE}"));
     pr["body"] = json!(format!("body {VALUE}"));
-    let mut fake = RouteFake::new(vec![ok(pr), ok(json!([])), ok(json!({"check_runs": []}))]);
+    let mut replies = vec![ok(pr)];
+    replies.extend(pr_view_tail());
+    let mut fake = RouteFake::new(replies);
     let response = run(
         TWO_OWNERS,
         Some(GATEWAY),
@@ -765,6 +778,9 @@ fn tolerated_pr_view_misses_keep_their_shape_and_add_no_record() {
             json!({"message": "Resource not accessible by integration"}),
         ),
         status(500, json!({"message": "Server Error"})),
+        ok(json!({"state": "pending", "total_count": 0, "statuses": []})),
+        ok(json!([])),
+        ok(json!([])),
     ]);
     let response = run(
         SINGLE,

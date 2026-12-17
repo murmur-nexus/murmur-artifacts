@@ -189,6 +189,9 @@ fn every_request_carries_the_standard_headers_and_a_relative_path() {
         ok(pr_json(1, "open", "a".repeat(40).as_str())),
         ok(json!([])),
         ok(json!({"check_runs": []})),
+        ok(no_statuses()),
+        ok(json!([])),
+        ok(json!([])),
     ]);
     let response = run(
         Some(CONFIG),
@@ -404,6 +407,9 @@ fn pr_view_reports_checks_and_reviews() {
         ok(pr_json(1, "open", "a".repeat(40).as_str())),
         ok(json!([{"user": {"login": "ada"}, "state": "APPROVED"}])),
         ok(json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})),
+        ok(no_statuses()),
+        ok(json!([])),
+        ok(json!([])),
     ]);
     let response = run(
         Some(CONFIG),
@@ -466,13 +472,45 @@ fn raw_json(status: u16, body: Value) -> RawReply {
 
 const PR_VIEW: &str = r#"{"op":"pr_view","number":1}"#;
 
-/// The three paths `pr_view` of PR 1 sends, in order, for a head of `a` × 40.
+/// The six paths `pr_view` of PR 1 sends, in order, for a head of `a` × 40, when the
+/// comments and commits each fit on one page.
 fn pr_view_paths() -> Vec<String> {
     vec![
         "/repos/acme/widgets/pulls/1".to_string(),
         "/repos/acme/widgets/pulls/1/reviews".to_string(),
         format!("/repos/acme/widgets/commits/{}/check-runs", "a".repeat(40)),
+        format!(
+            "/repos/acme/widgets/commits/{}/status?per_page=100",
+            "a".repeat(40)
+        ),
+        comments_path(1),
+        commits_path(1),
     ]
+}
+
+fn comments_path(page: usize) -> String {
+    format!("/repos/acme/widgets/issues/1/comments?per_page=100&page={page}")
+}
+
+fn commits_path(page: usize) -> String {
+    format!("/repos/acme/widgets/pulls/1/commits?per_page=100&page={page}")
+}
+
+/// GitHub's combined status for a head with no statuses.
+fn no_statuses() -> Value {
+    json!({"state": "pending", "total_count": 0, "statuses": []})
+}
+
+/// 200 replies for the three requests `pr_view` sends after check runs: no statuses, no
+/// comments, no commits.
+fn empty_tail() -> Vec<Scripted> {
+    vec![ok(no_statuses()), ok(json!([])), ok(json!([]))]
+}
+
+/// `script` followed by [`empty_tail`].
+fn with_empty_tail(mut script: Vec<Scripted>) -> Vec<Scripted> {
+    script.extend(empty_tail());
+    script
 }
 
 /// `pr_json` plus the two fields only `GET /pulls/{n}` carries.
@@ -508,11 +546,11 @@ fn paths(requests: &[Recorded]) -> Vec<String> {
 
 #[test]
 fn pr_view_with_every_scope_answers_every_field_and_misses_nothing() {
-    let mut fake = Fake::new(vec![
+    let mut fake = Fake::new(with_empty_tail(vec![
         ok(pr_view_json(false, "clean")),
         ok(json!([{"user": {"login": "ada"}, "state": "APPROVED"}])),
         ok(json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})),
-    ]);
+    ]));
     let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
     assert_eq!(response.status, ops::OpStatus::Passed);
     assert_eq!(response.summary, "PR #1 is open");
@@ -525,7 +563,7 @@ fn pr_view_with_every_scope_answers_every_field_and_misses_nothing() {
     );
     assert_eq!(
         value["checks"],
-        json!([{"name": "ci", "status": "completed", "conclusion": "success"}])
+        json!([{"name": "ci", "kind": "check_run", "status": "completed", "conclusion": "success"}])
     );
     assert_eq!(value["number"], json!(1));
     assert_eq!(value["state"], json!("open"));
@@ -541,17 +579,24 @@ fn pr_view_with_every_scope_answers_every_field_and_misses_nothing() {
     assert_eq!(value["base_ref"], json!("main"));
     assert_eq!(value["draft"], json!(false));
     assert_eq!(value["mergeable_state"], json!("clean"));
-    assert_eq!(value.as_object().unwrap().len(), 15, "{value}");
+    assert_eq!(value["merged"], json!(false));
+    assert_eq!(value["merged_at"], Value::Null);
+    assert_eq!(value["comments"], json!([]));
+    assert_eq!(value["unverified_commits"], json!(0));
+    assert_eq!(value.as_object().unwrap().len(), 19, "{value}");
     assert_eq!(paths(&fake.requests()), pr_view_paths());
     assert!(fake.requests().iter().all(|r| r.method == "GET"));
 }
 
 #[test]
-fn pr_view_without_checks_read_passes_with_checks_null_and_one_missing_entry() {
+fn pr_view_without_checks_read_passes_with_the_statuses_and_one_missing_entry() {
     let mut fake = Fake::new(vec![
         ok(pr_view_json(false, "unstable")),
         ok(json!([{"user": {"login": "ada"}, "state": "APPROVED"}])),
         status(403, checks_forbidden()),
+        ok(json!({"state": "success", "statuses": [{"context": "ci/legacy", "state": "success"}]})),
+        ok(json!([])),
+        ok(json!([])),
     ]);
     let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
     assert_eq!(response.status, ops::OpStatus::Passed);
@@ -565,7 +610,12 @@ fn pr_view_without_checks_read_passes_with_checks_null_and_one_missing_entry() {
     assert_eq!(value["head_sha"], json!("a".repeat(40)));
     assert_eq!(value["mergeable_state"], json!("unstable"));
     assert_eq!(value["reviews"][0]["state"], json!("APPROVED"));
-    assert_eq!(value["checks"], Value::Null);
+    assert_eq!(
+        value["checks"],
+        json!([{"name": "ci/legacy", "kind": "status", "status": "completed",
+                "conclusion": "success"}]),
+        "with check runs refused, checks still holds the statuses that were read"
+    );
     assert_eq!(value["missing"], json!([checks_forbidden_entry()]));
     assert_eq!(paths(&fake.requests()), pr_view_paths());
     assert_eq!(
@@ -586,14 +636,17 @@ fn pr_view_with_reviews_and_checks_both_refused_misses_both_in_request_order() {
     let mut fake = Fake::new(vec![
         ok(pr_view_json(true, "draft")),
         status(403, refused.clone()),
+        status(403, refused.clone()),
         status(403, refused),
+        ok(json!([])),
+        ok(json!([])),
     ]);
     let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
     assert_eq!(response.status, ops::OpStatus::Passed);
     assert_eq!(
         response.summary,
         "PR #1 is open; missing reviews (HTTP 403, needs Pull requests: read), \
-         checks (HTTP 403, needs Checks: read)"
+         checks (HTTP 403, needs Checks: read), checks (HTTP 403, needs Commit statuses: read)"
     );
     let value = data(&response);
     assert_eq!(value["reviews"], Value::Null);
@@ -607,6 +660,8 @@ fn pr_view_with_reviews_and_checks_both_refused_misses_both_in_request_order() {
              "message": message, "needs": "Pull requests: read"},
             {"field": "checks", "error_kind": "upstream_forbidden", "http_status": 403,
              "message": message, "needs": "Checks: read"},
+            {"field": "checks", "error_kind": "upstream_forbidden", "http_status": 403,
+             "message": message, "needs": "Commit statuses: read"},
         ])
     );
     assert_eq!(
@@ -671,7 +726,14 @@ fn pr_view_check_runs_failures_each_leave_checks_null_with_the_fatal_kind_and_me
         ),
     ];
     for (name, reply, expected_kind, expected_status) in cases {
-        let mut fake = RawFake::new(vec![pr(), reviews(), reply]);
+        let mut fake = RawFake::new(vec![
+            pr(),
+            reviews(),
+            reply,
+            raw_json(200, no_statuses()),
+            raw_json(200, json!([])),
+            raw_json(200, json!([])),
+        ]);
         let response = ops::run(
             Some(GATEWAY),
             Some(CONFIG),
@@ -682,7 +744,11 @@ fn pr_view_check_runs_failures_each_leave_checks_null_with_the_fatal_kind_and_me
         assert_eq!(response.status, ops::OpStatus::Passed, "{name}");
         let value = data(&response);
         assert_eq!(value["ok"], json!(true), "{name}");
-        assert_eq!(value["checks"], Value::Null, "{name}");
+        assert_eq!(
+            value["checks"],
+            json!([]),
+            "{name}: the statuses were read, so checks is their (empty) list"
+        );
         assert_eq!(value["reviews"], json!([]), "{name}");
         assert_eq!(fake.paths, pr_view_paths(), "{name}");
         let missing = value["missing"].as_array().unwrap();
@@ -744,11 +810,11 @@ fn pr_view_check_runs_failures_each_leave_checks_null_with_the_fatal_kind_and_me
 
 #[test]
 fn pr_view_a_failed_reviews_request_leaves_reviews_null_and_still_reads_checks() {
-    let mut fake = Fake::new(vec![
+    let mut fake = Fake::new(with_empty_tail(vec![
         ok(pr_view_json(false, "clean")),
         status(500, json!({"message": "Server Error"})),
         ok(json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})),
-    ]);
+    ]));
     let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
     assert_eq!(response.status, ops::OpStatus::Passed);
     assert_eq!(
@@ -773,12 +839,18 @@ fn pr_view_a_200_of_an_unexpected_shape_is_an_empty_list_not_a_missing_part() {
         ok(pr_json(1, "open", &"a".repeat(40))),
         ok(json!({"not": "an array"})),
         ok(json!({"total_count": 0})),
+        ok(json!({"state": "pending", "total_count": 0})),
+        ok(json!({"not": "an array"})),
+        ok(json!("a string")),
     ]);
     let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
     assert_eq!(response.summary, "PR #1 is open");
     let value = data(&response);
     assert_eq!(value["reviews"], json!([]));
     assert_eq!(value["checks"], json!([]));
+    assert_eq!(value["comments"], json!([]));
+    assert_eq!(value["unverified_commits"], json!(0));
+    assert_eq!(paths(&fake.requests()), pr_view_paths());
     assert_eq!(value["missing"], json!([]));
     assert_eq!(value["draft"], json!(false), "absent draft is false");
     assert_eq!(
@@ -794,7 +866,11 @@ fn pr_view_a_null_body_and_odd_draft_and_mergeable_state_types_read_as_their_def
     pr["body"] = Value::Null;
     pr["draft"] = json!("yes");
     pr["mergeable_state"] = json!(7);
-    let mut fake = Fake::new(vec![ok(pr), ok(json!([])), ok(json!({"check_runs": []}))]);
+    let mut fake = Fake::new(with_empty_tail(vec![
+        ok(pr),
+        ok(json!([])),
+        ok(json!({"check_runs": []})),
+    ]));
     let value = data(&run(Some(CONFIG), PR_VIEW, &mut fake, Path::new(".")));
     assert_eq!(value["body"], json!(""));
     assert_eq!(value["draft"], json!(false));
@@ -897,6 +973,792 @@ fn pr_list_sends_query_parameters() {
         fake.requests()[0].path,
         "/repos/acme/widgets/pulls?state=open&base=main"
     );
+}
+
+// ── pr_view: merged, statuses, comments, signatures ──────────────────────────
+
+/// The `pr_view` script for PR 1: the pull request, then `rest` for the five optional
+/// requests and any later pages.
+fn view_script(pr: Value, rest: Vec<Scripted>) -> Vec<Scripted> {
+    let mut script = vec![ok(pr)];
+    script.extend(rest);
+    script
+}
+
+/// 200 replies with no reviews and no check runs, the two requests before the statuses.
+fn no_reviews_or_runs() -> Vec<Scripted> {
+    vec![ok(json!([])), ok(json!({"check_runs": []}))]
+}
+
+fn closed_pr(merged_at: Option<Value>) -> Value {
+    let mut pr = pr_view_json(false, "unknown");
+    pr["state"] = json!("closed");
+    if let Some(merged_at) = merged_at {
+        pr["merged_at"] = merged_at;
+    }
+    pr
+}
+
+#[test]
+fn pr_view_tells_a_merged_pull_request_from_one_closed_without_merging() {
+    let merged_at = "2026-12-01T10:00:00Z";
+    let mut fake = Fake::new(with_empty_tail(view_script(
+        closed_pr(Some(json!(merged_at))),
+        no_reviews_or_runs(),
+    )));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    assert_eq!(response.summary, "PR #1 is merged");
+    let value = data(&response);
+    assert_eq!(value["state"], json!("closed"));
+    assert_eq!(value["merged"], json!(true));
+    assert_eq!(value["merged_at"], json!(merged_at));
+    assert_eq!(value["head_sha"], json!("a".repeat(40)));
+    assert_eq!(value["missing"], json!([]));
+
+    for (name, merged_at) in [
+        ("null", Some(Value::Null)),
+        ("absent", None),
+        ("a number", Some(json!(1_700_000_000))),
+        ("a bool", Some(json!(true))),
+    ] {
+        let mut fake = Fake::new(with_empty_tail(view_script(
+            closed_pr(merged_at),
+            no_reviews_or_runs(),
+        )));
+        let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+        assert_eq!(response.summary, "PR #1 is closed", "{name}");
+        let value = data(&response);
+        assert_eq!(value["state"], json!("closed"), "{name}");
+        assert_eq!(value["merged"], json!(false), "{name}");
+        assert_eq!(value["merged_at"], Value::Null, "{name}");
+    }
+}
+
+#[test]
+fn pr_view_of_a_merged_pull_request_with_a_missing_part_keeps_the_missing_suffix() {
+    let mut fake = Fake::new(view_script(
+        closed_pr(Some(json!("2026-12-01T10:00:00Z"))),
+        vec![
+            ok(json!([])),
+            status(403, checks_forbidden()),
+            ok(no_statuses()),
+            ok(json!([])),
+            ok(json!([])),
+        ],
+    ));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(
+        response.summary,
+        "PR #1 is merged; missing checks (HTTP 403, needs Checks: read)"
+    );
+}
+
+fn list_item(number: u64, state: &str, sha: char, merged_at: Option<&str>) -> Value {
+    let mut pr = pr_json(number, state, &sha.to_string().repeat(40));
+    pr["merged_at"] = json!(merged_at);
+    pr
+}
+
+#[test]
+fn pr_list_tells_merged_from_closed_in_one_request() {
+    let merged_at = "2026-12-01T10:00:00Z";
+    let mut fake = Fake::new(vec![ok(json!([
+        list_item(1, "open", 'a', None),
+        list_item(2, "closed", 'b', Some(merged_at)),
+        list_item(3, "closed", 'c', None),
+    ]))]);
+    let response = run(
+        Some(CONFIG),
+        r#"{"op":"pr_list","state":"closed"}"#,
+        &mut fake,
+        Path::new("."),
+    );
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    assert_eq!(
+        paths(&fake.requests()),
+        ["/repos/acme/widgets/pulls?state=closed"]
+    );
+    let value = data(&response);
+    let prs = value["prs"].as_array().unwrap();
+    assert_eq!(prs.len(), 3);
+    for item in prs {
+        let mut keys: Vec<&str> = item
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "base_ref",
+                "head_ref",
+                "head_sha",
+                "merged",
+                "merged_at",
+                "number",
+                "state",
+                "title",
+                "url"
+            ],
+            "{item}"
+        );
+    }
+    for (item, (number, sha)) in prs.iter().zip([(1, 'a'), (2, 'b'), (3, 'c')]) {
+        assert_eq!(item["number"], json!(number));
+        assert_eq!(item["head_sha"], json!(sha.to_string().repeat(40)));
+        assert_eq!(
+            item["url"],
+            json!(format!("https://github.com/acme/widgets/pull/{number}"))
+        );
+    }
+    assert_eq!(prs[0]["state"], json!("open"));
+    assert_eq!(prs[0]["merged"], json!(false));
+    assert_eq!(prs[1]["state"], json!("closed"));
+    assert_eq!(prs[1]["merged"], json!(true));
+    assert_eq!(prs[1]["merged_at"], json!(merged_at));
+    assert_eq!(prs[2]["state"], json!("closed"));
+    assert_eq!(prs[2]["merged"], json!(false));
+    assert_eq!(prs[2]["merged_at"], Value::Null);
+}
+
+#[test]
+fn pr_list_of_thirty_pull_requests_is_still_one_request() {
+    let items: Vec<Value> = (1..=30)
+        .map(|n| {
+            list_item(
+                n,
+                "closed",
+                'd',
+                (n % 2 == 0).then_some("2026-12-01T10:00:00Z"),
+            )
+        })
+        .collect();
+    let mut fake = Fake::new(vec![ok(json!(items))]);
+    let value = data(&run(
+        Some(CONFIG),
+        r#"{"op":"pr_list","state":"all"}"#,
+        &mut fake,
+        Path::new("."),
+    ));
+    let prs = value["prs"].as_array().unwrap();
+    assert_eq!(prs.len(), 30);
+    assert_eq!(
+        prs.iter().filter(|p| p["merged"] == json!(true)).count(),
+        15
+    );
+    assert_eq!(fake.requests().len(), 1, "never one request per item");
+}
+
+/// `pr_view` of PR 1 whose check runs and combined status answer as given.
+fn view_checks(check_runs: Value, statuses: Value) -> Value {
+    let mut fake = Fake::new(view_script(
+        pr_view_json(false, "clean"),
+        vec![
+            ok(json!([])),
+            ok(check_runs),
+            ok(statuses),
+            ok(json!([])),
+            ok(json!([])),
+        ],
+    ));
+    data(&run(Some(CONFIG), PR_VIEW, &mut fake, Path::new(".")))
+}
+
+#[test]
+fn a_commit_status_with_no_check_run_appears_in_checks() {
+    let value = view_checks(
+        json!({"check_runs": []}),
+        json!({"state": "pending", "statuses": [
+            {"context": "ci/legacy", "state": "success"},
+            {"context": "deploy", "state": "pending"},
+        ]}),
+    );
+    assert_eq!(
+        value["checks"],
+        json!([
+            {"name": "ci/legacy", "kind": "status", "status": "completed", "conclusion": "success"},
+            {"name": "deploy", "kind": "status", "status": "pending", "conclusion": null},
+        ])
+    );
+    assert_eq!(value["missing"], json!([]));
+}
+
+#[test]
+fn check_runs_come_before_statuses_and_every_state_maps() {
+    let value = view_checks(
+        json!({"check_runs": [{"name": "build", "status": "in_progress", "conclusion": null}]}),
+        json!({"state": "failure", "statuses": [
+            {"context": "lint", "state": "failure"},
+            {"context": "deploy", "state": "error"},
+            {"state": "success"},
+            {"context": "odd"},
+        ]}),
+    );
+    assert_eq!(
+        value["checks"],
+        json!([
+            {"name": "build", "kind": "check_run", "status": "in_progress", "conclusion": null},
+            {"name": "lint", "kind": "status", "status": "completed", "conclusion": "failure"},
+            {"name": "deploy", "kind": "status", "status": "completed", "conclusion": "error"},
+            {"name": null, "kind": "status", "status": "completed", "conclusion": "success"},
+            {"name": "odd", "kind": "status", "status": null, "conclusion": null},
+        ])
+    );
+    assert_eq!(value["missing"], json!([]));
+}
+
+fn forbidden_entry(field: &str, needs: &str) -> Value {
+    json!({
+        "field": field,
+        "error_kind": "upstream_forbidden",
+        "http_status": 403,
+        "message": "GitHub answered HTTP 403: Resource not accessible by personal access token",
+        "needs": needs
+    })
+}
+
+#[test]
+fn pr_view_without_comment_access_passes_with_comments_null() {
+    let mut fake = Fake::new(view_script(
+        pr_view_json(false, "clean"),
+        vec![
+            ok(json!([])),
+            ok(json!({"check_runs": []})),
+            ok(no_statuses()),
+            status(403, checks_forbidden()),
+            ok(json!([{"commit": {"verification": {"verified": false}}}])),
+        ],
+    ));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    assert_eq!(
+        response.summary,
+        "PR #1 is open; missing comments (HTTP 403, needs Pull requests: read)"
+    );
+    let value = data(&response);
+    assert_eq!(value["comments"], Value::Null);
+    assert_eq!(
+        value["missing"],
+        json!([forbidden_entry("comments", "Pull requests: read")])
+    );
+    assert_eq!(
+        value["unverified_commits"],
+        json!(1),
+        "the commits are still read"
+    );
+    assert_eq!(paths(&fake.requests()), pr_view_paths());
+}
+
+#[test]
+fn pr_view_without_status_access_keeps_the_check_runs() {
+    let mut fake = Fake::new(view_script(
+        pr_view_json(false, "clean"),
+        vec![
+            ok(json!([])),
+            ok(
+                json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+            ),
+            status(403, checks_forbidden()),
+            ok(json!([])),
+            ok(json!([])),
+        ],
+    ));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    assert_eq!(
+        response.summary,
+        "PR #1 is open; missing checks (HTTP 403, needs Commit statuses: read)"
+    );
+    let value = data(&response);
+    assert_eq!(
+        value["checks"],
+        json!([{"name": "ci", "kind": "check_run", "status": "completed", "conclusion": "success"}])
+    );
+    assert_eq!(
+        value["missing"],
+        json!([forbidden_entry("checks", "Commit statuses: read")])
+    );
+}
+
+#[test]
+fn pr_view_with_check_runs_and_statuses_both_refused_leaves_checks_null() {
+    let mut fake = Fake::new(view_script(
+        pr_view_json(false, "clean"),
+        vec![
+            ok(json!([])),
+            status(403, checks_forbidden()),
+            status(403, checks_forbidden()),
+            ok(json!([])),
+            ok(json!([])),
+        ],
+    ));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    let value = data(&response);
+    assert_eq!(value["checks"], Value::Null);
+    assert_eq!(
+        value["missing"],
+        json!([
+            forbidden_entry("checks", "Checks: read"),
+            forbidden_entry("checks", "Commit statuses: read"),
+        ])
+    );
+    assert_eq!(
+        response.summary,
+        "PR #1 is open; missing checks (HTTP 403, needs Checks: read), \
+         checks (HTTP 403, needs Commit statuses: read)"
+    );
+}
+
+/// Each failure an optional request can meet, with the `error_kind` and `http_status` the
+/// fatal path gives it.
+fn optional_failures() -> Vec<(&'static str, RawReply, &'static str, Option<u16>)> {
+    vec![
+        (
+            "404",
+            raw_json(404, json!({"message": "Not Found"})),
+            "not_found",
+            Some(404),
+        ),
+        (
+            "500",
+            raw_json(500, json!({"message": "Server Error"})),
+            "upstream_error",
+            Some(500),
+        ),
+        (
+            "rate limit",
+            raw_json(
+                403,
+                json!({"message": "API rate limit exceeded for user ID 1."}),
+            ),
+            "rate_limited",
+            Some(403),
+        ),
+        (
+            "301",
+            raw(301, Some("https://example.com/moved"), b""),
+            "upstream_error",
+            None,
+        ),
+        (
+            "non-JSON 200",
+            raw(200, None, b"<html>oops</html>"),
+            "response_invalid",
+            None,
+        ),
+        (
+            "transport error",
+            Err("connection reset".to_string()),
+            "transport_error",
+            None,
+        ),
+    ]
+}
+
+/// The message the call itself returns when `reply` answers its only request: what a
+/// `missing` entry's message must match.
+fn fatal_message(reply: RawReply) -> String {
+    let mut fake = RawFake::new(vec![reply]);
+    let response = ops::run(
+        Some(GATEWAY),
+        Some(CONFIG),
+        PR_VIEW,
+        &mut fake,
+        Path::new("."),
+    );
+    assert_eq!(response.status, ops::OpStatus::Error);
+    data(&response)["message"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn each_new_optional_request_failure_leaves_its_part_missing_with_the_fatal_kind() {
+    let ok_json = |body: Value| raw_json(200, body);
+    // (part, field, needs, the field's value when missing, slot among the five optional replies)
+    let parts: [(&str, &str, &str, usize); 3] = [
+        ("statuses", "checks", "Commit statuses: read", 2),
+        ("comments", "comments", "Pull requests: read", 3),
+        ("commits", "unverified_commits", "Pull requests: read", 4),
+    ];
+    for (part, field, needs, slot) in parts {
+        for (name, reply, expected_kind, expected_status) in optional_failures() {
+            let fatal = fatal_message(match &reply {
+                Ok(r) => Ok(r.clone()),
+                Err(e) => Err(e.clone()),
+            });
+            let mut optional = vec![
+                ok_json(json!([])),
+                ok_json(
+                    json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+                ),
+                ok_json(no_statuses()),
+                ok_json(json!([])),
+                ok_json(json!([])),
+            ];
+            optional[slot] = reply;
+            let mut replies = vec![raw_json(200, pr_view_json(false, "clean"))];
+            replies.extend(optional);
+            let mut fake = RawFake::new(replies);
+            let response = ops::run(
+                Some(GATEWAY),
+                Some(CONFIG),
+                PR_VIEW,
+                &mut fake,
+                Path::new("."),
+            );
+            let label = format!("{part}/{name}");
+            assert_eq!(response.status, ops::OpStatus::Passed, "{label}");
+            assert_eq!(fake.paths, pr_view_paths(), "{label}");
+            let value = data(&response);
+            let missing = value["missing"].as_array().unwrap();
+            assert_eq!(missing.len(), 1, "{label}: {value}");
+            let entry = missing[0].as_object().unwrap();
+            assert_eq!(entry["field"], json!(field), "{label}");
+            assert_eq!(entry["needs"], json!(needs), "{label}");
+            assert_eq!(entry["error_kind"], json!(expected_kind), "{label}");
+            assert_eq!(entry["message"], json!(fatal), "{label}");
+            assert_eq!(
+                entry.get("http_status").cloned(),
+                expected_status.map(|s| json!(s)),
+                "{label}"
+            );
+            let cause = match expected_status {
+                Some(code) => format!("HTTP {code}"),
+                None => expected_kind.to_string(),
+            };
+            assert_eq!(
+                response.summary,
+                format!("PR #1 is open; missing {field} ({cause}, needs {needs})"),
+                "{label}"
+            );
+            match part {
+                "statuses" => assert_eq!(
+                    value["checks"],
+                    json!([{"name": "ci", "kind": "check_run", "status": "completed",
+                            "conclusion": "success"}]),
+                    "{label}"
+                ),
+                _ => assert_eq!(value[field], Value::Null, "{label}"),
+            }
+        }
+    }
+}
+
+fn comment(n: usize) -> Value {
+    json!({
+        "user": {"login": format!("user{n}")},
+        "body": format!("comment {n}"),
+        "created_at": format!("2026-12-01T10:{:02}:00Z", n % 60),
+        "id": n,
+    })
+}
+
+fn comments_page(from: usize, count: usize) -> Value {
+    Value::Array((from..from + count).map(comment).collect())
+}
+
+/// `pr_view` of PR 1 whose comment pages answer `pages` and whose commits answer `[]`.
+fn view_comments(pages: Vec<Scripted>) -> (Response, Vec<String>) {
+    let mut script = view_script(pr_view_json(false, "clean"), no_reviews_or_runs());
+    script.push(ok(no_statuses()));
+    script.extend(pages);
+    script.push(ok(json!([])));
+    let mut fake = Fake::new(script);
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    (response, paths(&fake.requests()))
+}
+
+#[test]
+fn comments_are_read_oldest_first_as_user_body_and_created_at() {
+    let (response, sent) = view_comments(vec![ok(comments_page(1, 2))]);
+    let value = data(&response);
+    assert_eq!(
+        value["comments"],
+        json!([
+            {"user": "user1", "body": "comment 1", "created_at": "2026-12-01T10:01:00Z"},
+            {"user": "user2", "body": "comment 2", "created_at": "2026-12-01T10:02:00Z"},
+        ])
+    );
+    assert_eq!(sent, pr_view_paths(), "two comments take one request");
+}
+
+#[test]
+fn a_full_page_of_comments_reads_the_next_page() {
+    let (response, sent) =
+        view_comments(vec![ok(comments_page(1, 100)), ok(comments_page(101, 1))]);
+    let value = data(&response);
+    let comments = value["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 101);
+    assert_eq!(comments[0]["body"], json!("comment 1"));
+    assert_eq!(comments[100]["body"], json!("comment 101"));
+    assert_eq!(value["missing"], json!([]));
+    assert_eq!(sent[4], comments_path(1));
+    assert_eq!(sent[5], comments_path(2));
+    assert_eq!(sent[6], commits_path(1));
+    assert_eq!(sent.len(), 7);
+}
+
+#[test]
+fn a_failed_later_comment_page_makes_all_comments_missing() {
+    let (response, sent) = view_comments(vec![
+        ok(comments_page(1, 100)),
+        status(500, json!({"message": "Server Error"})),
+    ]);
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    let value = data(&response);
+    assert_eq!(
+        value["comments"],
+        Value::Null,
+        "partial pages are never returned"
+    );
+    assert_eq!(
+        value["missing"],
+        json!([{"field": "comments", "error_kind": "upstream_error", "http_status": 500,
+                "message": "GitHub answered HTTP 500: Server Error",
+                "needs": "Pull requests: read"}])
+    );
+    assert_eq!(sent[5], comments_path(2));
+    assert_eq!(sent[6], commits_path(1), "the commits are still read");
+}
+
+#[test]
+fn a_comment_with_a_null_user_or_body_reads_null_and_empty() {
+    let (response, _) = view_comments(vec![ok(json!([
+        {"user": null, "body": null, "created_at": "2026-12-01T10:00:00Z"},
+        {"body": "ghost"},
+    ]))]);
+    assert_eq!(
+        data(&response)["comments"],
+        json!([
+            {"user": null, "body": "", "created_at": "2026-12-01T10:00:00Z"},
+            {"user": null, "body": "ghost", "created_at": null},
+        ])
+    );
+}
+
+#[test]
+fn comments_stop_at_ten_full_pages() {
+    let pages: Vec<Scripted> = (0..10)
+        .map(|page| ok(comments_page(page * 100 + 1, 100)))
+        .collect();
+    let (response, sent) = view_comments(pages);
+    let value = data(&response);
+    assert_eq!(value["comments"].as_array().unwrap().len(), 1000);
+    let comment_paths: Vec<&String> = sent.iter().filter(|p| p.contains("/comments")).collect();
+    assert_eq!(comment_paths.len(), 10, "no eleventh request");
+    assert_eq!(comment_paths[9], &comments_path(10));
+    assert_eq!(sent.last().unwrap(), &commits_path(1));
+}
+
+fn signed_commit(verification: Option<Value>) -> Value {
+    let mut commit = json!({"sha": "f".repeat(40), "commit": {"message": "m"}});
+    if let Some(verification) = verification {
+        commit["commit"]["verification"] = verification;
+    }
+    commit
+}
+
+/// `pr_view` of PR 1 whose commit pages answer `pages`.
+fn view_commits(pages: Vec<Scripted>) -> (Response, Vec<String>) {
+    let mut script = view_script(pr_view_json(false, "clean"), no_reviews_or_runs());
+    script.push(ok(no_statuses()));
+    script.push(ok(json!([])));
+    script.extend(pages);
+    let mut fake = Fake::new(script);
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    (response, paths(&fake.requests()))
+}
+
+fn commits_page(count: usize, verified: bool) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|_| signed_commit(Some(json!({"verified": verified}))))
+            .collect(),
+    )
+}
+
+#[test]
+fn unverified_commits_counts_every_commit_not_verified_true() {
+    let (response, sent) = view_commits(vec![ok(json!([
+        signed_commit(Some(json!({"verified": true, "reason": "valid"}))),
+        signed_commit(Some(json!({"verified": false, "reason": "unsigned"}))),
+        signed_commit(None),
+        signed_commit(Some(json!({"verified": "yes"}))),
+    ]))]);
+    let value = data(&response);
+    assert_eq!(value["unverified_commits"], json!(3));
+    assert_eq!(value["missing"], json!([]));
+    assert_eq!(sent, pr_view_paths());
+}
+
+#[test]
+fn unverified_commits_counts_across_pages() {
+    let (response, sent) = view_commits(vec![
+        ok(commits_page(100, false)),
+        ok(commits_page(50, false)),
+    ]);
+    assert_eq!(data(&response)["unverified_commits"], json!(150));
+    assert_eq!(&sent[5..], [commits_path(1), commits_path(2)]);
+}
+
+#[test]
+fn commits_stop_at_three_full_pages() {
+    let (response, sent) = view_commits(vec![
+        ok(commits_page(100, true)),
+        ok(commits_page(100, false)),
+        ok(commits_page(100, true)),
+    ]);
+    assert_eq!(data(&response)["unverified_commits"], json!(100));
+    assert_eq!(
+        &sent[5..],
+        [commits_path(1), commits_path(2), commits_path(3)],
+        "no fourth request"
+    );
+}
+
+#[test]
+fn pr_view_without_commit_access_passes_with_unverified_commits_null() {
+    let (response, _) = view_commits(vec![status(403, checks_forbidden())]);
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    let value = data(&response);
+    assert_eq!(value["unverified_commits"], Value::Null);
+    assert_eq!(
+        value["missing"],
+        json!([forbidden_entry("unverified_commits", "Pull requests: read")])
+    );
+    assert_eq!(
+        response.summary,
+        "PR #1 is open; missing unverified_commits (HTTP 403, needs Pull requests: read)"
+    );
+}
+
+#[test]
+fn a_complete_pr_view_sends_six_gets_and_answers_nineteen_keys() {
+    let mut fake = Fake::new(view_script(
+        pr_view_json(false, "clean"),
+        vec![
+            ok(json!([{"user": {"login": "ada"}, "state": "APPROVED"}])),
+            ok(
+                json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+            ),
+            ok(
+                json!({"state": "success", "statuses": [{"context": "legacy", "state": "success"}]}),
+            ),
+            ok(comments_page(1, 1)),
+            ok(json!([signed_commit(Some(json!({"verified": true})))])),
+        ],
+    ));
+    let response = run(Some(CONFIG), PR_VIEW, &mut fake, Path::new("."));
+    assert_eq!(response.status, ops::OpStatus::Passed);
+    assert_eq!(response.summary, "PR #1 is open");
+    let requests = fake.requests();
+    assert_eq!(paths(&requests), pr_view_paths());
+    assert!(requests
+        .iter()
+        .all(|r| r.method == "GET" && r.body.is_none()));
+    let value = data(&response);
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "base_ref",
+            "body",
+            "checks",
+            "comments",
+            "draft",
+            "head_ref",
+            "head_sha",
+            "mergeable",
+            "mergeable_state",
+            "merged",
+            "merged_at",
+            "missing",
+            "number",
+            "ok",
+            "reviews",
+            "state",
+            "title",
+            "unverified_commits",
+            "url"
+        ]
+    );
+    assert_eq!(value["missing"], json!([]));
+    assert_eq!(value["merged"], json!(false));
+    assert_eq!(value["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(value["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(value["unverified_commits"], json!(0));
+}
+
+#[test]
+fn pr_create_edit_and_merge_outputs_gain_no_pr_view_key() {
+    let new_keys = [
+        "merged_at",
+        "comments",
+        "unverified_commits",
+        "missing",
+        "checks",
+    ];
+    let mut merged = pr_view_json(false, "clean");
+    merged["merged_at"] = json!("2026-12-01T10:00:00Z");
+
+    let mut fake = Fake::new(vec![created(merged.clone())]);
+    let input =
+        json!({"op": "pr_create", "title": "Add feature", "head": "feature-x", "base": "main"});
+    let created_out = data(&run(
+        Some(CONFIG),
+        &input.to_string(),
+        &mut fake,
+        Path::new("."),
+    ));
+
+    let mut fake = Fake::new(vec![ok(merged.clone())]);
+    let input = json!({"op": "pr_edit", "number": 1, "title": "New title"});
+    let edited = data(&run(
+        Some(CONFIG),
+        &input.to_string(),
+        &mut fake,
+        Path::new("."),
+    ));
+
+    let mut open = pr_json(1, "open", &"b".repeat(40));
+    open["merged_at"] = json!("2026-12-01T10:00:00Z");
+    let mut fake = Fake::new(vec![
+        ok(open),
+        ok(json!({"merged": true, "sha": "c".repeat(40)})),
+    ]);
+    let input = format!(
+        r#"{{"op":"pr_merge","number":1,"expected_head_sha":"{}","method":"squash"}}"#,
+        "b".repeat(40)
+    );
+    let merged_out = data(&run(
+        Some(&trailer_config(r#"["squash"]"#)),
+        &input,
+        &mut fake,
+        Path::new("."),
+    ));
+
+    for (name, value) in [
+        ("pr_create", &created_out),
+        ("pr_edit", &edited),
+        ("pr_merge", &merged_out),
+    ] {
+        assert_eq!(value["ok"], json!(true), "{name}: {value}");
+        let object = value.as_object().unwrap();
+        for key in new_keys {
+            assert!(!object.contains_key(key), "{name} gained {key}: {value}");
+        }
+    }
+    assert!(!created_out.as_object().unwrap().contains_key("merged"));
+    assert!(!edited.as_object().unwrap().contains_key("merged"));
 }
 
 // ── pr_merge ─────────────────────────────────────────────────────────────────
@@ -2567,11 +3429,11 @@ fn strict_form_pr_create_sends_what_the_sparse_pr_create_sends() {
 
 #[test]
 fn strict_form_pr_view_sends_what_the_sparse_pr_view_sends() {
-    let script = vec![
+    let script = with_empty_tail(vec![
         ok(pr_json(1, "open", &"a".repeat(40))),
         ok(json!([{"user": {"login": "ada"}, "state": "APPROVED"}])),
         ok(json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})),
-    ];
+    ]);
     let response =
         assert_strict_form_matches(CONFIG, json!({"op": "pr_view", "number": 1}), script);
     assert_eq!(data(&response)["reviews"][0]["state"], json!("APPROVED"));
@@ -2579,11 +3441,11 @@ fn strict_form_pr_view_sends_what_the_sparse_pr_view_sends() {
 
 #[test]
 fn strict_form_pr_view_without_checks_read_sends_what_the_sparse_pr_view_sends() {
-    let script = vec![
+    let script = with_empty_tail(vec![
         ok(pr_view_json(false, "unstable")),
         ok(json!([])),
         status(403, checks_forbidden()),
-    ];
+    ]);
     let response =
         assert_strict_form_matches(CONFIG, json!({"op": "pr_view", "number": 1}), script);
     assert_eq!(response.status, ops::OpStatus::Passed);

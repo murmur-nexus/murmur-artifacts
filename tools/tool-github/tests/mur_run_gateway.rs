@@ -700,8 +700,10 @@ fn the_runtime_attaches_the_token_the_tool_never_holds() {
         "{}",
         requests[0].request_line
     );
-    // pr_view sends three GETs (the PR, its reviews, its check runs); each carries exactly one
-    // Authorization header, the runtime's.
+    // pr_view sends six GETs (the PR, its reviews, its check runs, its head's combined status,
+    // its comments, its commits); each carries exactly one Authorization header, the
+    // runtime's. The upstream answers every one with the PR, so each list is one short page.
+    assert_eq!(requests.len(), 6, "{requests:?}");
     for request in &requests {
         let authorization: Vec<&str> = request
             .headers
