@@ -283,9 +283,9 @@ fn pr_view_is_one_get_carrying_the_standard_headers_and_no_credential() {
         "head": {"sha": "a".repeat(40), "ref": "feature-x"},
         "base": {"ref": "main"},
     });
-    // pr_view issues three GETs; the fake answers every request the same way, which is enough
-    // for the header/credential assertions below (the reviews/check-runs bodies do not parse
-    // as those shapes, so `checks`/`reviews` come back empty — irrelevant here).
+    // pr_view issues six GETs; the fake answers every request the same way, which is enough
+    // for the header/credential assertions below (the PR body does not parse as any optional
+    // part's shape, so those parts come back empty — irrelevant here).
     let fake = FakeGithub::start("HTTP/1.1 200 OK", pr.to_string());
     let result = run_component(
         Some(&fake.endpoint),
@@ -338,13 +338,111 @@ fn pr_view_without_checks_read_passes_with_checks_null_and_a_missing_entry() {
         "head": {"sha": sha, "ref": "feature-x"},
         "base": {"ref": "main"},
     });
-    let check_runs = format!("/repos/acme/widgets/commits/{sha}/check-runs");
+    let forbidden = json!({"message": "Resource not accessible by personal access token"});
+    let fake = ScriptedGithub::start(vec![
+        ("HTTP/1.1 200 OK", pr),
+        ("HTTP/1.1 200 OK", json!([])),
+        ("HTTP/1.1 403 Forbidden", forbidden.clone()),
+        ("HTTP/1.1 403 Forbidden", forbidden),
+        ("HTTP/1.1 200 OK", json!([])),
+        ("HTTP/1.1 200 OK", json!([])),
+    ]);
+    let result = run_component(
+        Some(&fake.endpoint),
+        Some(CONFIG),
+        r#"{"op":"pr_view","number":1}"#,
+    );
+
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?}",
+        result.summary
+    );
+    assert_eq!(
+        result.summary.as_deref(),
+        Some(
+            "PR #1 is open; missing checks (HTTP 403, needs Checks: read), \
+             checks (HTTP 403, needs Commit statuses: read)"
+        )
+    );
+    let data: Value = serde_json::from_str(&result.data.unwrap()).unwrap();
+    assert_eq!(data["ok"], json!(true));
+    assert_eq!(data["head_sha"], json!(sha));
+    assert_eq!(data["mergeable_state"], json!("unstable"));
+    assert_eq!(data["reviews"], json!([]));
+    assert_eq!(data["checks"], Value::Null);
+    assert_eq!(data["missing"][0]["field"], json!("checks"));
+    assert_eq!(data["missing"][0]["http_status"], json!(403));
+    assert_eq!(
+        data["missing"][0]["error_kind"],
+        json!("upstream_forbidden")
+    );
+    assert_eq!(data["missing"][0]["needs"], json!("Checks: read"));
+    assert_eq!(data["missing"][1]["needs"], json!("Commit statuses: read"));
+    assert_eq!(data["comments"], json!([]));
+    assert_eq!(data["unverified_commits"], json!(0));
+
+    let requests = fake.requests();
+    let lines: Vec<&str> = requests.iter().map(|r| r.request_line.as_str()).collect();
+    let expected = pr_view_paths(&sha);
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, path) in lines.iter().zip(&expected) {
+        assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+    }
+    for request in &requests {
+        assert!(
+            request
+                .headers
+                .iter()
+                .all(|(name, _)| name != "authorization"),
+            "{}",
+            request.request_line
+        );
+    }
+}
+
+/// The six paths `pr_view` of PR 1 sends, in order, when every list fits on one page.
+fn pr_view_paths(sha: &str) -> Vec<String> {
+    vec![
+        "/repos/acme/widgets/pulls/1".to_string(),
+        "/repos/acme/widgets/pulls/1/reviews".to_string(),
+        format!("/repos/acme/widgets/commits/{sha}/check-runs"),
+        format!("/repos/acme/widgets/commits/{sha}/status?per_page=100"),
+        "/repos/acme/widgets/issues/1/comments?per_page=100&page=1".to_string(),
+        "/repos/acme/widgets/pulls/1/commits?per_page=100&page=1".to_string(),
+    ]
+}
+
+#[test]
+fn the_wasm_component_reads_a_merged_pr_without_commit_status_access() {
+    let sha = "a".repeat(40);
+    let merged_at = "2026-12-01T10:00:00Z";
+    let pr = json!({
+        "number": 1, "state": "closed", "mergeable": null, "merged_at": merged_at,
+        "draft": false, "title": "Add feature", "body": "does the thing",
+        "html_url": "https://github.com/acme/widgets/pull/1",
+        "head": {"sha": sha, "ref": "feature-x"},
+        "base": {"ref": "main"},
+    });
     let fake = ScriptedGithub::start(vec![
         ("HTTP/1.1 200 OK", pr),
         ("HTTP/1.1 200 OK", json!([])),
         (
+            "HTTP/1.1 200 OK",
+            json!({"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}),
+        ),
+        (
             "HTTP/1.1 403 Forbidden",
             json!({"message": "Resource not accessible by personal access token"}),
+        ),
+        (
+            "HTTP/1.1 200 OK",
+            json!([{"user": {"login": "ada"}, "body": "Superseded by #2",
+                    "created_at": "2026-12-01T09:00:00Z"}]),
+        ),
+        (
+            "HTTP/1.1 200 OK",
+            json!([{"commit": {"verification": {"verified": false}}}]),
         ),
     ]);
     let result = run_component(
@@ -360,30 +458,31 @@ fn pr_view_without_checks_read_passes_with_checks_null_and_a_missing_entry() {
     );
     assert_eq!(
         result.summary.as_deref(),
-        Some("PR #1 is open; missing checks (HTTP 403, needs Checks: read)")
+        Some("PR #1 is merged; missing checks (HTTP 403, needs Commit statuses: read)")
     );
     let data: Value = serde_json::from_str(&result.data.unwrap()).unwrap();
-    assert_eq!(data["ok"], json!(true));
-    assert_eq!(data["head_sha"], json!(sha));
-    assert_eq!(data["mergeable_state"], json!("unstable"));
-    assert_eq!(data["reviews"], json!([]));
-    assert_eq!(data["checks"], Value::Null);
+    assert_eq!(data["state"], json!("closed"));
+    assert_eq!(data["merged"], json!(true));
+    assert_eq!(data["merged_at"], json!(merged_at));
+    assert_eq!(
+        data["checks"],
+        json!([{"name": "ci", "kind": "check_run", "status": "completed", "conclusion": "success"}])
+    );
+    assert_eq!(data["missing"].as_array().unwrap().len(), 1, "{data}");
     assert_eq!(data["missing"][0]["field"], json!("checks"));
     assert_eq!(data["missing"][0]["http_status"], json!(403));
+    assert_eq!(data["missing"][0]["needs"], json!("Commit statuses: read"));
     assert_eq!(
-        data["missing"][0]["error_kind"],
-        json!("upstream_forbidden")
+        data["comments"],
+        json!([{"user": "ada", "body": "Superseded by #2", "created_at": "2026-12-01T09:00:00Z"}])
     );
-    assert_eq!(data["missing"][0]["needs"], json!("Checks: read"));
+    assert_eq!(data["unverified_commits"], json!(1));
 
     let requests = fake.requests();
     let lines: Vec<&str> = requests.iter().map(|r| r.request_line.as_str()).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
-    for (line, path) in lines.iter().zip([
-        "/repos/acme/widgets/pulls/1",
-        "/repos/acme/widgets/pulls/1/reviews",
-        check_runs.as_str(),
-    ]) {
+    let expected = pr_view_paths(&sha);
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (line, path) in lines.iter().zip(&expected) {
         assert!(line.starts_with(&format!("GET {path} ")), "{line}");
     }
     for request in &requests {

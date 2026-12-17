@@ -1533,10 +1533,27 @@ fn pr_edit(
 const REVIEWS_NEED: &str = "Pull requests: read";
 /// The token permission the check-runs request needs.
 const CHECKS_NEED: &str = "Checks: read";
+/// The token permission the combined-status request needs.
+const STATUSES_NEED: &str = "Commit statuses: read";
+/// The token permission the conversation-comments request needs. GitHub also accepts Issues:
+/// read for it; Pull requests: read is the one the recommended token already holds.
+const COMMENTS_NEED: &str = "Pull requests: read";
+/// The token permission the pull request commits request needs.
+const COMMITS_NEED: &str = "Pull requests: read";
 
-/// `pr_view`: the pull request, then its reviews, then its head commit's check runs. Only the
-/// pull request is essential; a reviews or check-runs request that fails for any reason leaves
-/// that field `null` and adds an entry to `missing` (see [`optional_get`]).
+/// Items per page of every paged `pr_view` part, GitHub's maximum.
+const PAGE_SIZE: usize = 100;
+/// Most pages of conversation comments `pr_view` reads: 1,000 comments.
+const MAX_COMMENT_PAGES: usize = 10;
+/// Most pages of commits `pr_view` reads: GitHub lists at most 250 commits of a pull request.
+const MAX_COMMIT_PAGES: usize = 3;
+
+/// `pr_view`: the pull request, then its reviews, its head commit's check runs and combined
+/// status, its conversation comments and its commits, in that order. Only the pull request is
+/// essential; any other request that fails for any reason leaves its part out and adds an
+/// entry to `missing` (see [`optional_get`] and [`optional_get_pages`]). `checks` is built
+/// from two requests, so it is `null` only when both failed: a `checks` entry in `missing`
+/// means the list holds only the part that was read.
 fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<Response, Response> {
     let reply = send(
         transport,
@@ -1576,7 +1593,7 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
     })
     .unwrap_or(Value::Null);
 
-    let checks = optional_get(
+    let check_runs = optional_get(
         transport,
         &github::check_runs_path(repo, &pr.head_sha),
         "checks",
@@ -1584,8 +1601,7 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
         &mut missing,
     )
     .map(|body| {
-        let checks: Vec<Value> = body
-            .get("check_runs")
+        body.get("check_runs")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default()
@@ -1593,16 +1609,87 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
             .map(|check| {
                 json!({
                     "name": check.get("name").cloned().unwrap_or(Value::Null),
+                    "kind": "check_run",
                     "status": check.get("status").cloned().unwrap_or(Value::Null),
                     "conclusion": check.get("conclusion").cloned().unwrap_or(Value::Null),
                 })
             })
+            .collect::<Vec<Value>>()
+    });
+    let statuses = optional_get(
+        transport,
+        &github::combined_status_path(repo, &pr.head_sha),
+        "checks",
+        STATUSES_NEED,
+        &mut missing,
+    )
+    .map(|body| {
+        body.get("statuses")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(status_check)
+            .collect::<Vec<Value>>()
+    });
+    let checks = match (check_runs, statuses) {
+        (None, None) => Value::Null,
+        (runs, statuses) => Value::Array(
+            runs.unwrap_or_default()
+                .into_iter()
+                .chain(statuses.unwrap_or_default())
+                .collect(),
+        ),
+    };
+
+    let comments = optional_get_pages(
+        transport,
+        |page| github::issue_comments_path(repo, input.number, PAGE_SIZE, page),
+        MAX_COMMENT_PAGES,
+        "comments",
+        COMMENTS_NEED,
+        &mut missing,
+    )
+    .map(|items| {
+        let comments: Vec<Value> = items
+            .iter()
+            .map(|comment| {
+                json!({
+                    "user": comment.get("user").and_then(|u| u.get("login")).cloned().unwrap_or(Value::Null),
+                    "body": comment.get("body").and_then(Value::as_str).unwrap_or_default(),
+                    "created_at": comment.get("created_at").cloned().unwrap_or(Value::Null),
+                })
+            })
             .collect();
-        Value::Array(checks)
+        Value::Array(comments)
     })
     .unwrap_or(Value::Null);
 
-    let mut summary = format!("PR #{} is {}", pr.number, pr.state);
+    let unverified_commits = optional_get_pages(
+        transport,
+        |page| github::pr_commits_path(repo, input.number, PAGE_SIZE, page),
+        MAX_COMMIT_PAGES,
+        "unverified_commits",
+        COMMITS_NEED,
+        &mut missing,
+    )
+    .map(|commits| {
+        let unverified = commits
+            .iter()
+            .filter(|commit| {
+                commit.pointer("/commit/verification/verified") != Some(&Value::Bool(true))
+            })
+            .count();
+        json!(unverified)
+    })
+    .unwrap_or(Value::Null);
+
+    let merged = pr.merged_at.is_some();
+    let mut summary = if merged {
+        format!("PR #{} is merged", pr.number)
+    } else {
+        format!("PR #{} is {}", pr.number, pr.state)
+    };
     if !missing.is_empty() {
         let parts: Vec<String> = missing.iter().map(missing_summary).collect();
         summary.push_str(&format!("; missing {}", parts.join(", ")));
@@ -1612,6 +1699,8 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
     data.insert("ok".to_string(), json!(true));
     data.insert("number".to_string(), json!(pr.number));
     data.insert("state".to_string(), json!(pr.state));
+    data.insert("merged".to_string(), json!(merged));
+    data.insert("merged_at".to_string(), json!(pr.merged_at));
     data.insert("title".to_string(), json!(pr.title));
     data.insert("body".to_string(), json!(pr.body));
     data.insert("url".to_string(), json!(pr.url));
@@ -1623,6 +1712,8 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
     data.insert("head_sha".to_string(), json!(pr.head_sha));
     data.insert("checks".to_string(), checks);
     data.insert("reviews".to_string(), reviews);
+    data.insert("comments".to_string(), comments);
+    data.insert("unverified_commits".to_string(), unverified_commits);
     data.insert("missing".to_string(), Value::Array(missing));
     Ok(Response {
         status: OpStatus::Passed,
@@ -1635,6 +1726,24 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
                 format!("github:{}:pr:{}", repo, pr.number),
             ),
         ],
+    })
+}
+
+/// One entry of a combined status's `statuses` as a `checks` entry: `name` is its `context`, a
+/// `pending` state is `status: "pending"` with no conclusion, and any other state (`success`,
+/// `failure`, `error`) is `status: "completed"` with that state as the conclusion. An absent
+/// or non-string state leaves both `null`.
+fn status_check(status: &Value) -> Value {
+    let (state, conclusion) = match status.get("state").and_then(Value::as_str) {
+        Some("pending") => (json!("pending"), Value::Null),
+        Some(state) => (json!("completed"), json!(state)),
+        None => (Value::Null, Value::Null),
+    };
+    json!({
+        "name": status.get("context").cloned().unwrap_or(Value::Null),
+        "kind": "status",
+        "status": state,
+        "conclusion": conclusion,
     })
 }
 
@@ -1669,6 +1778,35 @@ fn optional_get(
     None
 }
 
+/// [`optional_get`] over the pages `path_for(1)`, `path_for(2)`, … of a list of
+/// [`PAGE_SIZE`] items a page. The next page is read only while the last one was full, and
+/// never past `max_pages`. A 200 whose body is not an array is an empty page and ends the
+/// list. Any failed page makes the whole part `None`, with the one `missing` entry
+/// [`optional_get`] built for that page; the pages already read are dropped.
+fn optional_get_pages(
+    transport: &mut Link<'_>,
+    path_for: impl Fn(usize) -> String,
+    max_pages: usize,
+    field: &str,
+    needs: &str,
+    missing: &mut Vec<Value>,
+) -> Option<Vec<Value>> {
+    let mut items = Vec::new();
+    for page in 1..=max_pages {
+        let body = optional_get(transport, &path_for(page), field, needs, missing)?;
+        let page_items = match body {
+            Value::Array(page_items) => page_items,
+            _ => Vec::new(),
+        };
+        let full = page_items.len() == PAGE_SIZE;
+        items.extend(page_items);
+        if !full {
+            break;
+        }
+    }
+    Some(items)
+}
+
 /// A `missing` entry as the summary names it: `<field> (HTTP <status>, needs <needs>)`, or
 /// `<field> (<error_kind>, needs <needs>)` when the failure carried no HTTP status.
 fn missing_summary(entry: &Value) -> String {
@@ -1680,6 +1818,8 @@ fn missing_summary(entry: &Value) -> String {
     format!("{} ({cause}, needs {})", text("field"), text("needs"))
 }
 
+/// `pr_list`: one GET, however many pull requests it returns. Each item's `merged` is whether
+/// it carries a `merged_at`, the same rule `pr_view` uses; GitHub's list has no `merged` field.
 fn pr_list(repo: &str, input: PrListInput, transport: &mut Link<'_>) -> Result<Response, Response> {
     let path = github::list_prs_path(
         repo,
@@ -1705,6 +1845,10 @@ fn pr_list(repo: &str, input: PrListInput, transport: &mut Link<'_>) -> Result<R
                 "title": pr.title,
                 "head_ref": pr.head_ref,
                 "base_ref": pr.base_ref,
+                "head_sha": pr.head_sha,
+                "merged": pr.merged_at.is_some(),
+                "merged_at": pr.merged_at,
+                "url": pr.url,
             })
         })
         .collect();
