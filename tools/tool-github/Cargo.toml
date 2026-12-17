@@ -41,6 +41,10 @@ wasip2 = "1.0.4"
 wasmtime = "46"
 wasmtime-wasi = "46"
 wasmtime-wasi-http = "46"
+# The request type of `wasmtime_wasi_http::p2::WasiHttpHooks::send_request`, which
+# tests/wasm_component.rs implements to refuse a request the way murmur refuses a host
+# outside the entry's network allow-list.
+http = "1"
 tempfile = "3"
 sha1 = "0.10"
 tool-github = { path = ".", features = ["test-support"] }

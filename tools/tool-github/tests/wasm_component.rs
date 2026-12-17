@@ -35,6 +35,47 @@ struct HostState {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    hooks: Hooks,
+}
+
+/// Where the host refuses a request to one port with `ErrorCode::HttpRequestDenied`, as murmur
+/// refuses a host outside the entry's `capabilities.network.allow`.
+#[derive(Clone, Copy)]
+enum Deny {
+    /// `outgoing-handler.handle` itself returns the error.
+    AtHandle(u16),
+    /// The response future resolves to the error.
+    InFuture(u16),
+}
+
+/// The default `wasi:http` behaviour, except a refusal [`Deny`] names.
+#[derive(Default)]
+struct Hooks {
+    deny: Option<Deny>,
+}
+
+impl wasmtime_wasi_http::p2::WasiHttpHooks for Hooks {
+    fn send_request(
+        &mut self,
+        request: http::Request<wasmtime_wasi_http::p2::body::HyperOutgoingBody>,
+        config: wasmtime_wasi_http::p2::types::OutgoingRequestConfig,
+    ) -> wasmtime_wasi_http::p2::HttpResult<wasmtime_wasi_http::p2::types::HostFutureIncomingResponse>
+    {
+        use wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
+        use wasmtime_wasi_http::p2::types::HostFutureIncomingResponse;
+        let port = request.uri().port_u16();
+        match self.deny {
+            Some(Deny::AtHandle(denied)) if port == Some(denied) => {
+                Err(ErrorCode::HttpRequestDenied.into())
+            }
+            Some(Deny::InFuture(denied)) if port == Some(denied) => Ok(
+                HostFutureIncomingResponse::ready(Ok(Err(ErrorCode::HttpRequestDenied))),
+            ),
+            _ => Ok(wasmtime_wasi_http::p2::default_send_request(
+                request, config,
+            )),
+        }
+    }
 }
 
 impl WasiView for HostState {
@@ -51,7 +92,7 @@ impl WasiHttpView for HostState {
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
-            hooks: Default::default(),
+            hooks: &mut self.hooks,
         }
     }
 }
@@ -118,6 +159,18 @@ fn run_component_with_env(
     data: &str,
     extra_env: &[(&str, &str)],
 ) -> ToolResult {
+    run_component_hooked(dir, gateway, config, data, extra_env, Hooks::default())
+}
+
+/// [`run_component_with_env`] with the host's `wasi:http` behaviour set by `hooks`.
+fn run_component_hooked(
+    dir: &Path,
+    gateway: Option<&str>,
+    config: Option<&str>,
+    data: &str,
+    extra_env: &[(&str, &str)],
+    hooks: Hooks,
+) -> ToolResult {
     let mut engine_config = Config::new();
     engine_config.wasm_component_model(true);
     let engine = Engine::new(&engine_config).expect("engine");
@@ -146,6 +199,7 @@ fn run_component_with_env(
             table: ResourceTable::new(),
             wasi: builder.build(),
             http: WasiHttpCtx::new(),
+            hooks,
         },
     );
     let tool = Tool::instantiate(&mut store, &component, &linker).expect("instantiate");
@@ -1536,4 +1590,207 @@ fn the_wasm_component_returns_the_request_record_for_a_refused_direct_call() {
     assert_eq!(record["body"], json!(sent[0].body.to_string()));
     assert_eq!(record["body_truncated"], json!(false));
     assert!(gateway.requests().is_empty());
+}
+
+// ── job_log: GitHub's redirect to its results storage, followed by the compiled component ───
+
+/// A loopback server answering each request with the next scripted `(status line, extra
+/// headers, body)` (the last one repeats), recording what it received and how many
+/// connections it accepted.
+struct RawServer {
+    endpoint: String,
+    port: u16,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl RawServer {
+    fn start(replies: Vec<(&'static str, String, Vec<u8>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        thread::spawn(move || {
+            for (index, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                recorded.lock().unwrap().push(request);
+                let (status_line, headers, body) = &replies[index.min(replies.len() - 1)];
+                let head = format!(
+                    "{status_line}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        Self {
+            endpoint,
+            port,
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// A fake GitHub answering every request with a 302 to `location`.
+fn redirecting_github(location: &str) -> RawServer {
+    RawServer::start(vec![(
+        "HTTP/1.1 302 Found",
+        format!("location: {location}\r\n"),
+        Vec::new(),
+    )])
+}
+
+/// A 3 MiB log of 49152 lines, each 64 bytes: `<7-digit number> ` then 55 `x` and `\n`.
+fn three_mib_log() -> Vec<u8> {
+    let mut log = Vec::with_capacity(3 * 1024 * 1024);
+    for n in 1..=49152 {
+        log.extend_from_slice(format!("{n:07} {}\n", "x".repeat(55)).as_bytes());
+    }
+    assert_eq!(log.len(), 3 * 1024 * 1024);
+    log
+}
+
+fn result_text(result: &ToolResult) -> String {
+    format!(
+        "{:?}\n{:?}\n{:?}",
+        result.summary, result.data, result.metadata
+    )
+}
+
+#[test]
+fn the_wasm_component_follows_the_log_redirect_without_the_token() {
+    let colour =
+        b"\xef\xbb\xbf\x1b[31merror\x1b[0m: boom\r\n\x1b]0;title\x07second\r\nthird\r\n".to_vec();
+    let big = three_mib_log();
+    let storage = RawServer::start(vec![
+        (
+            "HTTP/1.1 200 OK",
+            "content-type: text/plain\r\n".to_string(),
+            colour,
+        ),
+        (
+            "HTTP/1.1 200 OK",
+            "content-type: text/plain\r\n".to_string(),
+            big,
+        ),
+    ]);
+    let location = format!("{}/blob/job-logs.txt?sig=SIGNED", storage.endpoint);
+    let github = redirecting_github(&location);
+    let input = r#"{"op":"job_log","job_id":555}"#;
+
+    let first = run_component(Some(&github.endpoint), Some(CONFIG), input);
+    assert!(
+        matches!(first.status, Status::Passed),
+        "{}",
+        result_text(&first)
+    );
+    let value: Value = serde_json::from_str(first.data.as_deref().unwrap()).unwrap();
+    assert_eq!(value["log"], json!("error: boom\nsecond\nthird"));
+    assert_eq!(value["truncated"], json!(false));
+    assert_eq!(value["lines_total"], json!(3));
+    assert_eq!(value["log_host"], json!(storage.endpoint));
+
+    let second = run_component(Some(&github.endpoint), Some(CONFIG), input);
+    assert!(
+        matches!(second.status, Status::Passed),
+        "{}",
+        result_text(&second)
+    );
+    let value: Value = serde_json::from_str(second.data.as_deref().unwrap()).unwrap();
+    assert_eq!(value["bytes_total"], json!(3 * 1024 * 1024));
+    assert_eq!(value["lines_total"], json!(49152));
+    assert_eq!(value["lines_returned"], json!(500));
+    assert_eq!(value["truncated"], json!(true));
+    let log = value["log"].as_str().unwrap();
+    assert!(log.starts_with(
+        "[tool-github: 48652 lines cut, showing the last 500 of 49152 lines]\n0048653 "
+    ));
+    assert!(log.ends_with(&format!("0049152 {}", "x".repeat(55))));
+
+    let github_requests = github.requests();
+    assert_eq!(github_requests.len(), 2);
+    for request in &github_requests {
+        assert!(
+            request
+                .request_line
+                .starts_with("GET /repos/acme/widgets/actions/jobs/555/logs "),
+            "{}",
+            request.request_line
+        );
+    }
+    let fetched = storage.requests();
+    assert_eq!(fetched.len(), 2);
+    for request in &fetched {
+        assert_eq!(
+            request.request_line,
+            "GET /blob/job-logs.txt?sig=SIGNED HTTP/1.1"
+        );
+        let names: Vec<&str> = request.headers.iter().map(|(n, _)| n.as_str()).collect();
+        for forbidden in ["authorization", "accept", "x-github-api-version"] {
+            assert!(!names.contains(&forbidden), "{names:?}");
+        }
+        assert!(request
+            .headers
+            .contains(&("user-agent".to_string(), "tool-github".to_string())));
+    }
+    for result in [&first, &second] {
+        assert!(
+            !result_text(result).contains("SIGNED"),
+            "{}",
+            result_text(result)
+        );
+    }
+}
+
+#[test]
+fn the_wasm_component_reports_a_refused_log_host_either_way_the_host_refuses_it() {
+    for deny in [Deny::AtHandle, Deny::InFuture] {
+        let storage = RawServer::start(vec![(
+            "HTTP/1.1 200 OK",
+            String::new(),
+            b"never served\n".to_vec(),
+        )]);
+        let location = format!("{}/blob/job-logs.txt?sig=SIGNED", storage.endpoint);
+        let github = redirecting_github(&location);
+        let workdir = tempfile::tempdir().unwrap();
+        let result = run_component_hooked(
+            workdir.path(),
+            Some(&github.endpoint),
+            Some(CONFIG),
+            r#"{"op":"job_log","job_id":555}"#,
+            &[],
+            Hooks {
+                deny: Some(deny(storage.port)),
+            },
+        );
+        assert!(
+            matches!(result.status, Status::Error),
+            "{}",
+            result_text(&result)
+        );
+        let value: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            value["error_kind"],
+            json!("log_host_not_allowed"),
+            "{value}"
+        );
+        assert_eq!(value["log_host"], json!(storage.endpoint));
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap()
+                .contains(&storage.endpoint),
+            "{value}"
+        );
+        assert!(!result_text(&result).contains("SIGNED"));
+        assert!(storage.requests().is_empty());
+        assert_eq!(github.requests().len(), 1);
+    }
 }

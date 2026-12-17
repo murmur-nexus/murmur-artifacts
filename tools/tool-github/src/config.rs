@@ -106,6 +106,8 @@ pub struct Config {
     /// [`crate::SUGGESTED_ENDPOINT`].
     pub api_url: String,
     pub allow_merge: bool,
+    /// `run_rerun_failed` is refused with `operation_not_allowed` unless this is `true`.
+    pub allow_rerun: bool,
     pub merge_methods: Vec<MergeMethod>,
     pub allow_force_push: bool,
     pub allow_push_default_branch: bool,
@@ -208,6 +210,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     let api_url = api_url_field(&raw, !owners.is_empty())?;
 
     let allow_merge = bool_field(&raw, "allow_merge")?.unwrap_or(false);
+    let allow_rerun = bool_field(&raw, "allow_rerun")?.unwrap_or(false);
     let allow_force_push = bool_field(&raw, "allow_force_push")?.unwrap_or(false);
     let allow_push_default_branch = bool_field(&raw, "allow_push_default_branch")?.unwrap_or(false);
     let pr_footer = pr_footer_field(&raw)?;
@@ -235,6 +238,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         "owners",
         "api_url",
         "allow_merge",
+        "allow_rerun",
         "merge_methods",
         "allow_force_push",
         "allow_push_default_branch",
@@ -252,6 +256,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         owners,
         api_url,
         allow_merge,
+        allow_rerun,
         merge_methods,
         allow_force_push,
         allow_push_default_branch,
@@ -652,6 +657,24 @@ mod tests {
         assert!(config.merge_methods.is_empty());
         assert_eq!(config.pr_footer, None);
         assert_eq!(config.merge_trailer, None);
+    }
+
+    #[test]
+    fn allow_rerun_defaults_to_false_and_must_be_a_boolean() {
+        assert!(!parse_config(&minimal().to_string()).unwrap().allow_rerun);
+        let mut value = minimal();
+        value["allow_rerun"] = Value::from(true);
+        assert!(parse_config(&value.to_string()).unwrap().allow_rerun);
+        value["allow_rerun"] = Value::from(false);
+        assert!(!parse_config(&value.to_string()).unwrap().allow_rerun);
+        for bad in [Value::from("true"), Value::from(1), serde_json::json!([])] {
+            value["allow_rerun"] = bad.clone();
+            let err = parse_config(&value.to_string()).unwrap_err();
+            assert!(
+                err.starts_with("allow_rerun must be a boolean"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

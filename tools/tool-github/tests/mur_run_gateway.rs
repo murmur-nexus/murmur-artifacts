@@ -30,7 +30,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex, Once},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, Once,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -443,6 +446,7 @@ struct Recorded {
 struct Upstream {
     endpoint: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
+    connections: Arc<AtomicUsize>,
 }
 
 impl Upstream {
@@ -464,27 +468,56 @@ impl Upstream {
     /// An upstream answering request `n` with `responses[n]`, status and body (the last one
     /// repeats).
     fn start_scripted(responses: Vec<(&'static str, String)>) -> Self {
+        Self::start_raw(
+            responses
+                .into_iter()
+                .map(|(status, body)| {
+                    (
+                        status,
+                        "content-type: application/json\r\n".to_string(),
+                        body,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// An upstream answering request `n` with `responses[n]`: its status, extra header lines
+    /// (each ending `\r\n`) and body (the last one repeats).
+    fn start_raw(responses: Vec<(&'static str, String, String)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
         thread::spawn(move || {
             for (index, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { return };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let Some(request) = read_request(&mut stream) else {
                     continue;
                 };
                 recorded.lock().unwrap().push(request);
-                let (status, body) = &responses[index.min(responses.len() - 1)];
+                let (status, headers, body) = &responses[index.min(responses.len() - 1)];
                 let response = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        Self { endpoint, requests }
+        Self {
+            endpoint,
+            requests,
+            connections,
+        }
+    }
+
+    /// How many connections this upstream accepted, whether or not a request arrived on them.
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     fn requests(&self) -> Vec<Recorded> {
@@ -1109,4 +1142,175 @@ fn each_owner_uses_its_own_credential_and_a_refusal_reaches_the_trace() {
                 .unwrap_or("(not printed)")
         );
     }
+}
+
+// ── job_log: the log host the operator grants ────────────────────────────────
+
+/// Write a capsule whose fake GitHub redirects job logs to `storage`. With `grant`, both the
+/// capsule-wide `capabilities.network.allow` and the tool entry's list `storage`'s
+/// `host:port`; without it, the entry allows nothing and the capsule sets no list.
+fn write_log_manifest(staging: &Staging, llm: &str, github: &str, storage: &str, grant: bool) {
+    let host = storage.trim_start_matches("http://");
+    let (entry_allow, capsule) = if grant {
+        (
+            format!("[\"{host}\"]"),
+            format!("capabilities:\n  network:\n    allow: [\"{host}\"]\n"),
+        )
+    } else {
+        ("[]".to_string(), String::new())
+    };
+    let (tool, driver) = (&staging.tool, &staging.driver);
+    fs::write(
+        staging.manifest(),
+        format!(
+            "name: github-log-host-proof\nversion: 0.1.0\nartifacts:\n\
+             \x20 - name: {driver_ref}\n    version: {driver_version}\n    runtime: driver\n    \
+             gateway:\n      endpoint: {llm}\n      api_key: test-key\n\
+             \x20 - name: {tool_ref}\n    version: {tool_version}\n    runtime: tool\n    \
+             gateway:\n      endpoint: {github}\n      api_key: ${{{CREDENTIAL_NAME}}}\n    \
+             capabilities:\n      network:\n        allow: {entry_allow}\n    \
+             config:\n      config_version: 1\n      repo: acme/widgets\n\
+             {capsule}\
+             inference:\n  transport: http\n  model: test-model\n  max_tokens: 1024\n  driver:\n    \
+             artifact: {driver_ref}\n",
+            driver_ref = driver.reference(),
+            driver_version = driver.version,
+            tool_ref = tool.reference(),
+            tool_version = tool.version,
+        ),
+    )
+    .unwrap();
+}
+
+/// A fake GitHub answering every request with a 302 to `location`.
+fn redirecting_github(location: &str) -> Upstream {
+    Upstream::start_raw(vec![(
+        "302 Found",
+        format!("location: {location}\r\n"),
+        String::new(),
+    )])
+}
+
+/// With the log host in both lists, the log comes back, and the storage host never sees the
+/// stored token.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn a_granted_log_host_serves_the_job_log_without_the_token() {
+    let staging = stage();
+    let storage = Upstream::start_raw(vec![(
+        "200 OK",
+        "content-type: text/plain\r\n".to_string(),
+        "\u{1b}[31merror\u{1b}[0m: boom\r\nsecond line\r\n".to_string(),
+    )]);
+    let github = redirecting_github(&format!(
+        "{}/blob/job-logs.txt?sig=SIGNED",
+        storage.endpoint
+    ));
+    let llm = Upstream::start(vec![
+        tool_use_response("toolu_log", json!({"op": "job_log", "job_id": 555})),
+        end_turn_response(),
+    ]);
+    write_log_manifest(
+        &staging,
+        &llm.endpoint,
+        &github.endpoint,
+        &storage.endpoint,
+        true,
+    );
+
+    let Session { output, .. } = run_session(&staging);
+
+    let text = tool_result_text(&llm, "toolu_log");
+    let data: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(data["ok"], json!(true), "{data}");
+    assert_eq!(data["log"], json!("error: boom\nsecond line"), "{data}");
+    assert_eq!(data["log_host"], json!(storage.endpoint), "{data}");
+    assert!(!text.contains("SIGNED"), "{text}");
+
+    let github_requests = github.requests();
+    assert_eq!(github_requests.len(), 1, "{github_requests:?}");
+    assert!(github_requests[0]
+        .request_line
+        .starts_with("GET /repos/acme/widgets/actions/jobs/555/logs "));
+    assert!(
+        github_requests[0].headers.contains(&(
+            "authorization".to_string(),
+            format!("Bearer {}", staging.marker)
+        )),
+        "the gateway attaches the token to the GitHub request: {:?}",
+        github_requests[0].headers
+    );
+
+    let fetched = storage.requests();
+    assert_eq!(fetched.len(), 1, "{fetched:?}");
+    assert_eq!(
+        fetched[0].request_line,
+        "GET /blob/job-logs.txt?sig=SIGNED HTTP/1.1"
+    );
+    let marker = staging.marker.as_bytes();
+    for (name, value) in &fetched[0].headers {
+        assert_ne!(name, "authorization", "{:?}", fetched[0].headers);
+        assert!(
+            !contains(value.as_bytes(), marker),
+            "the storage host saw the token in {name}"
+        );
+    }
+    assert!(!contains(&output.stdout, marker) && !contains(&output.stderr, marker));
+    println!(
+        "storage host request headers: {:?}",
+        fetched[0]
+            .headers
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// With the log host in neither list, murmur refuses the download before it connects, and the
+/// tool names the origin to add.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn an_ungranted_log_host_is_log_host_not_allowed() {
+    let staging = stage();
+    let storage = Upstream::start_raw(vec![(
+        "200 OK",
+        "content-type: text/plain\r\n".to_string(),
+        "never served\n".to_string(),
+    )]);
+    let github = redirecting_github(&format!(
+        "{}/blob/job-logs.txt?sig=SIGNED",
+        storage.endpoint
+    ));
+    let llm = Upstream::start(vec![
+        tool_use_response("toolu_log", json!({"op": "job_log", "job_id": 555})),
+        end_turn_response(),
+    ]);
+    write_log_manifest(
+        &staging,
+        &llm.endpoint,
+        &github.endpoint,
+        &storage.endpoint,
+        false,
+    );
+
+    run_session(&staging);
+
+    let text = tool_result_text(&llm, "toolu_log");
+    let data: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(data["error_kind"], json!("log_host_not_allowed"), "{data}");
+    assert_eq!(data["log_host"], json!(storage.endpoint), "{data}");
+    assert!(
+        data["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&storage.endpoint),
+        "{data}"
+    );
+    assert!(!text.contains("SIGNED"), "{text}");
+    assert_eq!(github.requests().len(), 1);
+    assert_eq!(
+        storage.connections(),
+        0,
+        "murmur must refuse the download before it connects"
+    );
 }

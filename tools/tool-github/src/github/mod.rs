@@ -421,6 +421,38 @@ pub fn pr_commits_path(repo: &str, number: u64, per_page: usize, page: usize) ->
     )
 }
 
+// ── GitHub Actions ───────────────────────────────────────────────────────────
+
+/// The workflow runs for one commit, newest first, at most 100.
+pub fn list_runs_path(repo: &str, head_sha: &str) -> String {
+    format!(
+        "{}/actions/runs?head_sha={}&per_page=100",
+        repo_base(repo),
+        url_encode(head_sha)
+    )
+}
+
+/// The jobs of a run's latest attempt, at most 100.
+pub fn run_jobs_path(repo: &str, run_id: u64) -> String {
+    format!(
+        "{}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+        repo_base(repo)
+    )
+}
+
+/// A job's log. GitHub answers with a redirect to its results storage.
+pub fn job_logs_path(repo: &str, job_id: u64) -> String {
+    format!("{}/actions/jobs/{job_id}/logs", repo_base(repo))
+}
+
+/// Reruns every failed job of a run, and the jobs that depend on them.
+pub fn rerun_failed_jobs_path(repo: &str, run_id: u64) -> String {
+    format!(
+        "{}/actions/runs/{run_id}/rerun-failed-jobs",
+        repo_base(repo)
+    )
+}
+
 pub fn merge_pr_path(repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}/merge", repo_base(repo))
 }
@@ -588,6 +620,27 @@ fn url_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_paths_are_relative_and_carry_their_queries() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            list_runs_path("acme/widgets", &sha),
+            format!("/repos/acme/widgets/actions/runs?head_sha={sha}&per_page=100")
+        );
+        assert_eq!(
+            run_jobs_path("acme/widgets", 77),
+            "/repos/acme/widgets/actions/runs/77/jobs?filter=latest&per_page=100"
+        );
+        assert_eq!(
+            job_logs_path("acme/widgets", 555),
+            "/repos/acme/widgets/actions/jobs/555/logs"
+        );
+        assert_eq!(
+            rerun_failed_jobs_path("acme/widgets", 77),
+            "/repos/acme/widgets/actions/runs/77/rerun-failed-jobs"
+        );
+    }
 
     #[test]
     fn base64_encodes_without_padding_edge_cases() {
