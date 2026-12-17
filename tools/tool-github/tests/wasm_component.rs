@@ -1325,40 +1325,64 @@ fn a_request_refused_before_its_body_is_read_reports_the_refusal() {
 
 // ── pr_merge with commit_identity: the tool-built squash through the compiled component ────
 
-/// A fake GitHub answering requests in a fixed order, one scripted reply each, recording what
-/// it received.
+/// A loopback server answering requests in a fixed order, one scripted reply each (the last
+/// one repeats), recording what it received.
 struct ScriptedGithub {
     endpoint: String,
+    port: u16,
     requests: Arc<Mutex<Vec<Recorded>>>,
 }
 
 impl ScriptedGithub {
+    /// JSON replies, then HTTP 500 once they run out.
     fn start(replies: Vec<(&'static str, Value)>) -> Self {
+        let exhausted = (
+            "HTTP/1.1 500 Internal Server Error",
+            json!({"message": "the fake ran out of scripted replies"}),
+        );
+        Self::start_raw(
+            replies
+                .into_iter()
+                .chain([exhausted])
+                .map(|(status_line, body)| {
+                    (
+                        status_line,
+                        "content-type: application/json\r\n".to_string(),
+                        body.to_string().into_bytes(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Replies of `(status line, extra header lines each ending CRLF, body)`.
+    fn start_raw(replies: Vec<(&'static str, String, Vec<u8>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("http://127.0.0.1:{port}");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         thread::spawn(move || {
-            let mut replies = replies.into_iter();
-            for stream in listener.incoming() {
+            for (index, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { return };
                 let Some(request) = read_request(&mut stream) else {
                     continue;
                 };
                 recorded.lock().unwrap().push(request);
-                let (status_line, body) = replies.next().unwrap_or((
-                    "HTTP/1.1 500 Internal Server Error",
-                    json!({"message": "the fake ran out of scripted replies"}),
-                ));
-                let body = body.to_string();
-                let response = format!(
-                    "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                let (status_line, headers, body) = &replies[index.min(replies.len() - 1)];
+                let head = format!(
+                    "{status_line}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
             }
         });
-        Self { endpoint, requests }
+        Self {
+            endpoint,
+            port,
+            requests,
+        }
     }
 
     fn requests(&self) -> Vec<Recorded> {
@@ -1594,53 +1618,9 @@ fn the_wasm_component_returns_the_request_record_for_a_refused_direct_call() {
 
 // ── job_log: GitHub's redirect to its results storage, followed by the compiled component ───
 
-/// A loopback server answering each request with the next scripted `(status line, extra
-/// headers, body)` (the last one repeats), recording what it received and how many
-/// connections it accepted.
-struct RawServer {
-    endpoint: String,
-    port: u16,
-    requests: Arc<Mutex<Vec<Recorded>>>,
-}
-
-impl RawServer {
-    fn start(replies: Vec<(&'static str, String, Vec<u8>)>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let endpoint = format!("http://127.0.0.1:{port}");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        thread::spawn(move || {
-            for (index, stream) in listener.incoming().enumerate() {
-                let Ok(mut stream) = stream else { return };
-                let Some(request) = read_request(&mut stream) else {
-                    continue;
-                };
-                recorded.lock().unwrap().push(request);
-                let (status_line, headers, body) = &replies[index.min(replies.len() - 1)];
-                let head = format!(
-                    "{status_line}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(body);
-            }
-        });
-        Self {
-            endpoint,
-            port,
-            requests,
-        }
-    }
-
-    fn requests(&self) -> Vec<Recorded> {
-        self.requests.lock().unwrap().clone()
-    }
-}
-
 /// A fake GitHub answering every request with a 302 to `location`.
-fn redirecting_github(location: &str) -> RawServer {
-    RawServer::start(vec![(
+fn redirecting_github(location: &str) -> ScriptedGithub {
+    ScriptedGithub::start_raw(vec![(
         "HTTP/1.1 302 Found",
         format!("location: {location}\r\n"),
         Vec::new(),
@@ -1669,7 +1649,7 @@ fn the_wasm_component_follows_the_log_redirect_without_the_token() {
     let colour =
         b"\xef\xbb\xbf\x1b[31merror\x1b[0m: boom\r\n\x1b]0;title\x07second\r\nthird\r\n".to_vec();
     let big = three_mib_log();
-    let storage = RawServer::start(vec![
+    let storage = ScriptedGithub::start_raw(vec![
         (
             "HTTP/1.1 200 OK",
             "content-type: text/plain\r\n".to_string(),
@@ -1752,7 +1732,7 @@ fn the_wasm_component_follows_the_log_redirect_without_the_token() {
 #[test]
 fn the_wasm_component_reports_a_refused_log_host_either_way_the_host_refuses_it() {
     for deny in [Deny::AtHandle, Deny::InFuture] {
-        let storage = RawServer::start(vec![(
+        let storage = ScriptedGithub::start_raw(vec![(
             "HTTP/1.1 200 OK",
             String::new(),
             b"never served\n".to_vec(),

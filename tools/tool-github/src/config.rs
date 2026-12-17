@@ -449,33 +449,17 @@ fn check_api_url(url: &str) -> Result<(), String> {
     let Some((host, port)) = split_host_port(authority) else {
         return refuse("its host or port is malformed");
     };
-    if let Some(port) = port {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return refuse("its port is not a number from 0 to 65535");
-        }
+    if port.is_some_and(|port| parse_port(port).is_none()) {
+        return refuse("its port is not a number from 0 to 65535");
     }
     if host.is_empty() {
         return refuse("it has no host");
     }
     if secure {
-        let valid = if let Some(inner) = host.strip_prefix('[') {
-            inner.strip_suffix(']').is_some_and(|ip| {
-                !ip.is_empty()
-                    && ip
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            })
-        } else {
-            host.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        };
-        if !valid {
+        if !is_valid_host(host) {
             return refuse("its host is malformed");
         }
-    } else if !["localhost", "127.0.0.1", "[::1]"].contains(&host.to_ascii_lowercase().as_str()) {
+    } else if !is_loopback_host(host) {
         return refuse("plain http:// is accepted only to localhost, 127.0.0.1 or [::1]");
     }
     Ok(())
@@ -483,7 +467,7 @@ fn check_api_url(url: &str) -> Result<(), String> {
 
 /// `host[:port]`, with a bracketed IPv6 host kept in its brackets. `None` when a bracket is
 /// unbalanced or junk follows it.
-fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     if authority.starts_with('[') {
         let end = authority.find(']')?;
         let (host, rest) = authority.split_at(end + 1);
@@ -497,6 +481,38 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
             None => Some((authority, None)),
         }
     }
+}
+
+/// A port written as digits, from 0 to 65535.
+pub(crate) fn parse_port(port: &str) -> Option<u16> {
+    port.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
+/// A DNS name or IPv4 address, or an IPv6 literal in its brackets.
+pub(crate) fn is_valid_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[') {
+        inner.strip_suffix(']').is_some_and(|ip| {
+            !ip.is_empty()
+                && ip
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        })
+    } else {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    }
+}
+
+/// The hosts plain `http://` is accepted to.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|loopback| host.eq_ignore_ascii_case(loopback))
 }
 
 fn bool_field(raw: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>, String> {

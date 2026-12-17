@@ -676,6 +676,11 @@ fn s10_an_unfollowable_location_is_response_invalid_with_no_download() {
             Some("\"ftp\""),
         ),
         (Some("https:///x/job-logs.txt?sig=SIGNED"), None),
+        // Junk after an IPv6 bracket would be dialled as part of the host.
+        (Some("http://[::1]evil.example.test/x?sig=SIGNED"), None),
+        (Some("https://results.example.test:+443/x?sig=SIGNED"), None),
+        (Some("http://127.0.0.1?sig=SIGNED"), None),
+        (Some("http://127.0.0.1#@results.example.test/x"), None),
         (
             Some("https://results.example.test:99999/x?sig=SIGNED"),
             None,

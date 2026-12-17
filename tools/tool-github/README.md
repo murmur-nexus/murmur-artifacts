@@ -593,7 +593,7 @@ credential gateway returns the redirect to the tool and never sends the token to
 |---|---|
 | Headers sent | Only `user-agent: tool-github`. Never the token, an `authorization` header or a GitHub header, on either route |
 | Followed | An absolute `https://` `Location`, or `http://` to `127.0.0.1`, `localhost` or `[::1]` |
-| Refused with `response_invalid`, nothing downloaded | A missing or relative `Location`, `http://` to any other host, userinfo (`user:password@`), any other scheme, no host, or a bad port |
+| Refused with `response_invalid`, nothing downloaded | A missing or relative `Location`, `http://` to any other host, userinfo (`user:password@`), any other scheme, no host, a malformed host or port, or a query or fragment before any path |
 | Another redirect | Never followed: a `3xx` from the log host is `upstream_error` |
 | In a result | Only `log_host`: the scheme and host, plus the port when it is not the default. The signed URL's path and query never appear in any result, summary or failure |
 | A log in GitHub's own reply | Used as the log, stripped and cut the same way, with `log_host: null` and no download |
@@ -657,7 +657,7 @@ What the grant widens, and what it does not:
 |---|---|
 | GitHub API calls | Unchanged: they still go only through the gateway (or, with `owners`, to `api_url`) |
 | The storage hosts | Receive no token. Each log can be read only through the signed URL GitHub hands out, which expires in about a minute |
-| Other entries | An entry that declares its own `network.allow` gains nothing |
+| Other entries | An entry that declares its own `network.allow` gains nothing. A tool entry with none inherits the capsule-wide list, so it can reach the storage hosts too |
 | The capsule ceiling | The capsule-wide list now names the storage hosts, so anything the ceiling governs can reach them, capsule shell commands included |
 
 ## Input

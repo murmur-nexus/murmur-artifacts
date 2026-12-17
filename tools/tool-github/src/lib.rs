@@ -156,12 +156,7 @@ mod wasm_tool {
             let response =
                 dispatch_request(method, &url, headers, &body_bytes).map_err(|e| e.message)?;
             let status = response.status();
-            let location = response
-                .headers()
-                .get("location")
-                .into_iter()
-                .next()
-                .map(|value| String::from_utf8_lossy(&value).into_owned());
+            let location = location_header(&response);
             let body = consume_body(response)?;
             Ok(HttpReply {
                 status,
@@ -187,28 +182,13 @@ mod wasm_tool {
                 }
             })?;
             let status = response.status();
-            let location = response
-                .headers()
-                .get("location")
-                .into_iter()
-                .next()
-                .map(|value| String::from_utf8_lossy(&value).into_owned());
-            let incoming_body = response
-                .consume()
-                .map_err(|()| DownloadError::Failed("failed to consume the log body".into()))?;
-            let stream = incoming_body
-                .stream()
-                .map_err(|()| DownloadError::Failed("failed to stream the log body".into()))?;
+            let location = location_header(&response);
             let mut tail = TailBuffer::new(keep_last);
-            loop {
-                let chunk = read_chunk(&stream).map_err(DownloadError::Failed)?;
-                if chunk.is_empty() {
-                    break;
-                }
-                tail.push(&chunk);
-            }
-            drop(stream);
-            let _ = wasip2::http::types::IncomingBody::finish(incoming_body);
+            read_body(response, |chunk| {
+                tail.push(chunk);
+                Ok(())
+            })
+            .map_err(DownloadError::Failed)?;
             let (tail, bytes_total, newlines_total) = tail.finish();
             Ok(Download {
                 status,
@@ -296,28 +276,50 @@ mod wasm_tool {
         }
     }
 
-    fn consume_body(response: wasip2::http::types::IncomingResponse) -> Result<Vec<u8>, String> {
+    fn location_header(response: &wasip2::http::types::IncomingResponse) -> Option<String> {
+        response
+            .headers()
+            .get("location")
+            .into_iter()
+            .next()
+            .map(|value| String::from_utf8_lossy(&value).into_owned())
+    }
+
+    /// Hand each chunk of the response body to `on_chunk` until the body ends or it fails.
+    fn read_body(
+        response: wasip2::http::types::IncomingResponse,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let incoming_body = response
             .consume()
             .map_err(|()| "failed to consume response body".to_string())?;
         let stream = incoming_body
             .stream()
             .map_err(|()| "failed to stream response body".to_string())?;
-        let mut bytes = Vec::new();
         loop {
             let chunk = read_chunk(&stream)?;
             if chunk.is_empty() {
                 break;
             }
-            bytes.extend_from_slice(&chunk);
+            on_chunk(&chunk)?;
+        }
+        drop(stream);
+        let _ = wasip2::http::types::IncomingBody::finish(incoming_body);
+        Ok(())
+    }
+
+    /// The whole response body, up to [`MAX_RESPONSE_BYTES`].
+    fn consume_body(response: wasip2::http::types::IncomingResponse) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        read_body(response, |chunk| {
+            bytes.extend_from_slice(chunk);
             if bytes.len() > MAX_RESPONSE_BYTES {
                 return Err(format!(
                     "response body exceeded {MAX_RESPONSE_BYTES} bytes; not reading further"
                 ));
             }
-        }
-        drop(stream);
-        let _ = wasip2::http::types::IncomingBody::finish(incoming_body);
+            Ok(())
+        })?;
         Ok(bytes)
     }
 

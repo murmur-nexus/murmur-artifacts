@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{self, repo_owner, CommitIdentity, Config, MergeMethod};
+use crate::config::{
+    self, is_loopback_host, is_valid_host, parse_port, repo_owner, split_host_port, CommitIdentity,
+    Config, MergeMethod,
+};
 use crate::git::object::ObjectKind;
 use crate::git::pack::OpenError as PackOpenError;
 use crate::git::rebuild;
@@ -2354,8 +2357,13 @@ fn fast_forward_base(
 
 // ── GitHub Actions ───────────────────────────────────────────────────────────
 
-/// The step conclusions `run_jobs` lists under a job's `failed_steps`.
-const FAILED_STEP_CONCLUSIONS: [&str; 3] = ["failure", "timed_out", "cancelled"];
+/// Whether a run, job or step ended `failure`, `timed_out` or `cancelled`.
+fn ended_badly(item: &Value) -> bool {
+    matches!(
+        item.get("conclusion").and_then(Value::as_str),
+        Some("failure" | "timed_out" | "cancelled")
+    )
+}
 
 /// `item[key]`, or `null` when absent.
 fn field(item: &Value, key: &str) -> Value {
@@ -2416,14 +2424,7 @@ fn run_list(
         .iter()
         .filter(|run| run["status"] != json!("completed"))
         .count();
-    let failed = runs
-        .iter()
-        .filter(|run| {
-            run["conclusion"]
-                .as_str()
-                .is_some_and(|conclusion| FAILED_STEP_CONCLUSIONS.contains(&conclusion))
-        })
-        .count();
+    let failed = runs.iter().filter(|run| ended_badly(run)).count();
     let mut summary = format!(
         "{} workflow run(s) for commit {} on {repo}: {unfinished} not completed, {failed} failed, \
          cancelled or timed out",
@@ -2474,11 +2475,7 @@ fn run_jobs(
                 .map(Vec::as_slice)
                 .unwrap_or_default()
                 .iter()
-                .filter(|step| {
-                    step.get("conclusion")
-                        .and_then(Value::as_str)
-                        .is_some_and(|conclusion| FAILED_STEP_CONCLUSIONS.contains(&conclusion))
-                })
+                .filter(|step| ended_badly(step))
                 .map(|step| {
                     json!({
                         "number": field(step, "number"),
@@ -2507,11 +2504,7 @@ fn run_jobs(
 
     let failed: Vec<String> = jobs
         .iter()
-        .filter(|job| {
-            job["conclusion"]
-                .as_str()
-                .is_some_and(|conclusion| FAILED_STEP_CONCLUSIONS.contains(&conclusion))
-        })
+        .filter(|job| ended_badly(job))
         .map(|job| match (job["name"].as_str(), &job["id"]) {
             (Some(name), id) => format!("{name} ({id})"),
             (None, id) => id.to_string(),
@@ -2591,32 +2584,36 @@ fn log_target(location: Option<&str>, status: u16) -> Result<LogTarget<'_>, Resp
         return refuse(format!("a {scheme}: Location with no host"));
     };
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // The dialler splits the authority off at the first `/`, so a query or fragment before one
+    // would be dialled as part of the host that was checked here.
+    if matches!(rest[authority.len()..].chars().next(), Some('?' | '#')) {
+        return refuse(format!(
+            "a {scheme}: Location with a query or fragment before any path"
+        ));
+    }
     if let Some(at) = authority.rfind('@') {
-        let host = &authority[at + 1..];
-        let host = if is_host_text(host) { host } else { "<host>" };
+        let host = split_host_port(&authority[at + 1..])
+            .map(|(host, _)| host)
+            .filter(|host| is_valid_host(host))
+            .unwrap_or("<host>");
         return refuse(format!(
             "a Location to {scheme}://{host} carrying userinfo before its host"
         ));
     }
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => match bracketed.split_once(']') {
-            Some((inner, after)) => (&authority[..inner.len() + 2], after.strip_prefix(':')),
-            None => return refuse(format!("a {scheme}: Location with an unclosed IPv6 host")),
-        },
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
+    let Some((host, port)) = split_host_port(authority) else {
+        return refuse(format!(
+            "a {scheme}: Location with a malformed host or port"
+        ));
     };
     let host = host.to_ascii_lowercase();
-    if host.is_empty() || host == "[]" || !is_host_text(&host) {
+    if !is_valid_host(&host) {
         return refuse(format!("a {scheme}: Location with no usable host"));
     }
     let port = match port {
-        None | Some("") => None,
-        Some(port) => match port.parse::<u16>() {
-            Ok(port) => Some(port),
-            Err(_) => return refuse(format!("a Location to {scheme}://{host} with a bad port")),
+        None => None,
+        Some(port) => match parse_port(port) {
+            Some(port) => Some(port),
+            None => return refuse(format!("a Location to {scheme}://{host} with a bad port")),
         },
     };
     let default_port = if scheme == "https" { 443 } else { 80 };
@@ -2624,21 +2621,12 @@ fn log_target(location: Option<&str>, status: u16) -> Result<LogTarget<'_>, Resp
         Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
         _ => format!("{scheme}://{host}"),
     };
-    if scheme == "http" && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+    if scheme == "http" && !is_loopback_host(&host) {
         return refuse(format!(
             "a Location to {origin}, plain http to a host that is not loopback"
         ));
     }
     Ok(LogTarget { url, origin })
-}
-
-/// Whether `text` is safe to show as a host: letters, digits, `.`, `-`, and an IPv6 literal's
-/// brackets and colons.
-fn is_host_text(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".-[]:".contains(c))
 }
 
 /// `text` with `target`'s URL, path and query taken out, leaving only its origin.
