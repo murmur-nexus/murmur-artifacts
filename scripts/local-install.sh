@@ -15,11 +15,20 @@
 # unchanged version re-pins the new bytes; this script checks the pin came out as the
 # zip's sha256 rather than writing it.
 #
+# A script capsule artifact (`runtime: capsule`, under capsules/) is never an
+# `artifacts:` entry, so it takes no `mur install` and no lock check. It is built,
+# validated and packed the same way; then the zip's one root `*.wasm` entry is copied to
+# <target-capsule-dir>/capsule.wasm, the component `mur run` loads first from that folder,
+# and its sha256 is printed. The folder's own murmur.yaml declares the tools the component
+# may call. A folder whose murmur.yaml holds an `inference:` block is refused: that is an
+# agent capsule, which never runs a capsule component.
+#
 # Usage:
 #   scripts/local-install.sh <artifact-name> <target-capsule-dir>
 #
 # <target-capsule-dir> must be a capsule folder holding murmur.yaml; the install lands
-# in its .murmur/ and its murmur.lock. Any other folder is refused before anything is built.
+# in its .murmur/ and its murmur.lock, or for a script capsule artifact in its
+# capsule.wasm. Any other folder is refused before anything is built.
 #
 # Example:
 #   scripts/local-install.sh hook-compact /path/to/capsule-folder
@@ -50,7 +59,11 @@ if [ -z "$ROW" ]; then
   echo "error: no artifact named '$NAME'; ./scripts/list-artifacts.sh lists them" >&2
   exit 1
 fi
-IFS=$'\t' read -r ART_PATH _name VERSION _runtime KIND <<< "$ROW"
+IFS=$'\t' read -r ART_PATH _name VERSION RUNTIME KIND <<< "$ROW"
+if [ "$RUNTIME" = "capsule" ] && grep -q '^inference:' "$CAPSULE_DIR/murmur.yaml"; then
+  echo "error: $CAPSULE_DIR/murmur.yaml has an 'inference:' block; that is an agent capsule, which never runs a capsule component. Place $NAME in a script capsule folder (a murmur.yaml with no 'inference:')" >&2
+  exit 1
+fi
 CAPSULE_DIR="$(cd "$CAPSULE_DIR" && pwd)"
 LOCK="$CAPSULE_DIR/murmur.lock"
 OUT="$(mktemp -d)"
@@ -73,6 +86,26 @@ esac
 echo "→ [2/4] package via mur build"
 ZIP="$(bash "$SCRIPT_DIR/package-artifact.sh" "$REPO_ROOT/$ART_PATH" "$OUT")"
 echo "    $(basename "$ZIP")"
+
+if [ "$RUNTIME" = "capsule" ]; then
+  # The zip's one root *.wasm entry, as the bytes a preset copies out of the installed zip.
+  echo "→ [3/4] place $NAME as $CAPSULE_DIR/capsule.wasm"
+  python3 - "$ZIP" "$CAPSULE_DIR/capsule.wasm" <<'PY'
+import os, shutil, sys, zipfile
+zip_path, dest = sys.argv[1:3]
+with zipfile.ZipFile(zip_path) as z:
+    roots = [n for n in z.namelist() if "/" not in n and n.endswith(".wasm")]
+    if len(roots) != 1:
+        sys.exit(f"error: {zip_path} holds {len(roots)} root *.wasm entries; expected exactly one")
+    with z.open(roots[0]) as src, open(dest + ".tmp", "wb") as out:
+        shutil.copyfileobj(src, out)
+os.replace(dest + ".tmp", dest)
+PY
+  echo "→ [4/4] capsule.wasm sha256 $(sha256_of "$CAPSULE_DIR/capsule.wasm")"
+  echo
+  echo "✓ placed $NAME@$VERSION → $CAPSULE_DIR/capsule.wasm"
+  exit 0
+fi
 
 echo "→ [3/4] install into $CAPSULE_DIR"
 ( cd "$CAPSULE_DIR" && "$MUR" install "$ZIP" )

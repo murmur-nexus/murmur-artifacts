@@ -28,6 +28,8 @@
 #   murmur-fake-computer               -> TOOL   category (test-only: the drivers'
 #                                               computer-tool suites pack it;
 #                                               nothing publishes it)
+#   capsule-*                          -> CAPSULE category (a script capsule component,
+#                                               `runtime: capsule`, under capsules/)
 #   anything else                      -> ERROR  (fail closed: an unrecognised
 #                                               artifact must not silently skip)
 #
@@ -52,6 +54,10 @@
 #         pulls in, which must export no function. No other artifact may import murmur:bus/bus:
 #         murmur refuses at launch any artifact importing it that `code_mode.repl` does not name
 #         (E-CAP-022).
+#   CAPSULE: export set == { murmur:capsule/run@<capsule-wit-version> }; murmur:* imports subset
+#         of the `world capsule` import set — { murmur:tool-registry/invoke } plus the type-only
+#         murmur:tool/run instance that invoke's `use murmur:tool/run.{tool-input, tool-result,
+#         status}` pulls in, which must export no function.
 #   PROCESS-DRIVER: export set == { murmur:driver/process@<process-driver-wit-version> }; zero
 #         murmur:* imports. The runtime instantiates a process driver on an empty WASI context
 #         with no murmur host import at all, so any murmur:* import is a component that cannot
@@ -65,7 +71,7 @@
 # one goes beside `driver-claude-code`, `driver-codex-cli` and `driver-grok-build`.
 #
 # The exported interface's version is read from the vendored WIT that the
-# components are built against ($HOOK_WIT / $TOOL_WIT / $PROCESS_DRIVER_WIT below), never
+# components are built against ($HOOK_WIT / $TOOL_WIT / $CAPSULE_WIT / $PROCESS_DRIVER_WIT below), never
 # hardcoded, so
 # a WIT package bump propagates here with no edit to this script. The host links
 # exactly one version of each interface, so a component built against a stale
@@ -95,6 +101,7 @@ BUILD_DIR="$REPO_ROOT/target/wasm32-wasip2/release"
 HOOK_WIT="$REPO_ROOT/wit/hook/deps/murmur-hook/lifecycle.wit"
 TOOL_WIT="$REPO_ROOT/wit/guest/deps/murmur-tool/tool.wit"
 PROCESS_DRIVER_WIT="$REPO_ROOT/wit/process-driver/process.wit"
+CAPSULE_WIT="$REPO_ROOT/wit/guest/deps/murmur-capsule/capsule.wit"
 
 if [ "$#" -gt 1 ]; then
   echo "usage: $0 [<path-to-.wasm>]" >&2
@@ -127,6 +134,7 @@ wit_package_version() {
 hook_version="$(wit_package_version "$HOOK_WIT" "murmur:hook")"
 tool_version="$(wit_package_version "$TOOL_WIT" "murmur:tool")"
 process_driver_version="$(wit_package_version "$PROCESS_DRIVER_WIT" "murmur:driver")"
+capsule_version="$(wit_package_version "$CAPSULE_WIT" "murmur:capsule")"
 
 # ---- single-artifact validation ----------------------------------------------
 # Returns 0 pass / 1 validation failure / 2 unrecognised artifact name.
@@ -163,6 +171,11 @@ validate_one() {
       category="tool"
       expected_export="murmur:tool/run"
       expected_version="$tool_version"
+      ;;
+    capsule-*)
+      category="capsule"
+      expected_export="murmur:capsule/run"
+      expected_version="$capsule_version"
       ;;
     *)
       echo "FAIL: $base — unrecognised artifact name; refusing to skip validation (add it to the category map in scripts/validate-component.sh)" >&2
@@ -255,6 +268,28 @@ validate_one() {
         murmur:runtime/inference|murmur:runtime/tokens|murmur:task-io/read|murmur:conversation/read|murmur:hook/lifecycle) ;;
         *)
           echo "FAIL: $base (hook): unexpected import '$i' — hook components may import only the murmur:* interfaces 'world hook' declares (murmur:runtime/inference, murmur:runtime/tokens, murmur:task-io/read, murmur:conversation/read)" >&2
+          fail=1
+          ;;
+      esac
+    done <<< "$murmur_imports"
+  elif [ "$category" = "capsule" ]; then
+    # A script capsule may import what `world capsule` declares: murmur:tool-registry/invoke.
+    # invoke does `use murmur:tool/run.{tool-input, tool-result, status}`, so murmur:tool/run
+    # rides along as an instance; it must be type-only, carrying no function.
+    while IFS= read -r i; do
+      [ -n "$i" ] || continue
+      case "$i" in
+        murmur:tool-registry/invoke) ;;
+        murmur:tool/run)
+          if type_only_import "$wasm" "murmur:tool/run"; then
+            type_only="murmur:tool/run"
+          else
+            echo "FAIL: $base (capsule): import 'murmur:tool/run' is not a type-only instance — a script capsule may import it only for invoke's types, with no function" >&2
+            fail=1
+          fi
+          ;;
+        *)
+          echo "FAIL: $base (capsule): unexpected import '$i' — a script capsule may import only murmur:tool-registry/invoke (and the type-only murmur:tool/run it uses)" >&2
           fail=1
           ;;
       esac
