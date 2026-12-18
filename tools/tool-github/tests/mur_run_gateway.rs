@@ -1314,3 +1314,68 @@ fn an_ungranted_log_host_is_log_host_not_allowed() {
         "murmur must refuse the download before it connects"
     );
 }
+
+/// An entry whose `config:` sets none of `allow_close_pr`, `allow_delete_branch` and
+/// `allow_merge` refuses all three ops a reverse step or preflight would call, and GitHub hears
+/// nothing.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn close_delete_and_enqueue_are_refused_unless_config_allows_them() {
+    let staging = stage();
+    let github = Upstream::start(vec![fake_github_pr_response()]);
+    let calls = [
+        (
+            "toolu_close",
+            json!({"op": "pr_close", "number": 7, "comment": "x"}),
+            "allow_close_pr",
+        ),
+        (
+            "toolu_delete",
+            json!({"op": "branch_delete", "branch": "probe"}),
+            "allow_delete_branch",
+        ),
+        (
+            "toolu_enqueue",
+            json!({"op": "pr_enqueue", "number": 7, "expected_head_sha": "a".repeat(40)}),
+            "allow_merge",
+        ),
+    ];
+    let llm = Upstream::start(
+        calls
+            .iter()
+            .map(|(id, input, _)| tool_use_response(id, input.clone()))
+            .chain([end_turn_response()])
+            .collect(),
+    );
+    staging.write_manifest(&llm.endpoint, Some(&github.endpoint));
+
+    let Session { output, .. } = run_session(&staging);
+
+    for (id, input, key) in &calls {
+        let text = tool_result_text(&llm, id);
+        let data: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(
+            data["error_kind"],
+            json!("operation_not_allowed"),
+            "{input}: {data}"
+        );
+        assert!(
+            data["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&format!("{key}: true")),
+            "{input}: {data}"
+        );
+    }
+    assert_eq!(
+        llm.requests().len(),
+        calls.len() + 1,
+        "the model was asked once per tool result and once to start"
+    );
+    assert!(
+        github.requests().is_empty(),
+        "nothing may reach GitHub: {:?}",
+        github.requests()
+    );
+    assert!(output.status.success(), "{}", combined(&output));
+}

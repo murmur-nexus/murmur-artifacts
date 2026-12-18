@@ -1,19 +1,19 @@
 name: tool-github
-version: 0.15.0
+version: 0.16.0
 runtime: tool
 implementation: wasm
 description: |
   Push a local commit range to GitHub, byte-reproducing each commit so the remote branch
-  lands on the identical local SHA, fetch a remote branch back the same way, and open, edit,
-  inspect, list and merge pull requests against the repos the operator pinned, and watch CI:
-  list a commit's GitHub Actions runs and a run's jobs, read a job's log and rerun a run's
-  failed jobs. The GitHub
+  lands on the identical local SHA, fetch a remote branch back the same way, open, edit,
+  inspect, list, merge and close pull requests against the repos the operator pinned, add one to
+  its merge queue, delete a branch, and watch CI: list a commit's GitHub Actions runs and a
+  run's jobs, read a job's log and rerun a run's failed jobs. The GitHub
   token is bound by the operator and attached by the runtime's credential gateway; this tool
   never holds it. Only a repo owner the operator maps to an environment variable uses that
   variable's token instead, which this tool sends directly to GitHub.
 
   Input is {"op": "push"|"fetch"|"pr_create"|"pr_edit"|"pr_view"|"pr_list"|"pr_merge"|
-  "run_list"|"run_jobs"|"job_log"|"run_rerun_failed", ...}:
+  "run_list"|"run_jobs"|"job_log"|"run_rerun_failed"|"pr_close"|"branch_delete"|"pr_enqueue", ...}:
 
     push       {repo_path?, head_sha, remote_branch, force?}  -> {remote_branch, head_sha, created, objects_uploaded}
     fetch      {repo_path?, branch?, remote?}  -> {branch, remote_ref, head_sha, previous_sha, objects_written}
@@ -26,6 +26,9 @@ description: |
     run_jobs   {run_id}  -> {run_id, total_count, jobs: [{id, name, status, conclusion, started_at, completed_at, url, failed_steps: [{number, name, conclusion}]}]}
     job_log    {job_id, tail_lines?}  -> {job_id, log, truncated, lines_total, lines_returned, bytes_total, log_host}
     run_rerun_failed {run_id}  -> {run_id, rerun_requested}
+    pr_close   {number, comment?}  -> {number, url, state, head_ref, head_sha, already_closed, comment_url}
+    branch_delete {branch}  -> {branch, deleted, head_sha}
+    pr_enqueue {number, expected_head_sha}  -> {number, url, head_sha, queued, position, queue_state, enqueued_at}
 
   Every op also takes repo: the pinned repo the call is for, as owner/name (any case). It is
   required when config: pins more than one repo, and optional with one; a repo that is not
@@ -116,6 +119,33 @@ description: |
   is not_mergeable. The commit message is the caller's message, else GitHub's own, unless
   config: sets merge_trailer; rebase never carries a message or a trailer.
 
+  pr_close is refused with operation_not_allowed, before anything is sent, unless config: sets
+  allow_close_pr: true. It reads the pull request first: one already closed without merging
+  returns already_closed: true and writes nothing, and a merged one is conflict. Otherwise it
+  posts comment, when given, as a conversation comment (sent as given; pr_footer is never
+  added), then closes the pull request; comment_url is the comment's URL, or null. A comment
+  GitHub refuses stops the call before the close; a close GitHub refuses after the comment
+  posted adds comment_url to the failure. It needs Pull requests: read and write.
+
+  branch_delete is refused with operation_not_allowed, before anything is sent, unless config:
+  sets allow_delete_branch: true. It never deletes the repo's default branch, whatever config:
+  says (allow_push_default_branch included): it reads the repo, and a branch equal to the
+  default branch ignoring case is refused with operation_not_allowed before anything else is
+  sent. It then reads the branch and deletes it, returning the SHA it held as head_sha. A branch
+  that does not exist is deleted: false with head_sha: null, not an error. It needs Contents:
+  read and write.
+
+  pr_enqueue adds a pull request to its base branch's merge queue. It is gated by allow_merge:
+  true alone, the same key as pr_merge, and merge_methods is not consulted: the queue's own
+  ruleset picks the method. It reads the pull request: a closed or merged one is conflict, and a
+  head other than expected_head_sha (the head the caller last saw in pr_view) is head_moved,
+  naming both SHAs; neither sends the mutation. It then sends GraphQL's enqueuePullRequest with
+  that head as expectedHeadOid. GitHub's errors type FORBIDDEN is upstream_forbidden, NOT_FOUND
+  is not_found, and any other is not_mergeable with GitHub's text: a base branch with no merge
+  queue refuses it, and pr_merge merges such a pull request directly. position, queue_state
+  (QUEUED, AWAITING_CHECKS, MERGEABLE, LOCKED or UNMERGEABLE) and enqueued_at are GitHub's. It
+  needs Pull requests: read and write.
+
   With config: commit_identity set, a merge or squash commit is built by the tool itself
   through GitHub's Git Data API from the merge GitHub computed for the PR, authored and
   committed by that identity and carrying the merge_trailer, and the base branch is
@@ -175,13 +205,17 @@ description: |
             allow_merge: true
             merge_methods: [squash]
             allow_rerun: false
+            allow_close_pr: false
+            allow_delete_branch: false
             allow_force_push: false
             allow_push_default_branch: false
 
   and stores it with `mur config set -g credentials.GITHUB_TOKEN <token>`. The calls are
   brokered but not metered by murmur. The config: block (config_version: 1) requires repo
-  ("owner/name") and additionally sets allow_merge, merge_methods, allow_rerun (run_rerun_failed
-  is refused unless true), allow_force_push,
+  ("owner/name") and additionally sets allow_merge (pr_merge and pr_enqueue are refused unless
+  true), merge_methods, allow_rerun (run_rerun_failed is refused unless true), allow_close_pr
+  (pr_close is refused unless true), allow_delete_branch (branch_delete is refused unless true;
+  never the default branch), allow_force_push,
   allow_push_default_branch, pr_footer (a line appended to every PR body this tool opens or
   edits; unset or false appends nothing) and merge_trailer (a "Key: value" trailer appended to
   every merge or squash commit message; unset or false appends nothing) and commit_identity
@@ -224,7 +258,7 @@ input_schema:
   properties:
     op:
       type: string
-      description: "Which operation to run: push, fetch, pr_create, pr_edit, pr_view, pr_list, pr_merge, run_list, run_jobs, job_log or run_rerun_failed."
+      description: "Which operation to run: push, fetch, pr_create, pr_edit, pr_view, pr_list, pr_merge, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete or pr_enqueue."
     repo:
       type: string
       description: "Every op. The pinned repo this call is for, as owner/name. Required when config pins more than one."
@@ -242,7 +276,7 @@ input_schema:
       description: "push only. Force a non-fast-forward push. Requires config.allow_force_push: true."
     branch:
       type: string
-      description: "fetch only. The branch on the pinned repo to fetch. Defaults to the repo's default branch."
+      description: "fetch, branch_delete only. For fetch, the branch on the pinned repo to fetch (defaults to the repo's default branch); for branch_delete, the branch to delete (required; never the default branch)."
     remote:
       type: string
       description: "fetch only. The remote name to record the branch under, as refs/remotes/<remote>/<branch>. Defaults to \"origin\"."
@@ -266,7 +300,7 @@ input_schema:
       description: "pr_create only. Open the pull request as a draft. Defaults to false."
     number:
       type: integer
-      description: "pr_view, pr_merge, pr_edit only. The pull request number."
+      description: "pr_view, pr_merge, pr_edit, pr_close, pr_enqueue only. The pull request number."
     state:
       type: string
       description: "pr_list only. Filter by state: open, closed or all. A merged pull request is closed; there is no merged filter, so read each item's merged."
@@ -275,10 +309,13 @@ input_schema:
       description: "pr_merge only. One of merge, squash, rebase. Must be listed under config.merge_methods; defaults to the first one listed."
     expected_head_sha:
       type: string
-      description: "pr_merge only. The PR's head SHA as you last saw it in pr_view (40 hex characters). The merge is refused with head_moved if the PR has changed since."
+      description: "pr_merge, pr_enqueue only. The PR's head SHA as you last saw it in pr_view (40 hex characters). The merge or the queueing is refused with head_moved if the PR has changed since."
     message:
       type: string
       description: "pr_merge only. The merge commit message; defaults to the PR body for squash and the PR title for merge."
+    comment:
+      type: string
+      description: "pr_close only. A comment posted on the pull request, as given, before it is closed."
     run_id:
       type: integer
       description: "run_jobs, run_rerun_failed only. The workflow run's id, as run_list returns it."

@@ -353,7 +353,7 @@ fn token_permission_rows() -> Vec<(String, String, String)> {
 #[test]
 fn the_token_permissions_table_has_a_row_for_every_op() {
     let ops = parser_ops();
-    assert_eq!(ops.len(), 11, "{ops:?}");
+    assert_eq!(ops.len(), 14, "{ops:?}");
     let rows = token_permission_rows();
     for op in &ops {
         let matching: Vec<_> = rows.iter().filter(|(name, _, _)| name == op).collect();

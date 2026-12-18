@@ -2,8 +2,9 @@
 
 Pushes a local commit range from a capsule's workdir to a pinned GitHub repo, and the remote
 branch lands on the identical SHA. It also fetches a branch back, and opens, edits, inspects,
-lists and merges pull requests on the pinned repos, and watches CI: it lists a commit's GitHub
-Actions runs and a run's jobs, reads a job's log and reruns failed jobs. The operator pins the
+lists, merges and closes pull requests on the pinned repos, adds one to a merge queue, deletes a
+branch, and watches CI: it lists a commit's GitHub Actions runs and a run's jobs, reads a job's
+log and reruns failed jobs. The operator pins the
 repos and binds the
 GitHub token on the tool's entry, and the runtime attaches the token to every request. The tool
 never holds, reads or builds that token. An owner the operator maps to an environment variable
@@ -18,7 +19,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.15.0
+mur install -g murmur/tool-github@0.16.0
 ```
 
 ## Binding the token
@@ -29,7 +30,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.15.0
+    version: 0.16.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -77,9 +78,12 @@ needs only its own permission:
 | `run_jobs` | Actions: read | `repo` |
 | `job_log` | Actions: read | `repo` |
 | `run_rerun_failed` | Actions: read and write | `repo` |
+| `pr_close` | Pull requests: read and write (the close and the comment are both writes) | `repo` |
+| `branch_delete` | Contents: read and write | `repo` |
+| `pr_enqueue` | Pull requests: read and write | `repo` |
 
-Every fine-grained token also holds Metadata: read, which `push` and `fetch` use to read the
-repo's default branch. These are the permissions GitHub lists for each endpoint the op calls in
+Every fine-grained token also holds Metadata: read, which `push`, `fetch` and `branch_delete`
+use to read the repo's default branch. These are the permissions GitHub lists for each endpoint the op calls in
 [Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
 A classic token needs no scope to read a public repo, and `public_repo` instead of `repo` to
 write to one.
@@ -135,7 +139,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.15.0
+    version: 0.16.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -213,8 +217,10 @@ is refused with `config_invalid`.
 | `repos` | non-empty list of `owner/name` | required, unless `repo` is set | The repos this entry may touch. No two may differ only in case. Never together with `repo` |
 | `owners` | mapping of owner → variable name | unset | The environment variable holding each listed owner's token (see [One token per owner](#one-token-per-owner)). Each owner must own a pinned repo; two owners that differ only in case are refused. Each value is a variable name matching `^[A-Z_][A-Z0-9_]*$`, never a token. A name murmur refuses with `E-CAP-016` is refused. Unset sends every call through the gateway |
 | `api_url` | string | `https://api.github.com` | Where an owner-mapped call goes: `https://` with a host and optional port and path, or `http://` to `localhost`, `127.0.0.1` or `[::1]`. Userinfo, a query and a fragment are refused. Only allowed with `owners` |
-| `allow_merge` | boolean | `false` | `pr_merge` is refused with `operation_not_allowed` unless `true` |
+| `allow_merge` | boolean | `false` | `pr_merge` and `pr_enqueue` are refused with `operation_not_allowed`, before anything is sent, unless `true`. `pr_enqueue` needs only this key: it does not read `merge_methods` |
 | `allow_rerun` | boolean | `false` | `run_rerun_failed` is refused with `operation_not_allowed`, before anything is sent, unless `true` |
+| `allow_close_pr` | boolean | `false` | `pr_close` is refused with `operation_not_allowed`, before anything is sent, unless `true` |
+| `allow_delete_branch` | boolean | `false` | `branch_delete` is refused with `operation_not_allowed`, before anything is sent, unless `true`. It never allows deleting the repo's default branch (see [Branches](#branches)) |
 | `merge_methods` | list of `merge`, `squash`, `rebase` | `[]` | The methods `pr_merge` may use. The first is the default when the call names none |
 | `allow_force_push` | boolean | `false` | A `push` with `force: true` is refused with `operation_not_allowed` unless `true` |
 | `allow_push_default_branch` | boolean | `false` | A `push` to the repo's default branch is refused with `operation_not_allowed` unless `true` |
@@ -350,6 +356,8 @@ commits ahead of the local repository is refused with `operation_not_allowed`.
 | `pr_view` | Reads one pull request: its title, body, branches, draft flag, mergeability, head SHA, whether and when it was merged, reviews, check runs and commit statuses, conversation comments, and how many of its commits are unsigned. A part that cannot be read is left out and listed in `missing` (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) |
 | `pr_list` | Lists pull requests, filtered by `state`, `head` and `base`, with one request. Each item carries its `head_sha`, `url`, `merged` and `merged_at`. A merged pull request is `state: closed` with `merged: true`; one closed without merging is `state: closed` with `merged: false`. GitHub has no `merged` filter: list with `state: closed` and read `merged`. Give `head` as `owner:branch`: GitHub ignores a bare branch name and lists every pull request |
 | `pr_merge` | Merges one pull request, if `allow_merge` and `merge_methods` allow it |
+| `pr_close` | Closes one pull request without merging it, after posting `comment` on it when given, if `allow_close_pr` allows it |
+| `pr_enqueue` | Adds one pull request to its base branch's merge queue, pinned to the head the caller last saw, if `allow_merge` allows it |
 
 ### Body from a file
 
@@ -391,6 +399,32 @@ sends it to GitHub, and if the PR has moved since, GitHub refuses the merge and 
 `head_moved`. A PR GitHub cannot merge is `not_mergeable`. With `commit_identity` set, a `merge`
 or `squash` commit is built by the tool instead, as described in
 [Commit identity](#commit-identity).
+
+### Closing a pull request
+
+`pr_close` reads the pull request first. A pull request already closed without merging comes back
+`already_closed: true`, and nothing is written. A merged one is refused with `conflict`. Otherwise
+the tool posts `comment`, when given, as a conversation comment (`POST
+/repos/{repo}/issues/{n}/comments`, the text sent as given, without `pr_footer`), then closes the
+pull request with `PATCH /repos/{repo}/pulls/{n}` and `{"state": "closed"}`. A comment GitHub
+refuses stops the call before the close. A close GitHub refuses after the comment was posted adds
+`comment_url` to the failure, so the caller knows the comment is there.
+
+### Joining a merge queue
+
+`pr_enqueue` reads the pull request, then sends one GraphQL `enqueuePullRequest` mutation with the
+pull request's `node_id` and `expected_head_sha` as `expectedHeadOid`. A closed or merged pull
+request is `conflict`, and a head other than `expected_head_sha` is `head_moved`, naming both
+SHAs; neither sends the mutation. The merge queue's own ruleset picks the merge method, so
+`merge_methods` is not read. GitHub answers a refused mutation with HTTP 200 and an `errors` list:
+
+| GraphQL `errors` entry `type` | `error_kind` |
+|---|---|
+| `FORBIDDEN` | `upstream_forbidden` |
+| `NOT_FOUND` | `not_found` |
+| any other, such as a base branch with no merge queue | `not_mergeable`. The message holds GitHub's text and says that `pr_merge` merges such a pull request directly |
+
+A reply with no `errors` and no merge queue entry is `response_invalid`.
 
 ### What pr_view needs from the token
 
@@ -479,6 +513,22 @@ something other than a list counts as an empty page.
 | `draft` | The pull request is a draft |
 | `has_hooks` | Mergeable, its checks pass, and the repo has pre-receive hooks |
 | `unknown` | GitHub has not determined it yet; ask again shortly |
+
+## Branches
+
+| Op | Does |
+|---|---|
+| `branch_delete` | Deletes one branch of the pinned repo, if `allow_delete_branch` allows it, and reports the SHA it held |
+
+`branch_delete` never deletes the repo's default branch, whatever `config:` says:
+`allow_delete_branch` and `allow_push_default_branch` together do not allow it. The tool reads the
+repo first (`GET /repos/{repo}`), compares the branch with its default branch ignoring case, and
+refuses a match with `operation_not_allowed` before it reads or deletes anything. It then reads
+the branch (`GET /repos/{repo}/git/refs/heads/{branch}`). A branch that does not exist is
+`deleted: false` with `head_sha: null`, not an error: GitHub answers 404, or a list of the
+branches whose names start with the one given. Otherwise the tool sends `DELETE
+/repos/{repo}/git/refs/heads/{branch}` with no body. A branch deleted between the read and the
+`DELETE` (GitHub's 422 "Reference does not exist") is `deleted: false` with the SHA read.
 
 ## Commit identity
 
@@ -644,7 +694,7 @@ capabilities:
       # … one line for each account number
 artifacts:
   - name: murmur/tool-github
-    version: 0.15.0
+    version: 0.16.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -717,6 +767,9 @@ missing `number`. A field that does not belong to the op and holds any other val
 | `run_jobs` | `run_id` (required) |
 | `job_log` | `job_id` (required), `tail_lines` (1 to 5000, default 500) |
 | `run_rerun_failed` | `run_id` (required) |
+| `pr_close` | `number` (required), `comment` (posted as given before the close) |
+| `branch_delete` | `branch` (required; a valid git branch name) |
+| `pr_enqueue` | `number` (required), `expected_head_sha` (40 hex, required) |
 
 ## Output
 
@@ -735,6 +788,9 @@ A success returns `data` as compact JSON with `"ok": true`:
 | `run_jobs` | `run_id`, `total_count`, `jobs`: `[{id, name, status, conclusion, started_at, completed_at, url, failed_steps}]`, each `failed_steps` entry `{number, name, conclusion}` |
 | `job_log` | `job_id`, `log` (the log text, cut as in [How job_log cuts a log](#how-job_log-cuts-a-log)), `truncated`, `lines_total`, `lines_returned`, `bytes_total`, `log_host` (the log's origin, or `null` when GitHub's reply held the log) |
 | `run_rerun_failed` | `run_id`, `rerun_requested: true` |
+| `pr_close` | `number`, `url`, `state`, `head_ref`, `head_sha`, `already_closed` (`true` when the pull request was already closed and nothing was written), `comment_url` (the posted comment's URL, or `null`) |
+| `branch_delete` | `branch`, `deleted` (`false` when there was no such branch), `head_sha` (the SHA the branch held, or `null` when there was none) |
+| `pr_enqueue` | `number`, `url`, `head_sha`, `queued: true`, `position`, `queue_state` (GitHub's `MergeQueueEntryState`, such as `QUEUED`), `enqueued_at` |
 
 ## Errors
 
@@ -748,6 +804,13 @@ carries that list, and `message` and the summary name each entry. A pull request
 GitHub cannot read reads `GitHub answered HTTP 422: Validation Failed (head: invalid)`, with
 `"errors": [{"code": "invalid", "field": "head", "resource": "PullRequest"}]`. The list never
 changes `error_kind`. The `conflict`, `head_moved` and `not_mergeable` failures carry no list.
+
+`conflict`, `head_moved` and `not_mergeable` also come from the newer ops: `pr_close` of a merged
+pull request is `conflict`; `pr_enqueue` of a closed or merged pull request is `conflict`, of one
+whose head moved is `head_moved` (adding `expected_head_sha` and `head_sha`), and of one GitHub
+will not queue is `not_mergeable`. Its `upstream_forbidden` and `not_found` read from a GraphQL
+`errors` list come with HTTP 200, so they carry no `http_status` or `request` record. A
+`pr_close` that fails after its comment was posted adds `comment_url`.
 
 A `squash` with `commit_identity` set that fails after it rewrote the PR's head branch adds
 `head_sha`: the squashed commit the head branch now holds.
