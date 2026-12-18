@@ -1,6 +1,7 @@
-//! Writing fetched objects and a remote-tracking ref into a local repository the way git itself
-//! does: each object as a zlib-compressed loose file renamed into place, and the ref through a
-//! `.lock` file renamed over it, so a concurrent reader never sees a partial file.
+//! Writing fetched objects, a remote-tracking ref and a shallow clone's `shallow` file into a
+//! local repository the way git itself does: each object as a zlib-compressed loose file renamed
+//! into place, and the ref and `shallow` through a `.lock` file renamed over them, so a
+//! concurrent reader never sees a partial file.
 
 use std::fs;
 use std::io::{self, Write};
@@ -52,6 +53,52 @@ pub fn write_ref(git_dir: &Path, name: &str, sha: &str) -> io::Result<()> {
     fs::rename(&lock, &path)
 }
 
+/// The commits `<git_dir>/shallow` lists, one per line, in file order: the commits of a shallow
+/// clone whose parents it does not hold. Empty when the file is absent, as in a full clone.
+pub fn read_shallow(git_dir: &Path) -> io::Result<Vec<String>> {
+    match fs::read_to_string(git_dir.join("shallow")) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Add every sha of `shas` that `<git_dir>/shallow` does not list yet, each on its own line after
+/// the lines already there, writing `shallow.lock` and renaming it into place. With nothing new
+/// to add the file is left untouched, and an absent file stays absent.
+pub fn add_shallow(git_dir: &Path, shas: &[String]) -> io::Result<()> {
+    let path = git_dir.join("shallow");
+    let mut text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let mut listed: std::collections::HashSet<String> =
+        text.lines().map(|line| line.trim().to_string()).collect();
+    let added: Vec<&String> = shas
+        .iter()
+        .filter(|sha| listed.insert(sha.to_string()))
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for sha in added {
+        text.push_str(sha);
+        text.push('\n');
+    }
+    let lock = git_dir.join("shallow.lock");
+    fs::write(&lock, text)?;
+    fs::rename(&lock, &path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +135,30 @@ mod tests {
         assert_eq!(read_ref(dir.path(), name), Some("b".repeat(40)));
         assert!(!dir.path().join(format!("{name}.lock")).exists());
         assert_eq!(read_ref(dir.path(), "refs/remotes/origin/other"), None);
+    }
+
+    #[test]
+    fn shallow_lines_are_appended_once_and_an_absent_file_reads_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_shallow(dir.path()).unwrap().is_empty());
+        add_shallow(dir.path(), &[]).unwrap();
+        assert!(
+            !dir.path().join("shallow").exists(),
+            "nothing to add, nothing written"
+        );
+
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        fs::write(dir.path().join("shallow"), format!("{a}\n{b}")).unwrap();
+        add_shallow(dir.path(), &[b.clone(), c.clone(), c.clone()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("shallow")).unwrap(),
+            format!("{a}\n{b}\n{c}\n")
+        );
+        assert_eq!(read_shallow(dir.path()).unwrap(), vec![a, b, c.clone()]);
+        assert!(!dir.path().join("shallow.lock").exists());
+
+        let before = fs::read(dir.path().join("shallow")).unwrap();
+        add_shallow(dir.path(), &[c]).unwrap();
+        assert_eq!(fs::read(dir.path().join("shallow")).unwrap(), before);
     }
 }

@@ -131,6 +131,14 @@ impl PackSet {
         Ok(Self { packs })
     }
 
+    /// Whether any opened pack's index names `sha_hex`. Nothing is decoded.
+    pub fn contains(&self, sha_hex: &str) -> bool {
+        let Ok(id) = gix_hash::ObjectId::from_hex(sha_hex.as_bytes()) else {
+            return false;
+        };
+        self.packs.iter().any(|pack| pack.idx.lookup(id).is_some())
+    }
+
     /// Read `sha_hex` from whichever opened pack's index names it, resolving any `OFS_DELTA`/
     /// `REF_DELTA` chain — a `REF_DELTA` base is looked up first as a loose object under
     /// `git_dir`, then across every pack in this set, so a base in a different pack from its

@@ -17,104 +17,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use tool_github::ops::{self, HttpReply, Response, Transport};
 
-// ── the system git, isolated ─────────────────────────────────────────────────
-
-/// The system `git`, run with a scratch `HOME` and no system or global config.
-struct Git {
-    home: TempDir,
-}
-
-/// One commit's identity and date, fixed so its SHA is the same on every run and in every
-/// clone.
-const IDENTITY_NAME: &str = "Test";
-const IDENTITY_EMAIL: &str = "test@example.com";
-
-impl Git {
-    fn new() -> Self {
-        Self {
-            home: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    fn command(&self, dir: &Path) -> Command {
-        let mut command = Command::new("git");
-        command
-            .current_dir(dir)
-            .env("HOME", self.home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-            ]);
-        command
-    }
-
-    /// Run `git <args>` in `dir`; panic with its output unless it succeeds. Returns stdout,
-    /// trimmed.
-    fn run(&self, dir: &Path, args: &[&str]) -> String {
-        self.run_with_date(dir, args, None)
-    }
-
-    fn run_with_date(&self, dir: &Path, args: &[&str], date: Option<&str>) -> String {
-        let mut command = self.command(dir);
-        command.args(args);
-        if let Some(date) = date {
-            command
-                .env("GIT_AUTHOR_NAME", IDENTITY_NAME)
-                .env("GIT_AUTHOR_EMAIL", IDENTITY_EMAIL)
-                .env("GIT_AUTHOR_DATE", date)
-                .env("GIT_COMMITTER_NAME", IDENTITY_NAME)
-                .env("GIT_COMMITTER_EMAIL", IDENTITY_EMAIL)
-                .env("GIT_COMMITTER_DATE", date);
-        }
-        let output = command.output().unwrap_or_else(|err| {
-            panic!(
-                "could not run the system `git` ({err}). These tests build their shallow and full \
-                 clones with the git CLI at test time, so a missing git is a failure, not a skip."
-            )
-        });
-        assert!(
-            output.status.success(),
-            "git {args:?} in {} failed ({})\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            dir.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    /// Whether `git <args>` in `dir` exits zero.
-    fn succeeds(&self, dir: &Path, args: &[&str]) -> bool {
-        self.command(dir)
-            .args(args)
-            .output()
-            .expect("spawn git")
-            .status
-            .success()
-    }
-
-    /// Commit everything staged in `dir` as `message` at `date`; return the new commit's SHA.
-    fn commit(&self, dir: &Path, message: &str, date: &str) -> String {
-        self.run_with_date(dir, &["commit", "-q", "-m", message], Some(date));
-        self.run(dir, &["rev-parse", "HEAD"])
-    }
-}
+pub mod common;
+use common::Git;
 
 // ── the fixture repositories ─────────────────────────────────────────────────
 

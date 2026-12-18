@@ -53,13 +53,15 @@ description: |
   operation_not_allowed unless config: sets allow_push_default_branch: true.
 
   fetch is git fetch for one branch (the repo's default branch when branch is omitted): it
-  writes every commit, tree and blob the local repository lacks as loose objects, then points
-  refs/remotes/<remote>/<branch> (remote defaults to origin) at the branch's tip. It never
-  touches a local branch, the index or the working tree; merge or reset onto the
-  remote-tracking ref afterwards as usual. Each object is rebuilt from GitHub's API and
-  written only if it hashes to the sha GitHub named; one that does not is refused with
-  response_invalid, and the ref is updated only after every object is written. A blob over
-  about 6 MB exceeds the response size this tool reads.
+  writes the commits the branch gained and their new trees and blobs as loose objects, then
+  points refs/remotes/<remote>/<branch> (remote defaults to origin) at its tip. The walk back
+  from the tip follows every parent of a merge and stops at any commit the repository holds
+  and at a shallow clone's boundary; a fetched commit whose parents all lie below that
+  boundary is added to .git/shallow, and a merge with one parent below it fetches that parent
+  too. It never touches a local branch, the index or the working tree.
+  Each object is rebuilt from GitHub's API and written only if it hashes to the sha GitHub
+  named (response_invalid otherwise); the ref moves only after every object is written. A
+  blob over about 6 MB exceeds the response size this tool reads.
 
   pr_create's draft: true opens the pull request as a draft; false or omitted opens it ready
   for review. head is a branch of the pinned repo; a head naming another owner's fork is

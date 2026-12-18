@@ -71,10 +71,19 @@ mod wasm_tool {
     use murmur_wasi_http::{write_body, BodyWrite};
 
     use crate::log::TailBuffer;
-    use crate::ops::{self, Download, DownloadError, HttpReply, OpStatus, Route, Transport};
+    use crate::ops::{
+        self, Download, DownloadError, HttpReply, HttpRequest, OpStatus, Route, Transport,
+    };
 
     /// Largest response body read into memory.
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Most requests one [`Transport::request_many`] batch keeps in flight at once. Fetching
+    /// 154 objects from GitHub's API, about half a second per round trip, took 75 s one at a
+    /// time and 25, 18, 13 and 12.5 s with 4, 8, 16 and 32 in flight: past 16 the time is the
+    /// tree's depth, one round trip per level, so more buys little. 16 also stays well below
+    /// GitHub's limit of 100 concurrent requests per token.
+    const MAX_IN_FLIGHT: usize = 16;
 
     struct Component;
 
@@ -114,7 +123,8 @@ mod wasm_tool {
 
     export!(Component);
 
-    /// One blocking HTTP call over `wasi:http/outgoing-handler`, modelled on the drivers'.
+    /// HTTP over `wasi:http/outgoing-handler`, modelled on the drivers': one blocking call at a
+    /// time, or a batch of up to [`MAX_IN_FLIGHT`] at once.
     struct WasiHttp {
         /// `MURMUR_GATEWAY_ENDPOINT`, as read once in `run`.
         gateway: Option<String>,
@@ -139,30 +149,69 @@ mod wasm_tool {
             headers: &[(String, String)],
             body: Option<&serde_json::Value>,
         ) -> Result<HttpReply, String> {
-            let body_bytes = body
-                .map(|value| value.to_string().into_bytes())
-                .unwrap_or_default();
-            // `path` is always a `/`-rooted, relative path (see `crate::github`); the gateway
-            // endpoint the runtime hands the guest, or the operator's `api_url` for a direct
-            // request, is the only authority ever dialled.
-            let base = match route {
-                Route::Gateway => self
-                    .gateway
-                    .as_deref()
-                    .ok_or_else(|| "gateway endpoint not set".to_string())?,
-                Route::Direct { base_url, .. } => base_url,
-            };
-            let url = format!("{}{}", base.trim_end_matches('/'), path);
-            let response =
-                dispatch_request(method, &url, headers, &body_bytes).map_err(|e| e.message)?;
-            let status = response.status();
-            let location = location_header(&response);
-            let body = consume_body(response)?;
-            Ok(HttpReply {
-                status,
-                location,
-                body,
-            })
+            let url = self.url(route, path)?;
+            let future = dispatch_request(method, &url, headers, body).map_err(|e| e.message)?;
+            await_reply(future)
+        }
+
+        /// Keeps up to [`MAX_IN_FLIGHT`] requests dispatched and waits on all of their response
+        /// pollables at once, dispatching the next request as each response is read.
+        fn request_many(
+            &mut self,
+            route: &Route<'_>,
+            requests: &[HttpRequest],
+        ) -> Vec<Result<HttpReply, String>> {
+            let mut replies: Vec<Option<Result<HttpReply, String>>> =
+                requests.iter().map(|_| None).collect();
+            let mut in_flight: Vec<(usize, wasip2::http::types::FutureIncomingResponse)> =
+                Vec::new();
+            let mut next = 0;
+            while next < requests.len() || !in_flight.is_empty() {
+                while next < requests.len() && in_flight.len() < MAX_IN_FLIGHT {
+                    let request = &requests[next];
+                    let dispatched = self.url(route, &request.path).and_then(|url| {
+                        dispatch_request(
+                            &request.method,
+                            &url,
+                            &request.headers,
+                            request.body.as_ref(),
+                        )
+                        .map_err(|e| e.message)
+                    });
+                    match dispatched {
+                        Ok(future) => in_flight.push((next, future)),
+                        Err(error) => replies[next] = Some(Err(error)),
+                    }
+                    next += 1;
+                }
+                if in_flight.is_empty() {
+                    continue;
+                }
+                // Each pollable is a child of its future, so all of them are dropped before any
+                // future is taken out of `in_flight`.
+                let mut ready: Vec<usize> = {
+                    let pollables: Vec<wasip2::io::poll::Pollable> = in_flight
+                        .iter()
+                        .map(|(_, future)| future.subscribe())
+                        .collect();
+                    let waiting: Vec<&wasip2::io::poll::Pollable> = pollables.iter().collect();
+                    wasip2::io::poll::poll(&waiting)
+                        .into_iter()
+                        .map(|index| index as usize)
+                        .collect()
+                };
+                // Highest index first, so each `swap_remove` leaves the lower ones in place.
+                ready.sort_unstable_by(|a, b| b.cmp(a));
+                ready.dedup();
+                for index in ready {
+                    let (position, future) = in_flight.swap_remove(index);
+                    replies[position] = Some(await_reply(future));
+                }
+            }
+            replies
+                .into_iter()
+                .map(|reply| reply.expect("every request was dispatched and answered"))
+                .collect()
         }
 
         /// A GET of the absolute `url` with exactly `headers`, which `ops` builds without a
@@ -174,13 +223,15 @@ mod wasm_tool {
             headers: &[(String, String)],
             keep_last: usize,
         ) -> Result<Download, DownloadError> {
-            let response = dispatch_request("GET", url, headers, &[]).map_err(|e| {
-                if e.denied {
-                    DownloadError::Denied
-                } else {
-                    DownloadError::Failed(e.message)
-                }
-            })?;
+            let response = dispatch_request("GET", url, headers, None)
+                .and_then(await_response)
+                .map_err(|e| {
+                    if e.denied {
+                        DownloadError::Denied
+                    } else {
+                        DownloadError::Failed(e.message)
+                    }
+                })?;
             let status = response.status();
             let location = location_header(&response);
             let mut tail = TailBuffer::new(keep_last);
@@ -200,6 +251,22 @@ mod wasm_tool {
         }
     }
 
+    impl WasiHttp {
+        /// The URL `path` is sent to by `route`. `path` is always a `/`-rooted, relative path
+        /// (see `crate::github`); the gateway endpoint the runtime hands the guest, or the
+        /// operator's `api_url` for a direct request, is the only authority ever dialled.
+        fn url(&self, route: &Route<'_>, path: &str) -> Result<String, String> {
+            let base = match route {
+                Route::Gateway => self
+                    .gateway
+                    .as_deref()
+                    .ok_or_else(|| "gateway endpoint not set".to_string())?,
+                Route::Direct { base_url, .. } => base_url,
+            };
+            Ok(format!("{}{}", base.trim_end_matches('/'), path))
+        }
+    }
+
     /// Why a request got no response: `denied` when murmur refused it
     /// (`ErrorCode::HttpRequestDenied`), whether `handle` or the response future says so.
     struct HttpFailure {
@@ -216,12 +283,32 @@ mod wasm_tool {
         }
     }
 
+    /// The reply `future` resolves to, its body read whole.
+    fn await_reply(
+        future: wasip2::http::types::FutureIncomingResponse,
+    ) -> Result<HttpReply, String> {
+        let response = await_response(future).map_err(|e| e.message)?;
+        let status = response.status();
+        let location = location_header(&response);
+        let body = consume_body(response)?;
+        Ok(HttpReply {
+            status,
+            location,
+            body,
+        })
+    }
+
+    /// Hand one request to the host, then write and finish its body, and return the response
+    /// future without waiting on it.
     fn dispatch_request(
         method: &str,
         url: &str,
         headers: &[(String, String)],
-        body: &[u8],
-    ) -> Result<wasip2::http::types::IncomingResponse, HttpFailure> {
+        body: Option<&serde_json::Value>,
+    ) -> Result<wasip2::http::types::FutureIncomingResponse, HttpFailure> {
+        let body = body
+            .map(|value| value.to_string().into_bytes())
+            .unwrap_or_default();
         let (scheme, authority, path_with_query) = split_url(url)?;
 
         let fields = wasip2::http::types::Fields::new();
@@ -253,7 +340,7 @@ mod wasm_tool {
                 denied: matches!(err, wasip2::http::types::ErrorCode::HttpRequestDenied),
                 message: format!("failed to dispatch HTTP request: {err:?}"),
             })?;
-        match write_body(&outgoing_body, body) {
+        match write_body(&outgoing_body, &body) {
             Ok(()) => wasip2::http::types::OutgoingBody::finish(outgoing_body, None)
                 .map_err(|err| format!("failed to finalize request body: {err:?}"))?,
             // The host dropped the request without reading the rest of its body; the response
@@ -262,7 +349,7 @@ mod wasm_tool {
             Err(BodyWrite::Failed(message)) => return Err(message.into()),
         }
 
-        await_response(future)
+        Ok(future)
     }
 
     fn parse_method(method: &str) -> wasip2::http::types::Method {
@@ -559,14 +646,36 @@ mod tests {
         let handle = position("outgoing_handler::handle(");
         let write = position("write_body(");
         let finish = position("OutgoingBody::finish(");
-        let awaited = position("await_response(");
         assert!(handle < write, "handle must precede the body write");
         assert!(
             !dispatch[..handle].contains("check_write"),
             "no body write may precede handle"
         );
         assert!(write < finish, "the body is finished after it is written");
-        assert!(finish < awaited, "the response is awaited after the body");
+        assert!(
+            !dispatch.contains("await_"),
+            "dispatch_request returns the response future once the body is finished; its \
+             callers wait on it"
+        );
+        for caller in ["fn request_via(", "fn request_many("] {
+            let start = source
+                .find(caller)
+                .unwrap_or_else(|| panic!("lib.rs defines {caller}"));
+            let rest = &source[start..];
+            let body = &rest[..rest[1..]
+                .find("\n        fn ")
+                .map_or(rest.len(), |at| at + 1)];
+            let dispatched = body
+                .find("dispatch_request(")
+                .unwrap_or_else(|| panic!("{caller} calls dispatch_request"));
+            let awaited = body
+                .find("await_reply(")
+                .unwrap_or_else(|| panic!("{caller} calls await_reply"));
+            assert!(
+                dispatched < awaited,
+                "{caller} waits on a response only after dispatching it"
+            );
+        }
     }
 
     /// The adapter's `download`, lowercased.
@@ -597,7 +706,7 @@ mod tests {
         }
         // It dials through dispatch_request, so it keeps send-before-write, and never calls
         // handle itself.
-        assert!(download.contains("dispatch_request(\"get\", url, headers, &[])"));
+        assert!(download.contains("dispatch_request(\"get\", url, headers, none)"));
         assert!(!download.contains("outgoing_handler::handle("));
         // The one header ops gives it is the user agent.
         let ops = include_str!("ops.rs");

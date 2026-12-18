@@ -58,7 +58,7 @@ impl ReadError {
 }
 
 /// `.git/objects/<sha[0:2]>/<sha[2:]>` under `git_dir`.
-fn loose_path(git_dir: &Path, sha: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn loose_path(git_dir: &Path, sha: &str) -> Option<std::path::PathBuf> {
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

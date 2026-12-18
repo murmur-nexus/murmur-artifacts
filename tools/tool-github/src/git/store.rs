@@ -1,4 +1,5 @@
-//! One object store for a push call: the loose store first, the pack set (opened once) next.
+//! One object store for a push or fetch call: the loose store first, the pack set (opened once)
+//! next.
 //!
 //! [`ObjectStore::open`] is the single place a push's pack set is opened — it is built once at
 //! the start of `plan_push` and threaded through every recursive walk helper, so a pack file is
@@ -35,6 +36,14 @@ impl<'a> ObjectStore<'a> {
             git_dir,
             packs: PackSet::open(git_dir)?,
         })
+    }
+
+    /// Whether this store holds `sha`: its loose file exists or an opened pack's index names
+    /// it. Nothing is read or decoded, so an object that exists but is corrupt still counts as
+    /// held; [`ObjectStore::read`] is what reports that.
+    pub fn contains(&self, sha: &str) -> bool {
+        object::loose_path(self.git_dir, sha).is_some_and(|path| path.is_file())
+            || self.packs.contains(sha)
     }
 
     /// Read `sha`, trying the loose store first and this store's already-opened packs next.
