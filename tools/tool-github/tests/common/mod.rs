@@ -300,7 +300,7 @@ impl Transport for Mirror {
 
 /// `bytes` as base64 in lines of 60 characters, each ending in a newline, as GitHub sends a
 /// blob.
-fn wrapped_base64(bytes: &[u8]) -> String {
+pub fn wrapped_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {

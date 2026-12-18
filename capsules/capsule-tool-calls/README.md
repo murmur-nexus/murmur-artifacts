@@ -184,7 +184,7 @@ name: pr-checks
 version: "0.1.0"
 artifacts:
   - name: murmur/tool-github
-    version: "0.17.0"
+    version: "0.18.0"
     runtime: tool
     gateway:
       endpoint: https://api.github.com

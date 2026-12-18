@@ -31,6 +31,16 @@ pub fn default_branch(body: &Value) -> Result<String, String> {
         .ok_or_else(|| "GitHub's repo response has no default_branch".to_string())
 }
 
+/// `value["node_id"]` from a `GET /repos/{owner}/{repo}` response: the repository's GraphQL ID,
+/// which `updateRefs` names it by.
+pub fn repo_node_id(body: &Value) -> Result<String, String> {
+    body.get("node_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "GitHub's repo response has no node_id".to_string())
+}
+
 pub fn get_ref_path(repo: &str, branch: &str) -> String {
     format!("{}/git/refs/heads/{branch}", repo_base(repo))
 }
@@ -42,6 +52,31 @@ pub fn ref_sha(body: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| "GitHub's ref response has no object.sha".to_string())
+}
+
+/// The tip of exactly `refs/heads/{branch}` in a 200 answer to `GET .../git/refs/heads/{branch}`,
+/// or `None` when the answer names only other branches. GitHub answers that path with the one
+/// ref when it exists, and otherwise with an array of every ref the name is a prefix of
+/// (`feat` lists `feature` and `feature-x`), so an array is searched for the exact name and an
+/// object whose `ref` is another name counts as absent too.
+pub fn exact_branch_sha(body: &Value, branch: &str) -> Result<Option<String>, String> {
+    let full = format!("refs/heads/{branch}");
+    let names_other = |entry: &Value| {
+        entry
+            .get("ref")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name != full)
+    };
+    match body {
+        Value::Array(entries) => entries
+            .iter()
+            .find(|entry| entry.get("ref").and_then(Value::as_str) == Some(full.as_str()))
+            .map(ref_sha)
+            .transpose(),
+        Value::Object(_) if names_other(body) => Ok(None),
+        Value::Object(_) => ref_sha(body).map(Some),
+        _ => Err("GitHub's ref response is neither a ref nor a list of refs".to_string()),
+    }
 }
 
 // ── writes that reproduce a commit range ─────────────────────────────────────
@@ -177,6 +212,46 @@ pub fn delete_ref_path(repo: &str, branch: &str) -> String {
 
 pub fn update_ref_body(sha: &str, force: bool) -> Value {
     json!({ "sha": sha, "force": force })
+}
+
+/// Move one branch with a compare-and-swap: GitHub applies the update only while the ref still
+/// holds `beforeOid` (forty zeros: only while it does not exist), atomically.
+const UPDATE_REFS_MUTATION: &str = "mutation($input: UpdateRefsInput!) { \
+    updateRefs(input: $input) { clientMutationId } }";
+
+/// The GraphQL body that moves `refs/heads/{branch}` of the repository `repository_id` (its
+/// `node_id`) from `before_oid` to `after_oid`. `force` allows a non-fast-forward.
+pub fn update_refs_body(
+    repository_id: &str,
+    branch: &str,
+    before_oid: &str,
+    after_oid: &str,
+    force: bool,
+) -> Value {
+    json!({
+        "query": UPDATE_REFS_MUTATION,
+        "variables": {
+            "input": {
+                "repositoryId": repository_id,
+                "refUpdates": [{
+                    "name": format!("refs/heads/{branch}"),
+                    "beforeOid": before_oid,
+                    "afterOid": after_oid,
+                    "force": force,
+                }],
+            },
+        },
+    })
+}
+
+/// Whether a 200 answer to [`update_refs_body`] applied the update: `data.updateRefs` is an
+/// object and there is no `errors` entry. GitHub refuses a stale `beforeOid` with `errors` and
+/// a null `updateRefs`, still as HTTP 200.
+pub fn update_refs_applied(body: &Value) -> bool {
+    graphql_errors(body).is_none()
+        && body
+            .pointer("/data/updateRefs")
+            .is_some_and(Value::is_object)
 }
 
 // ── reads that reproduce a remote branch's history locally ───────────────────
@@ -711,6 +786,53 @@ fn url_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ref_read_takes_only_the_exact_branch() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let exact = json!({"ref": "refs/heads/feat", "object": {"sha": a}});
+        assert_eq!(exact_branch_sha(&exact, "feat"), Ok(Some(a.clone())));
+        assert_eq!(
+            exact_branch_sha(&json!({"object": {"sha": a}}), "feat"),
+            Ok(Some(a.clone())),
+            "an object without ref is the branch asked for"
+        );
+        let prefixes = json!([
+            {"ref": "refs/heads/feature", "object": {"sha": a}},
+            {"ref": "refs/heads/feature-x", "object": {"sha": b}},
+        ]);
+        assert_eq!(exact_branch_sha(&prefixes, "feat"), Ok(None));
+        assert_eq!(exact_branch_sha(&prefixes, "feature-x"), Ok(Some(b)));
+        assert_eq!(
+            exact_branch_sha(
+                &json!({"ref": "refs/heads/feature", "object": {"sha": a}}),
+                "feat"
+            ),
+            Ok(None)
+        );
+        assert!(exact_branch_sha(&json!("x"), "feat").is_err());
+    }
+
+    #[test]
+    fn update_refs_names_the_branch_and_both_oids() {
+        let body = update_refs_body("R_1", "feature", &"a".repeat(40), &"b".repeat(40), false);
+        assert_eq!(
+            body["variables"]["input"],
+            json!({"repositoryId": "R_1", "refUpdates": [{"name": "refs/heads/feature",
+                "beforeOid": "a".repeat(40), "afterOid": "b".repeat(40), "force": false}]})
+        );
+        assert!(body["query"]
+            .as_str()
+            .unwrap()
+            .contains("updateRefs(input: $input)"));
+        assert!(update_refs_applied(
+            &json!({"data": {"updateRefs": {"clientMutationId": null}}})
+        ));
+        assert!(!update_refs_applied(
+            &json!({"data": {"updateRefs": null}, "errors": [{"message": "stale"}]})
+        ));
+        assert!(!update_refs_applied(&json!({"data": {"updateRefs": null}})));
+    }
 
     #[test]
     fn actions_paths_are_relative_and_carry_their_queries() {

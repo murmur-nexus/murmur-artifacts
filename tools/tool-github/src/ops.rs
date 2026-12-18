@@ -14,7 +14,7 @@
 //! reaches only the direct request's header and [`redact_response`], which replaces it with
 //! [`REDACTED`] anywhere in the result.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -35,9 +35,9 @@ use crate::git::walk::{self, PlanError};
 use crate::git::write;
 use crate::github;
 use crate::input::{
-    self, BodySource, BranchDeleteInput, FetchInput, Input, JobLogInput, PrCloseInput,
-    PrCreateInput, PrEditInput, PrEnqueueInput, PrListInput, PrMergeInput, PrViewInput, PushInput,
-    RunJobsInput, RunListInput, RunRerunInput,
+    self, BodySource, BranchDeleteInput, BranchViewInput, FetchInput, Input, JobLogInput,
+    PrCloseInput, PrCreateInput, PrEditInput, PrEnqueueInput, PrListInput, PrMergeInput,
+    PrViewInput, PushInput, RunJobsInput, RunListInput, RunRerunInput,
 };
 use crate::log::{self as job_log_text, LOG_DOWNLOAD_WINDOW_BYTES};
 use crate::trailer;
@@ -64,6 +64,7 @@ pub mod kind {
     pub const BODY_MISMATCH: &str = "body_mismatch";
     pub const CREDENTIAL_MISSING: &str = "credential_missing";
     pub const LOG_HOST_NOT_ALLOWED: &str = "log_host_not_allowed";
+    pub const REMOTE_MOVED: &str = "remote_moved";
 }
 
 /// The longest request body a refusal record keeps, in bytes; a longer one is cut on a UTF-8
@@ -434,6 +435,7 @@ fn run_inner(
     match op {
         Input::Push(input) => push(config, repo, input, transport, repo_root),
         Input::Fetch(input) => fetch(repo, input, transport, repo_root),
+        Input::BranchView(input) => branch_view(repo, input, transport),
         Input::PrCreate(input) => pr_create(config, repo, input, transport, repo_root),
         Input::PrEdit(input) => pr_edit(config, repo, input, transport, repo_root),
         Input::PrView(input) => pr_view(repo, input, transport),
@@ -927,7 +929,7 @@ fn push(
     transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
-    let git_dir = local_git_dir(repo_root, &input.repo_path)?;
+    let git_dir = local_git_dir(repo_root, &input.repo_path, "")?;
     // Opened once, here, before any request: this is the one place the push's pack set is read
     // from disk, and every object the walk below needs is served from this same store.
     let store = ObjectStore::open(&git_dir).map_err(store_open_error_response)?;
@@ -963,18 +965,27 @@ fn push(
     }
     let effective_force = input.force && config.allow_force_push;
 
-    let ref_path = github::get_ref_path(repo, &input.remote_branch);
-    let reply = send(transport, "GET", &ref_path, None)?;
-    let (status, ref_body) = (reply.status, &reply.body);
-    let remote_sha = match status {
-        200 => Some(
-            github::ref_sha(ref_body)
-                .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?,
-        ),
-        404 => None,
-        _ => return Err(refusal(&reply)),
+    // The lease and the repository's GraphQL ID its ref update names, both known before the
+    // first upload, so a push the lease refuses uploads nothing.
+    let lease = match input.expected_remote_sha.as_deref() {
+        Some(expected) => Some((
+            expected,
+            github::repo_node_id(repo_body).map_err(response_invalid)?,
+        )),
+        None => None,
     };
+
+    let remote_sha = read_branch(transport, repo, &input.remote_branch)?;
     let created = remote_sha.is_none();
+    if let Some((expected, _)) = lease {
+        if !lease_holds(expected, remote_sha.as_deref()) {
+            return Err(remote_moved(
+                &input.remote_branch,
+                expected,
+                remote_sha.as_deref(),
+            ));
+        }
+    }
 
     let mut on_remote = |sha: &str| -> Result<bool, Response> {
         let reply = send(transport, "GET", &github::get_commit_path(repo, sha), None)?;
@@ -1035,6 +1046,25 @@ fn push(
         verify_sha(response, &commit.sha)?;
     }
 
+    if let Some((expected, repository_id)) = &lease {
+        update_ref_leased(
+            transport,
+            repo,
+            repository_id,
+            &input.remote_branch,
+            expected,
+            &input.head_sha,
+            effective_force,
+        )?;
+        return Ok(pushed(
+            repo,
+            &input,
+            created,
+            remote_sha,
+            plan.object_count(),
+        ));
+    }
+
     let reply = if created {
         let body = github::create_ref_body(&input.remote_branch, &input.head_sha);
         send(
@@ -1068,19 +1098,36 @@ fn push(
         return Err(refusal(&reply));
     }
 
+    Ok(pushed(
+        repo,
+        &input,
+        created,
+        remote_sha,
+        plan.object_count(),
+    ))
+}
+
+/// The result of a push that landed. `previous_sha` is the branch tip read before the push,
+/// `None` when it created the branch.
+fn pushed(
+    repo: &str,
+    input: &PushInput,
+    created: bool,
+    previous_sha: Option<String>,
+    objects_uploaded: usize,
+) -> Response {
     let mut data = Map::new();
     data.insert("ok".to_string(), json!(true));
     data.insert("remote_branch".to_string(), json!(input.remote_branch));
     data.insert("head_sha".to_string(), json!(input.head_sha));
     data.insert("created".to_string(), json!(created));
-    data.insert("objects_uploaded".to_string(), json!(plan.object_count()));
-    Ok(Response {
+    data.insert("previous_sha".to_string(), json!(previous_sha));
+    data.insert("objects_uploaded".to_string(), json!(objects_uploaded));
+    Response {
         status: OpStatus::Passed,
         summary: format!(
-            "pushed {} object(s) to {}:{}",
-            plan.object_count(),
-            repo,
-            input.remote_branch
+            "pushed {objects_uploaded} object(s) to {}:{}",
+            repo, input.remote_branch
         ),
         data: Value::Object(data).to_string(),
         metadata: vec![
@@ -1090,7 +1137,107 @@ fn push(
                 format!("github:{}:branch:{}", repo, input.remote_branch),
             ),
         ],
-    })
+    }
+}
+
+/// Whether a branch whose tip is `remote_sha` (`None`: absent) satisfies the lease `expected`.
+fn lease_holds(expected: &str, remote_sha: Option<&str>) -> bool {
+    match remote_sha {
+        None => expected == input::NO_BRANCH_SHA,
+        Some(remote) => remote == expected,
+    }
+}
+
+/// The `remote_moved` failure: `branch` holds `remote_sha` (`None`: it does not exist), not the
+/// lease's `expected`.
+fn remote_moved(branch: &str, expected: &str, remote_sha: Option<&str>) -> Response {
+    let wanted = if expected == input::NO_BRANCH_SHA {
+        "to not exist".to_string()
+    } else {
+        format!("at {}", short(expected))
+    };
+    let found = match remote_sha {
+        Some(sha) => format!("is at {}", short(sha)),
+        None => "does not exist".to_string(),
+    };
+    let mut extra = Map::new();
+    extra.insert("remote_sha".to_string(), json!(remote_sha));
+    extra.insert("expected_remote_sha".to_string(), json!(expected));
+    failure(
+        kind::REMOTE_MOVED,
+        format!(
+            "the lease expected '{branch}' {wanted}, but it {found}; the branch did not move. \
+             Read it again with branch_view before retrying"
+        ),
+        extra,
+    )
+}
+
+/// Move `branch` from the lease's `expected` to `head_sha` with GitHub's atomic compare-and-swap
+/// (`updateRefs` with `beforeOid`). A refused update is re-read: a branch that no longer holds
+/// `expected` is `remote_moved`, anything else `upstream_error` with GitHub's message.
+fn update_ref_leased(
+    transport: &mut Link<'_>,
+    repo: &str,
+    repository_id: &str,
+    branch: &str,
+    expected: &str,
+    head_sha: &str,
+    force: bool,
+) -> Result<(), Response> {
+    let body = github::update_refs_body(repository_id, branch, expected, head_sha, force);
+    let reply = send(transport, "POST", github::GRAPHQL_PATH, Some(&body))?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    if github::update_refs_applied(&reply.body) {
+        return Ok(());
+    }
+    let message = github::graphql_errors(&reply.body)
+        .unwrap_or_else(|| "updateRefs returned no result".to_string());
+    let now = read_branch(transport, repo, branch)?;
+    if !lease_holds(expected, now.as_deref()) {
+        return Err(remote_moved(branch, expected, now.as_deref()));
+    }
+    Err(with_record(
+        failure(
+            kind::UPSTREAM_ERROR,
+            format!(
+                "GitHub refused to move '{branch}' (it still holds the lease's commit): {}",
+                clip_chars(&message, MAX_GITHUB_MESSAGE_CHARS)
+            ),
+            Map::new(),
+        ),
+        &reply,
+    ))
+}
+
+/// The tip of exactly `branch` on `repo`, `None` when it does not exist: the read `push`,
+/// `fetch`, `branch_view` and `branch_delete` take a branch's existence from. See
+/// [`read_branch_reply`].
+fn read_branch(
+    transport: &mut Link<'_>,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<String>, Response> {
+    read_branch_reply(transport, repo, branch).map(|(sha, _)| sha)
+}
+
+/// [`read_branch`] with the reply it read, for a caller that reports an absent branch with the
+/// request record. A 404 is absent, and so is a 200 that lists only other branches (GitHub's
+/// prefix matches, see [`github::exact_branch_sha`]); any other status is a refusal.
+fn read_branch_reply(
+    transport: &mut Link<'_>,
+    repo: &str,
+    branch: &str,
+) -> Result<(Option<String>, Reply), Response> {
+    let reply = send(transport, "GET", &github::get_ref_path(repo, branch), None)?;
+    let sha = match reply.status {
+        200 => github::exact_branch_sha(&reply.body, branch).map_err(response_invalid)?,
+        404 => None,
+        _ => return Err(refusal(&reply)),
+    };
+    Ok((sha, reply))
 }
 
 fn verify_sha(response: &Value, expected: &str) -> Result<(), Response> {
@@ -1171,14 +1318,15 @@ impl From<PlanError> for Response {
 }
 
 /// The git directory of the repository at `repo_path` (a worktree's `.git`, or a bare repo
-/// itself), refused as `repo_unreadable` when it has no objects directory.
-fn local_git_dir(repo_root: &Path, repo_path: &str) -> Result<PathBuf, Response> {
+/// itself), refused as `repo_unreadable` when it has no objects directory, with `hint` appended
+/// to the message.
+fn local_git_dir(repo_root: &Path, repo_path: &str, hint: &str) -> Result<PathBuf, Response> {
     let git_dir = resolve_git_dir(&repo_root.join(repo_path));
     if !git_dir.join("objects").is_dir() {
         return Err(failure(
             kind::REPO_UNREADABLE,
             format!(
-                "{} is not a readable git repository: it has no objects directory",
+                "{} is not a readable git repository: it has no objects directory{hint}",
                 git_dir.display()
             ),
             Map::new(),
@@ -1240,6 +1388,12 @@ struct Fetched<'a> {
 /// A taken commit with one parent held or taken and another below the boundary also takes that
 /// cut parent: git ignores every parent of a commit its `shallow` file lists, so only a commit
 /// whose parents are all cut can become the clone's new edge.
+///
+/// A `depth` limits the walk the way `git clone --depth` does: the walk is breadth-first from
+/// the tip, which is at distance 0, and a commit is taken only while its shortest distance from
+/// the tip is below `depth`. A parent beyond it is cut like a parent below the boundary, except
+/// that a commit with such a parent becomes a new edge whatever its other parents are, as in
+/// git, and no history is asked for beyond the depth.
 struct CommitWalk {
     /// Every commit of every GraphQL history batch this fetch received, by sha.
     known: HashMap<String, RemoteCommit>,
@@ -1366,16 +1520,23 @@ impl CommitWalk {
     }
 
     /// Walk the known graph from `tip` and pick what to fetch, as the type's doc describes.
-    fn select(&self, tip: &str, store: &ObjectStore<'_>) -> Selection {
+    fn select(&self, tip: &str, depth: Option<u64>, store: &ObjectStore<'_>) -> Selection {
         let (excluded, frontier) = self.excluded(store);
         let mut commits: Vec<String> = Vec::new();
         let mut taken: HashSet<&str> = HashSet::new();
         let mut unknown: Vec<String> = Vec::new();
         let mut visited = HashSet::new();
-        let mut stack = vec![tip];
-        while let Some(sha) = stack.pop() {
+        // Shas first reached at `depth` or beyond.
+        let mut too_deep: HashSet<&str> = HashSet::new();
+        // Breadth-first, so a sha is first popped at its shortest distance from the tip.
+        let mut queue = VecDeque::from([(tip, 0u64)]);
+        while let Some((sha, distance)) = queue.pop_front() {
             if !visited.insert(sha) || (sha != tip && excluded.contains(sha)) || store.contains(sha)
             {
+                continue;
+            }
+            if depth.is_some_and(|depth| distance >= depth) {
+                too_deep.insert(sha);
                 continue;
             }
             let Some((sha, commit)) = self.known.get_key_value(sha) else {
@@ -1384,8 +1545,12 @@ impl CommitWalk {
             };
             taken.insert(sha);
             commits.push(sha.clone());
-            // Reversed so the first parent is walked first.
-            stack.extend(commit.parents.iter().rev().map(String::as_str));
+            queue.extend(
+                commit
+                    .parents
+                    .iter()
+                    .map(|parent| (parent.as_str(), distance + 1)),
+            );
         }
         let walked = commits.len();
 
@@ -1395,6 +1560,13 @@ impl CommitWalk {
             let mut cut_parents: Vec<&str> = Vec::new();
             for sha in &commits {
                 let parents = &self.known[sha].parents;
+                // A depth-cut parent already makes this commit an edge.
+                if parents
+                    .iter()
+                    .any(|parent| too_deep.contains(parent.as_str()))
+                {
+                    continue;
+                }
                 let cut: Vec<&str> = parents
                     .iter()
                     .map(String::as_str)
@@ -1464,10 +1636,12 @@ impl Fetched<'_> {
     /// Every commit [`CommitWalk`] takes from `tip`, rebuilt from GitHub's GraphQL history and
     /// kept in `commits`; the root tree of each, for [`Fetched::contents_of`]. One history
     /// request goes out per sha [`CommitWalk::next_query`] names, each a sha no earlier batch
-    /// described. A taken commit whose parents are all cut is recorded in `grafts`.
+    /// described. A taken commit with a parent it neither takes nor holds is recorded in
+    /// `grafts`.
     fn commits_from(
         &mut self,
         tip: &str,
+        depth: Option<u64>,
         transport: &mut Link<'_>,
     ) -> Result<Vec<String>, Response> {
         if self.store.contains(tip) {
@@ -1475,13 +1649,13 @@ impl Fetched<'_> {
         }
         let mut walk = CommitWalk::open(self.git_dir, &self.store)?;
         let selection = loop {
-            let selection = walk.select(tip, &self.store);
+            let selection = walk.select(tip, depth, &self.store);
             if selection.commits.len() > MAX_FETCH_COMMITS {
                 return Err(failure(
                     kind::OPERATION_NOT_ALLOWED,
                     format!(
                         "the branch is more than {MAX_FETCH_COMMITS} commits ahead of this \
-                         repository; clone it outside the capsule instead"
+                         repository; fetch it with a depth, or clone it outside the capsule"
                     ),
                     Map::new(),
                 ));
@@ -1677,48 +1851,53 @@ fn dependencies_first<'a>(
     order
 }
 
+/// What a fetch points its remote-tracking ref at: a branch's tip, or a pull request's head.
+enum FetchTarget {
+    Branch(String),
+    PullRequest(u64),
+}
+
 fn fetch(
     repo: &str,
     input: FetchInput,
     transport: &mut Link<'_>,
     repo_root: &Path,
 ) -> Result<Response, Response> {
-    let git_dir = local_git_dir(repo_root, &input.repo_path)?;
+    let git_dir = local_git_dir(repo_root, &input.repo_path, &clone_recipe(&input))?;
     let store = ObjectStore::open(&git_dir).map_err(store_open_error_response)?;
 
-    let branch = match input.branch {
-        Some(branch) => branch,
-        None => {
-            let reply = send(transport, "GET", &github::get_repo_path(repo), None)?;
-            let (status, repo_body) = (reply.status, &reply.body);
-            if status != 200 {
+    let (target, tip) = match input.number {
+        Some(number) => {
+            let reply = send(transport, "GET", &github::get_pr_path(repo, number), None)?;
+            if reply.status != 200 {
                 return Err(refusal(&reply));
             }
-            let branch = github::default_branch(repo_body).map_err(response_invalid)?;
-            if !input::is_valid_ref_name(&branch) {
+            let pr = github::parse_pull_request(&reply.body).map_err(response_invalid)?;
+            if pr.head_sha.len() != 40 || !pr.head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(response_invalid(format!(
-                    "GitHub's default branch {branch:?} is not a valid ref name"
+                    "GitHub's pull request #{number} has no head sha"
                 )));
             }
-            branch
+            (FetchTarget::PullRequest(number), pr.head_sha)
         }
-    };
-
-    let reply = send(transport, "GET", &github::get_ref_path(repo, &branch), None)?;
-    let (status, ref_body) = (reply.status, &reply.body);
-    let tip = match status {
-        200 => github::ref_sha(ref_body).map_err(response_invalid)?,
-        404 => {
-            return Err(with_record(
-                failure(
-                    kind::NOT_FOUND,
-                    format!("{} has no branch '{branch}'", repo),
-                    Map::new(),
-                ),
-                &reply,
-            ))
+        None => {
+            let branch = match input.branch {
+                Some(branch) => branch,
+                None => default_branch_name(transport, repo)?,
+            };
+            let (tip, reply) = read_branch_reply(transport, repo, &branch)?;
+            let Some(tip) = tip else {
+                return Err(with_record(
+                    failure(
+                        kind::NOT_FOUND,
+                        format!("{} has no branch '{branch}'", repo),
+                        Map::new(),
+                    ),
+                    &reply,
+                ));
+            };
+            (FetchTarget::Branch(branch), tip)
         }
-        _ => return Err(refusal(&reply)),
     };
 
     let mut fetched = Fetched {
@@ -1730,7 +1909,7 @@ fn fetch(
         commits: Vec::new(),
         grafts: Vec::new(),
     };
-    let trees = fetched.commits_from(&tip, transport)?;
+    let trees = fetched.commits_from(&tip, input.depth, transport)?;
     fetched.contents_of(trees, transport)?;
 
     // Everything is verified. The shallow clone's new edge is recorded after the trees and blobs
@@ -1772,7 +1951,16 @@ fn fetch(
     })?;
     write_all(commits)?;
 
-    let remote_ref = format!("refs/remotes/{}/{branch}", input.remote);
+    let (remote_ref, resource_id) = match &target {
+        FetchTarget::Branch(branch) => (
+            format!("refs/remotes/{}/{branch}", input.remote),
+            format!("github:{repo}:branch:{branch}"),
+        ),
+        FetchTarget::PullRequest(number) => (
+            format!("refs/remotes/{}/pull/{number}/head", input.remote),
+            format!("github:{repo}:pull:{number}"),
+        ),
+    };
     let previous = write::read_ref(&git_dir, &remote_ref);
     if previous.as_deref() != Some(tip.as_str()) {
         write::write_ref(&git_dir, &remote_ref, &tip).map_err(|e| {
@@ -1789,7 +1977,10 @@ fn fetch(
 
     let mut data = Map::new();
     data.insert("ok".to_string(), json!(true));
-    data.insert("branch".to_string(), json!(branch));
+    match &target {
+        FetchTarget::Branch(branch) => data.insert("branch".to_string(), json!(branch)),
+        FetchTarget::PullRequest(number) => data.insert("number".to_string(), json!(number)),
+    };
     data.insert("remote_ref".to_string(), json!(remote_ref));
     data.insert("head_sha".to_string(), json!(tip));
     data.insert("previous_sha".to_string(), json!(previous));
@@ -1805,13 +1996,67 @@ fn fetch(
             )
         },
         data: Value::Object(data).to_string(),
-        metadata: vec![
-            ("state_effect".to_string(), "read".to_string()),
-            (
-                "resource_id".to_string(),
-                format!("github:{}:branch:{branch}", repo),
-            ),
-        ],
+        metadata: read_metadata(resource_id),
+    })
+}
+
+/// What a fetch's `repo_unreadable` for a folder with no repository adds: the recipe that makes
+/// one, since this tool has no clone op and never creates a repository.
+fn clone_recipe(input: &FetchInput) -> String {
+    let branch = input.branch.as_deref().unwrap_or("<branch>");
+    let dir = &input.repo_path;
+    format!(
+        "; this tool has no clone op and never creates a repository. To clone, run \
+         `git init -q -b {branch} {dir}`, then fetch with repo_path: {dir:?} (and depth for a \
+         shallow copy), then `git -C {dir} checkout -q -B {branch} refs/remotes/{}/{branch}`",
+        input.remote
+    )
+}
+
+/// The repo's default branch, from `GET /repos/{repo}`, checked to be a usable ref name.
+fn default_branch_name(transport: &mut Link<'_>, repo: &str) -> Result<String, Response> {
+    let reply = send(transport, "GET", &github::get_repo_path(repo), None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    let branch = github::default_branch(&reply.body).map_err(response_invalid)?;
+    if !input::is_valid_ref_name(&branch) {
+        return Err(response_invalid(format!(
+            "GitHub's default branch {branch:?} is not a valid ref name"
+        )));
+    }
+    Ok(branch)
+}
+
+// ── branch_view ───────────────────────────────────────────────────────────────
+
+/// `branch_view`: whether a branch exists and its tip, from one exact ref read (and the repo
+/// read first when no branch is named). A missing branch is a result, not a failure.
+fn branch_view(
+    repo: &str,
+    input: BranchViewInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    let branch = match input.branch {
+        Some(branch) => branch,
+        None => default_branch_name(transport, repo)?,
+    };
+    let head_sha = read_branch(transport, repo, &branch)?;
+    let summary = match &head_sha {
+        Some(sha) => format!("{repo}:{branch} is at {}", short(sha)),
+        None => format!("{repo} has no branch '{branch}'"),
+    };
+    let data = json!({
+        "ok": true,
+        "branch": branch,
+        "exists": head_sha.is_some(),
+        "head_sha": head_sha,
+    });
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: data.to_string(),
+        metadata: read_metadata(format!("github:{repo}:branch:{branch}")),
     })
 }
 
@@ -3479,15 +3724,7 @@ fn branch_delete(
         ));
     }
 
-    let path = github::get_ref_path(repo, &branch);
-    let reply = send(transport, "GET", &path, None)?;
-    // GitHub answers a name that matches no branch exactly with a list of the branches it
-    // prefixes, which is no branch of that name either.
-    let head_sha = match (reply.status, &reply.body) {
-        (404, _) | (200, Value::Array(_)) => None,
-        (200, body) => Some(github::ref_sha(body).map_err(response_invalid)?),
-        _ => return Err(refusal(&reply)),
-    };
+    let head_sha = read_branch(transport, repo, &branch)?;
     let deleted = match head_sha {
         None => false,
         Some(_) => {
