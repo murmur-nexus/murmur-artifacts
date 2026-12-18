@@ -1,7 +1,8 @@
-//! Holds `README.md` and the `murmur.yaml` description to what `pr_view` and `pr_list` emit.
-//! Every key, `field` and `needs` checked here is read out of `ops::run`'s own output against a
-//! fake GitHub, never from a second list written in this file, so a new output key or a new
-//! optional part fails this suite until both documents name it.
+//! Holds `README.md` to what `pr_view` and `pr_list` emit. Every key, `field` and `needs` checked
+//! here is read out of `ops::run`'s own output against a fake GitHub, never from a second list
+//! written in this file, so a new output key or a new optional part fails this suite until the
+//! README names it. The `murmur.yaml` description names no output field: its budget is held by
+//! `tests/definition_budget.rs`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,7 +11,6 @@ use serde_json::{json, Value};
 use tool_github::ops::{self, HttpReply, Transport};
 
 const README: &str = include_str!("../README.md");
-const MANIFEST: &str = include_str!("../murmur.yaml");
 const CONFIG: &str = r#"{"config_version":1,"repo":"acme/widgets"}"#;
 const GATEWAY: &str = "http://127.0.0.1:1";
 
@@ -251,81 +251,17 @@ fn the_missing_key_table_names_every_field_and_needs_value() {
     }
 }
 
-/// The identifiers on the right of `->` in the manifest description's line for `op`.
-fn manifest_output_words(op: &str) -> BTreeSet<String> {
-    let manifest: serde_norway::Value = serde_norway::from_str(MANIFEST).unwrap();
-    let description = manifest["description"].as_str().unwrap();
-    let lines: Vec<&str> = description
-        .lines()
-        .filter(|line| line.trim_start().starts_with(&format!("{op} ")) && line.contains("->"))
-        .collect();
-    assert_eq!(lines.len(), 1, "murmur.yaml has {} {op} lines", lines.len());
-    let (_, output) = lines[0].split_once("->").unwrap();
-    output
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-#[test]
-fn the_manifest_description_names_every_output_key() {
-    let words = manifest_output_words("pr_view");
-    for key in pr_view_keys() {
-        if key == "ok" {
-            continue;
-        }
-        assert!(
-            words.contains(&key),
-            "murmur.yaml's pr_view line lacks {key}: {words:?}"
-        );
-    }
-    let words = manifest_output_words("pr_list");
-    assert!(words.contains("prs"), "{words:?}");
-    for key in pr_list_item_keys() {
-        assert!(
-            words.contains(&key),
-            "murmur.yaml's pr_list line lacks {key}: {words:?}"
-        );
-    }
-}
-
-#[test]
-fn the_manifest_names_every_needs_value() {
-    let manifest: serde_norway::Value = serde_norway::from_str(MANIFEST).unwrap();
-    let description = manifest["description"].as_str().unwrap().replace('\n', " ");
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
-    for (_, needs) in missing_pairs() {
-        assert!(
-            description.contains(&needs),
-            "murmur.yaml never names {needs:?}"
-        );
-    }
-}
-
 #[test]
 fn the_readme_no_longer_says_commit_statuses_are_never_read() {
     assert!(!README.contains("never reads commit statuses"));
 }
 
-/// Every op the input parser accepts, read from its own unknown-op message rather than a list
-/// kept here.
+/// Every op the input parser accepts.
 fn parser_ops() -> Vec<String> {
-    let message = tool_github::input::parse_input(r#"{"op":"?"}"#).unwrap_err();
-    let list = message
-        .strip_prefix("\"op\" must be one of ")
-        .and_then(|rest| rest.split_once(", got "))
-        .map(|(list, _)| list)
-        .unwrap_or_else(|| panic!("unexpected unknown-op message: {message}"));
-    let ops: Vec<String> = list.split(", ").map(str::to_string).collect();
-    for op in &ops {
-        let probe = tool_github::input::parse_input(&format!(r#"{{"op":"{op}"}}"#));
-        assert!(
-            !matches!(&probe, Err(e) if e.starts_with("\"op\" must be one of")),
-            "{op} is listed but not parsed"
-        );
-    }
-    ops
+    tool_github::input::OPS
+        .iter()
+        .map(|op| op.to_string())
+        .collect()
 }
 
 /// The `## Token permissions` rows: `(op, fine-grained permission, classic scope)`.

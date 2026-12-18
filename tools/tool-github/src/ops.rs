@@ -1897,6 +1897,9 @@ fn first_difference(sent: &[u8], stored: &[u8]) -> usize {
         .unwrap_or(sent.len().min(stored.len()))
 }
 
+/// How every `head_moved` refusal tells the caller to recover.
+const HEAD_MOVED_FIX: &str = "read the current head with pr_view and pass it as expected_head_sha";
+
 /// `Ok` when the body GitHub stored (`pr.body`, `null` read as `""`) is byte for byte the body
 /// sent from `body_file`; otherwise a `body_mismatch` failure. The PR exists either way.
 fn verify_body(pr: &github::PullRequest, sent: &str, body_file: &str) -> Result<(), Response> {
@@ -1916,7 +1919,8 @@ fn verify_body(pr: &github::PullRequest, sent: &str, body_file: &str) -> Result<
         format!(
             "PR #{} exists at {}, but the body GitHub stored is not the body sent from body_file \
              {body_file:?}: sent {} bytes, stored {} bytes, first difference at byte {at}; \
-             retry with pr_edit {{number: {}, body_file: {body_file:?}}} before relying on it",
+             retry with pr_edit {{number: {}, body_file: {body_file:?}}}, and do not merge the \
+             pull request until a retry returns body_verified: true",
             pr.number,
             pr.url,
             sent.len(),
@@ -2495,7 +2499,7 @@ fn pr_merge(
         return Err(with_record(
             failure(
                 kind::HEAD_MOVED,
-                "the pull request's head moved since it was read; refresh and retry".to_string(),
+                format!("the pull request's head moved since it was read; {HEAD_MOVED_FIX}"),
                 Map::new(),
             ),
             &reply,
@@ -2603,7 +2607,7 @@ fn merge_as_identity(
             kind::HEAD_MOVED,
             format!(
                 "PR #{number}'s head is {}, not the expected {}; the pull request's head moved \
-                 since it was read; refresh and retry",
+                 since it was read; {HEAD_MOVED_FIX}",
                 pr.head_sha, input.expected_head_sha
             ),
             Map::new(),
@@ -2773,7 +2777,7 @@ fn move_head_to_squash(
             kind::HEAD_MOVED,
             format!(
                 "the head branch '{}' is at {current}, not PR #{}'s head {}; the pull \
-                 request's head moved since it was read; refresh and retry",
+                 request's head moved since it was read; {HEAD_MOVED_FIX}",
                 pr.head_ref, pr.number, pr.head_sha
             ),
             Map::new(),
@@ -3571,7 +3575,7 @@ fn pr_enqueue(
             kind::HEAD_MOVED,
             format!(
                 "PR #{number}'s head is {}, not the expected {expected}; the pull request's head \
-                 moved since it was read; read it again with pr_view and retry with its head_sha",
+                 moved since it was read; {HEAD_MOVED_FIX}",
                 pr.head_sha
             ),
             Map::from_iter([

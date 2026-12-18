@@ -19,7 +19,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.16.0
+mur install -g murmur/tool-github@0.17.0
 ```
 
 ## Binding the token
@@ -30,7 +30,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.16.0
+    version: 0.17.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -139,7 +139,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.16.0
+    version: 0.17.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -282,7 +282,8 @@ or `<repo_path>` itself when it is a bare repository.
   on the identical SHA. Every object GitHub creates is checked against the local SHA. A mismatch
   is `response_invalid`, and the branch is not moved.
 - **It uploads only what GitHub lacks.** The walk back from `head_sha` stops at the first commit
-  GitHub already has. Trees and blobs under that commit are not re-sent.
+  GitHub already has. Trees and blobs under that commit are not re-sent, and neither is history
+  GitHub already holds, a signed merge commit GitHub made included.
 - **It reads loose objects and packs**, including delta-compressed objects whose base is in
   another pack.
 - **Shallow clones work** (`git clone --depth 1`), provided GitHub already has the history behind
@@ -307,12 +308,13 @@ or `<repo_path>` itself when it is a bare repository.
 | The repo's default branch without `allow_push_default_branch: true` | `operation_not_allowed` |
 | GitHub refuses the ref update because the branch moved meanwhile | `conflict` |
 
-Every refusal in this section happens before the first upload.
+Every refusal in this section happens before the first upload. A signed commit or a gitlink
+refusal names the object.
 
 ## Fetch
 
-`fetch` is `git fetch` for one branch, the repo's default branch when `branch` is omitted. It
-writes the commits the branch gained since the local history, and the trees and blobs under them
+`fetch` is `git fetch` for one branch, the repo's default branch when `branch` is omitted, into
+the repository at `repo_path`, found as `push` finds it. It writes the commits the branch gained since the local history, and the trees and blobs under them
 that the local repository lacks, as loose objects. Each object is verified to hash to the SHA
 GitHub named. A mismatch is `response_invalid`, and nothing is written. It then points
 `refs/remotes/<remote>/<branch>` (`remote` defaults to `origin`) at the branch tip, only after
@@ -351,7 +353,7 @@ commits ahead of the local repository is refused with `operation_not_allowed`.
 
 | Op | Does |
 |---|---|
-| `pr_create` | Opens a pull request from `head` into `base`. `draft: true` opens it as a draft |
+| `pr_create` | Opens a pull request from `head` into `base`. `draft: true` opens it as a draft; `false` or no `draft` opens it ready for review |
 | `pr_edit` | Changes an existing pull request's title, body or both with one `PATCH /repos/{repo}/pulls/{n}` carrying only the fields given |
 | `pr_view` | Reads one pull request: its title, body, branches, draft flag, mergeability, head SHA, whether and when it was merged, reviews, check runs and commit statuses, conversation comments, and how many of its commits are unsigned. A part that cannot be read is left out and listed in `missing` (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) |
 | `pr_list` | Lists pull requests, filtered by `state`, `head` and `base`, with one request. Each item carries its `head_sha`, `url`, `merged` and `merged_at`. A merged pull request is `state: closed` with `merged: true`; one closed without merging is `state: closed` with `merged: false`. GitHub has no `merged` filter: list with `state: closed` and read `merged`. Give `head` as `owner:branch`: GitHub ignores a bare branch name and lists every pull request |
@@ -388,15 +390,21 @@ as empty) with the bytes it sent. A byte-exact match adds `body_file` (the path 
 output. Any difference is `body_mismatch`: the pull request exists, but its body is not the file.
 The failure names the PR (`number`, `url`), the `body_file`, `sent_bytes`, `stored_bytes` and
 `first_difference` (the first differing byte offset, or the shorter length when one body is a
-prefix of the other), and its message says to retry with `pr_edit`. Do not merge a PR that came
-back `body_mismatch`. An inline `body` is sent as before and never verified.
+prefix of the other). Its message says to retry with `pr_edit` and not to merge the pull request
+until a retry returns `body_verified: true`. An inline `body` is sent as before and never verified.
 
 `pr_edit` needs `number` and at least one of `title`, `body` and `body_file`. A 404 is
 `not_found`.
 
 `pr_merge` requires `expected_head_sha`, the PR head the caller last saw in `pr_view`. The tool
 sends it to GitHub, and if the PR has moved since, GitHub refuses the merge and the tool returns
-`head_moved`. A PR GitHub cannot merge is `not_mergeable`. With `commit_identity` set, a `merge`
+`head_moved`, whose message says to read the current head with `pr_view` and pass it as
+`expected_head_sha`. A PR GitHub cannot merge is `not_mergeable`.
+
+`method` defaults to the first of `merge_methods`. The commit message of a `merge` or `squash` is
+the caller's `message` when given, and GitHub's own otherwise. With `merge_trailer` set, the
+trailer is joined onto that `message`, or, without one, onto the PR body for a squash and the PR
+title for a merge. A `rebase` takes no `message`. With `commit_identity` set, a `merge`
 or `squash` commit is built by the tool instead, as described in
 [Commit identity](#commit-identity).
 
@@ -694,7 +702,7 @@ capabilities:
       # … one line for each account number
 artifacts:
   - name: murmur/tool-github
-    version: 0.16.0
+    version: 0.17.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -752,7 +760,14 @@ same request as one that sends only the op's own fields. No field gives one of t
 a meaning of its own: every boolean defaults to `false`, an empty `branch` is the default
 branch, an empty `method` is the first of `merge_methods`, and `number: 0` is refused as a
 missing `number`. A field that does not belong to the op and holds any other value is
-`invalid_input`.
+`invalid_input`, and the message names the op and the fields it takes:
+
+```text
+'title' is not a field of pr_view; pr_view takes number, repo
+```
+
+An unknown `op` is `invalid_input` with a message listing every op. `repo_path`, on `push` and
+`fetch`, is the local repository's directory relative to the workdir, `.` by default.
 
 | Op | Fields |
 |---|---|
@@ -790,7 +805,7 @@ A success returns `data` as compact JSON with `"ok": true`:
 | `run_rerun_failed` | `run_id`, `rerun_requested: true` |
 | `pr_close` | `number`, `url`, `state`, `head_ref`, `head_sha`, `already_closed` (`true` when the pull request was already closed and nothing was written), `comment_url` (the posted comment's URL, or `null`) |
 | `branch_delete` | `branch`, `deleted` (`false` when there was no such branch), `head_sha` (the SHA the branch held, or `null` when there was none) |
-| `pr_enqueue` | `number`, `url`, `head_sha`, `queued: true`, `position`, `queue_state` (GitHub's `MergeQueueEntryState`, such as `QUEUED`), `enqueued_at` |
+| `pr_enqueue` | `number`, `url`, `head_sha`, `queued: true`, `position`, `queue_state` (GitHub's `MergeQueueEntryState`: `QUEUED`, `AWAITING_CHECKS`, `MERGEABLE`, `LOCKED` or `UNMERGEABLE`), `enqueued_at` |
 
 ## Errors
 
@@ -871,10 +886,10 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `repo_not_allowed` | The call's `repo` is not pinned, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it |
 | `repo_unreadable` | The local repository has no objects directory, uses alternates, has an unpaired pack, a pack set over 256 MiB, or lacks or cannot decode an object the operation needs |
 | `repo_unwritable` | `fetch` could not write an object or `.git/shallow`, or update the remote-tracking ref |
-| `operation_not_allowed` | A `config:` gate refuses the call: merging, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, or a fetch over 10,000 commits |
+| `operation_not_allowed` | A `config:` gate refuses the call, and the message names the key to set: merging or queueing, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, closing a pull request, or deleting a branch. Also deleting the default branch, whatever `config:` says, and a fetch over 10,000 commits |
 | `conflict` | A non-fast-forward push without `force`, GitHub refused the ref update, or a `commit_identity` merge found GitHub's test merge out of date or the base moved |
 | `not_mergeable` | GitHub answered the merge with HTTP 405, or a `commit_identity` merge found the PR not open or not (yet) mergeable |
-| `head_moved` | GitHub answered the merge with HTTP 409, or a `commit_identity` merge found the PR head or head branch no longer at `expected_head_sha` |
+| `head_moved` | GitHub answered the merge with HTTP 409, a `commit_identity` merge found the PR head or head branch no longer at `expected_head_sha`, or `pr_enqueue` found a head other than `expected_head_sha`. The message says to read the current head with `pr_view` and pass it as `expected_head_sha` |
 | `upstream_unauthorized` | HTTP 401 |
 | `upstream_forbidden` | HTTP 403 that is not a rate limit |
 | `not_found` | HTTP 404 where the operation needed the resource, `fetch` of a branch the repo lacks, or HTTP 410 for a job log that expired or was deleted |
@@ -883,7 +898,7 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `transport_error` | The request could not be sent, including when the runtime denies it, or the log download failed for a reason other than murmur's refusal |
 | `response_invalid` | A body that is not JSON or lacks a field, an object whose SHA differs from the one expected, or a job-log redirect whose `Location` the tool does not follow |
 | `log_host_not_allowed` | murmur refused `job_log`'s download because the log host is not in the entry's effective `capabilities.network.allow`. `log_host` names the host; add it to the entry's list and the capsule's (see [Granting the log host](#granting-the-log-host)) |
-| `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit` |
+| `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit`, and do not merge it until a retry returns `body_verified: true` |
 
 Configuration, input, the call's repo and its credential (the gateway, or the owner's variable)
 are checked, in that order, before any request.
@@ -926,7 +941,8 @@ Not changed:
 |---|---|
 | unit tests (`src/`) | config, input, footer and trailer rules, the object reader and push planner, and source invariants: environment reads limited to the two `MURMUR_*` variables and the owner lookup, the token header built in one function, no GitHub host outside one constant, no predecessor-product name |
 | `tests/ops_scenarios.rs` | every op and `error_kind` against a recording fake, including a fake GitHub that recomputes real git ids |
-| `tests/readme_tables.rs` | this README's `## Output` rows, `pr_view` permission table and `missing` table, and the `murmur.yaml` description, name every key, `field` and `needs` the code emits, taken from running the ops against a fake; `## Token permissions` has a row for every op the parser accepts |
+| `tests/readme_tables.rs` | this README's `## Output` rows, `pr_view` permission table and `missing` table name every key, `field` and `needs` the code emits, taken from running the ops against a fake; `## Token permissions` has a row for every op the parser accepts |
+| `tests/definition_budget.rs` | what the model is sent: the `murmur.yaml` description stays within 200 cl100k tokens and names every op in `input::OPS`, the `op` enum is `OPS`, and each property description is one line of at most 100 characters sharing no run of five words with the description. `-- --nocapture` prints the measured chars and tokens |
 | `tests/ci_runs.rs` | `run_list`, `run_jobs`, `job_log` and `run_rerun_failed` against a fake that records every request and download: the redirect rules, the cut, `log_host_not_allowed`, and the `allow_rerun` gate |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |

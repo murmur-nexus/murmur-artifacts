@@ -1831,6 +1831,17 @@ fn a_409_on_merge_is_head_moved() {
         Path::new("."),
     );
     assert_eq!(data(&response)["error_kind"], json!("head_moved"));
+    assert_names_the_head_moved_fix(&data(&response));
+}
+
+/// Every `head_moved` refusal says how to recover: read the head again with pr_view and pass
+/// it as expected_head_sha.
+fn assert_names_the_head_moved_fix(value: &Value) {
+    let message = value["message"].as_str().unwrap();
+    assert!(
+        message.contains("read the current head with pr_view and pass it as expected_head_sha"),
+        "{message}"
+    );
 }
 
 const TRAILER: &str = "Co-authored-by: Release Bot <bot@example.com>";
@@ -3267,7 +3278,18 @@ fn a_stored_body_that_differs_from_the_file_is_body_mismatch() {
             message.contains(&format!("PR #{number} exists at {url}")),
             "{message}"
         );
-        assert!(message.contains("pr_edit"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "retry with pr_edit {{number: {number}, body_file: \"pr-body.md\"}}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "do not merge the pull request until a retry returns body_verified: true"
+            ),
+            "{message}"
+        );
         assert_eq!(fake.requests().len(), 1);
     }
 
@@ -3543,9 +3565,36 @@ fn strict_form_with_body_file_on_fetch_is_refused_as_unrecognised() {
     let response = run(Some(CONFIG), &input, &mut fake, Path::new("."));
     assert_eq!(
         data(&response)["message"],
-        json!("'body_file' is not a recognised field for this op")
+        json!("'body_file' is not a field of fetch; fetch takes repo_path, branch, remote, repo")
     );
     assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn a_misspelt_op_or_a_foreign_field_is_refused_naming_the_fix_with_nothing_sent() {
+    let ops = tool_github::input::OPS.join(", ");
+    for (input, message) in [
+        (
+            r#"{"op":"pr_veiw","number":1}"#,
+            format!("\"op\" must be one of {ops}, got \"pr_veiw\""),
+        ),
+        (
+            r#"{"op":"pr_view","number":1,"title":"x"}"#,
+            "'title' is not a field of pr_view; pr_view takes number, repo".to_string(),
+        ),
+        (
+            r#"{"op":"fetch","force":true}"#,
+            "'force' is not a field of fetch; fetch takes repo_path, branch, remote, repo"
+                .to_string(),
+        ),
+    ] {
+        let mut fake = Fake::new(vec![]);
+        let response = run(Some(CONFIG), input, &mut fake, Path::new("."));
+        let value = data(&response);
+        assert_eq!(value["error_kind"], json!("invalid_input"), "{input}");
+        assert_eq!(value["message"], json!(message), "{input}");
+        assert!(fake.requests().is_empty(), "{input}");
+    }
 }
 
 #[test]
@@ -3557,7 +3606,7 @@ fn strict_form_with_a_non_empty_foreign_field_is_still_refused() {
     assert_eq!(value["error_kind"], json!("invalid_input"), "{value}");
     assert_eq!(
         value["message"],
-        json!("'title' is not a recognised field for this op")
+        json!("'title' is not a field of pr_view; pr_view takes number, repo")
     );
     assert!(fake.requests().is_empty());
 }
@@ -3962,7 +4011,10 @@ fn the_model_cannot_set_an_identity_through_the_call() {
         assert_eq!(value["error_kind"], json!("invalid_input"), "{field}");
         assert_eq!(
             value["message"],
-            json!(format!("'{field}' is not a recognised field for this op"))
+            json!(format!(
+                "'{field}' is not a field of pr_merge; pr_merge takes number, method, \
+                 expected_head_sha, message, repo"
+            ))
         );
         assert!(fake.requests().is_empty(), "{field}");
     }
@@ -4011,7 +4063,7 @@ fn the_pr_checks_refuse_after_one_request_in_order() {
             "merge",
             case(&|pr| pr["head"]["sha"] = json!("e".repeat(40))),
             "head_moved",
-            "moved",
+            "read the current head with pr_view and pass it as expected_head_sha",
         ),
         (
             "merge",
@@ -4156,6 +4208,7 @@ fn a_squash_whose_head_branch_moved_writes_no_ref() {
     script.push(ok(json!({"object": {"sha": "e".repeat(40)}})));
     let (value, _, count) = identity_refusal("squash", script);
     assert_eq!(value["error_kind"], json!("head_moved"), "{value}");
+    assert_names_the_head_moved_fix(&value);
     assert_eq!(count, 4, "no ref is written");
     assert!(value.get("head_sha").is_none());
 }

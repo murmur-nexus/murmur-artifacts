@@ -639,7 +639,10 @@ fn s14_a_moved_head_is_head_moved_naming_both_shas_with_no_mutation() {
     assert_eq!(value["error_kind"], json!("head_moved"));
     let message = value["message"].as_str().unwrap();
     assert!(
-        message.contains(&h()) && message.contains(&x()) && message.contains("pr_view"),
+        message.contains(&h())
+            && message.contains(&x())
+            && message
+                .contains("read the current head with pr_view and pass it as expected_head_sha"),
         "{message}"
     );
     assert_eq!(value["expected_head_sha"], json!(h()));
