@@ -329,14 +329,14 @@ has returned, such as the first commit of a side branch that forked long ago, th
 history is read further back, past that commit's date, before the fetch decides whether the
 commit lies below the boundary.
 
-A fetched commit whose parents are all cut off that way, such as the first commit of a merged
-side branch that forked below the boundary, is added to `.git/shallow` after the trees and blobs
-are written and before the first commit is, so `git fsck` stays clean even when a write fails part
-way, and a retry completes the fetch. A `.git/shallow` line naming a commit the repository lacks,
-which such a failure can leave, is ignored, as git ignores it. git ignores every parent of a commit `.git/shallow` lists, so a merge
-with one parent fetched or held and another below the boundary is never listed there: that
-parent is fetched too and listed in its place, and the clone's history stays connected to the
-fetched tip. A fetch that cuts no parent leaves `.git/shallow` as it was.
+A fetched commit whose parents are all cut off that way, such as the first commit of a merged side
+branch that forked below the boundary, is added to `.git/shallow` after the trees and blobs are
+written and before the first commit is, so `git fsck` stays clean even when a write fails part way,
+and a retry completes the fetch. A `.git/shallow` line naming a commit the repository lacks, which
+such a failure can leave, is ignored, as git ignores it. git ignores every parent of a commit
+`.git/shallow` lists, so a merge with one parent fetched or held and another below the boundary is
+never listed there: that parent is fetched too and listed in its place, and the clone's history
+stays connected to the fetched tip. A fetch that cuts no parent leaves `.git/shallow` as it was.
 
 A blob over about 6 MB exceeds the 8 MiB response size the tool reads. A branch more than 10,000
 commits ahead of the local repository is refused with `operation_not_allowed`.
