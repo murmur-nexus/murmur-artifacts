@@ -333,19 +333,47 @@ fn read_request(stream: &mut TcpStream) -> Option<Recorded> {
         .find(|(name, _)| name == "content-length")
         .and_then(|(_, value)| value.parse().ok())
         .unwrap_or(0);
+    // A request whose body has no `content-length`, such as a `DELETE` with nothing in it,
+    // arrives chunked.
+    let chunked = headers
+        .iter()
+        .any(|(name, value)| name == "transfer-encoding" && value == "chunked");
     let mut body = buffer[header_end + 4..].to_vec();
-    while body.len() < length {
+    while if chunked {
+        !body.ends_with(b"0\r\n\r\n")
+    } else {
+        body.len() < length
+    } {
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    if chunked {
+        body = dechunk(&body)?;
+    }
     Some(Recorded {
         request_line,
         headers,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
     })
+}
+
+/// The bytes a `transfer-encoding: chunked` body carries; `None` when it is cut short.
+fn dechunk(mut framed: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = framed.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(&framed[..line_end]).ok()?;
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            return Some(body);
+        }
+        let data = framed.get(line_end + 2..)?;
+        body.extend_from_slice(data.get(..size)?);
+        framed = data.get(size + 2..)?;
+    }
 }
 
 const CONFIG: &str = r#"{"config_version":1,"repo":"acme/widgets"}"#;
