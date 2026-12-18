@@ -1,10 +1,11 @@
 # tool-github
 
 Pushes a local commit range from a capsule's workdir to a pinned GitHub repo, and the remote
-branch lands on the identical SHA. It also fetches a branch back, and opens, edits, inspects,
-lists, merges and closes pull requests on the pinned repos, adds one to a merge queue, deletes a
-branch, and watches CI: it lists a commit's GitHub Actions runs and a run's jobs, reads a job's
-log and reruns failed jobs. The operator pins the
+branch lands on the identical SHA. It also fetches a branch or a pull request's head back,
+reads whether a branch exists, and opens, edits, inspects, lists, merges and closes pull
+requests on the pinned repos, adds one to a merge queue, deletes a branch, and watches CI: it
+lists a commit's GitHub Actions runs and a run's jobs, reads a job's log and reruns failed jobs.
+The operator pins the
 repos and binds the
 GitHub token on the tool's entry, and the runtime attaches the token to every request. The tool
 never holds, reads or builds that token. An owner the operator maps to an environment variable
@@ -19,7 +20,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.17.0
+mur install -g murmur/tool-github@0.18.0
 ```
 
 ## Binding the token
@@ -30,7 +31,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.17.0
+    version: 0.18.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -67,8 +68,9 @@ needs only its own permission:
 
 | Op | Fine-grained token permission | Classic token scope |
 |---|---|---|
-| `push` | Contents: read and write. A commit that changes a file under `.github/workflows/` also needs Workflows: read and write | `repo`, plus `workflow` for a commit that changes a file under `.github/workflows/` |
-| `fetch` | Contents: read | `repo` |
+| `push` | Contents: read and write, which a push with `expected_remote_sha` also uses through GraphQL (`updateRefs`). A commit that changes a file under `.github/workflows/` also needs Workflows: read and write | `repo`, plus `workflow` for a commit that changes a file under `.github/workflows/` |
+| `fetch` | Contents: read. With `number`, also Pull requests: read | `repo` |
+| `branch_view` | Contents: read | `repo` |
 | `pr_create` | Pull requests: read and write | `repo` |
 | `pr_edit` | Pull requests: read and write | `repo` |
 | `pr_view` | Pull requests: read, and optionally Commit statuses: read (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) | `repo` |
@@ -82,8 +84,9 @@ needs only its own permission:
 | `branch_delete` | Contents: read and write | `repo` |
 | `pr_enqueue` | Pull requests: read and write | `repo` |
 
-Every fine-grained token also holds Metadata: read, which `push`, `fetch` and `branch_delete`
-use to read the repo's default branch. These are the permissions GitHub lists for each endpoint the op calls in
+Every fine-grained token also holds Metadata: read, which `push`, `fetch`, `branch_view` and
+`branch_delete` use to read the repo's default branch (and `push` with a lease, its GraphQL ID).
+These are the permissions GitHub lists for each endpoint the op calls in
 [Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
 A classic token needs no scope to read a public repo, and `public_repo` instead of `repo` to
 write to one.
@@ -139,7 +142,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.17.0
+    version: 0.18.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -193,10 +196,13 @@ murmur brokers the requests but **does not meter** them. Every launch warns `W-S
 requests count toward neither `inference.max_session_tokens` nor
 `spend.machine_tokens_per_day`. GitHub's own API rate limit applies, and a refusal under it is
 `rate_limited`. One push sends one request per uploaded object, plus one lookup per commit on the
-walk back to history GitHub already has. One fetch sends one GraphQL request per 100 commits its
-walk needs, usually one, plus one per 100 commits of a shallow clone's history below its boundary
-that has to be read past an older side branch, and one request per tree and blob the local
-repository lacks, up to 16 at a time.
+walk back to history GitHub already has; with `expected_remote_sha`, its ref update is one
+GraphQL request, and a refused one adds a second read of the branch. One fetch sends one GraphQL
+request per 100 commits its walk needs, usually one, plus one per 100 commits of a shallow
+clone's history below its boundary that has to be read past an older side branch, and one
+request per tree and blob the local repository lacks, up to 16 at a time; with `depth`, only
+within it. `number` adds one read of the pull request. `branch_view` sends one request, two
+without `branch`.
 
 ## Pinning the repo
 
@@ -307,9 +313,33 @@ or `<repo_path>` itself when it is a bare repository.
 | `force: true` without `allow_force_push: true` | `operation_not_allowed` |
 | The repo's default branch without `allow_push_default_branch: true` | `operation_not_allowed` |
 | GitHub refuses the ref update because the branch moved meanwhile | `conflict` |
+| `expected_remote_sha` names a commit the branch does not hold (or forty zeros, and the branch exists) | `remote_moved` |
 
-Every refusal in this section happens before the first upload. A signed commit or a gitlink
-refusal names the object.
+Every refusal in this table happens before the first upload, except the last `conflict`. A
+signed commit or a gitlink refusal names the object.
+
+### Pushing with a lease
+
+`expected_remote_sha` is `git push --force-with-lease=refs/heads/<branch>:<sha>`: the push lands
+only while `remote_branch` holds that commit. Forty zeros
+(`0000000000000000000000000000000000000000`) mean the branch must not exist yet; an empty string
+counts as absent, like every empty field.
+
+- **Checked at the read.** A branch that already holds something else is `remote_moved` before
+  any object is uploaded, and the branch does not move.
+- **Checked again by GitHub, atomically.** The ref update is GraphQL `updateRefs` with
+  `beforeOid` set to the lease, a compare-and-swap, instead of the REST `PATCH` or `POST`. A
+  branch that moves between the tool's read and its write is refused by GitHub; the tool reads
+  the branch again and returns `remote_moved`. Objects uploaded before that stay on GitHub,
+  unreferenced, and do no harm. A refused update while the branch still holds the lease is
+  `upstream_error` with GitHub's message.
+- **It never grants force.** A non-fast-forward still needs `force: true` and
+  `allow_force_push: true`, and the default branch still needs `allow_push_default_branch: true`.
+
+`remote_moved` adds `remote_sha` (where the branch is, `null` when it does not exist) and
+`expected_remote_sha`. Read the branch again with `branch_view` before retrying. A push without
+`expected_remote_sha` sends exactly the requests it did before. Every successful push reports
+`previous_sha`: the branch's tip before the push, `null` when the push created it.
 
 ## Fetch
 
@@ -349,6 +379,65 @@ stays connected to the fetched tip. A fetch that cuts no parent leaves `.git/sha
 
 A blob over about 6 MB exceeds the 8 MiB response size the tool reads. A branch more than 10,000
 commits ahead of the local repository is refused with `operation_not_allowed`.
+
+- **`number`** fetches a pull request's head commit instead of a branch, a fork's included:
+  GitHub serves a pull request's head objects from the base repository, so every request names
+  the pinned repo. The ref is `refs/remotes/<remote>/pull/<number>/head`, and the output carries
+  `number` instead of `branch`. `branch` and `number` together are `invalid_input`; a pull
+  request that does not exist is `not_found`.
+- **`depth: N`** keeps at most N generations from the tip, as `git clone --depth N`: a commit
+  is fetched when its shortest distance from the tip is below N. The walk still stops at commits
+  the repository holds and at its shallow boundary. A fetched commit with a parent cut by the
+  depth is added to `.git/shallow`, even when its other parent is fetched, as git does; lines
+  already there are kept. git also lists last-generation commits whose parents it fetched
+  anyway; the tool does not, and fetches the same commits. No history, tree or blob of a commit
+  outside the depth is requested.
+- **`depth` never deepens.** It only limits what a fetch takes. A repository that already holds
+  the tip gets nothing older from a larger `depth`, and history below its `.git/shallow` stays
+  cut, unlike `git fetch --depth`.
+- **Write order.** Nothing is written unless every object verifies. Then the trees and blobs,
+  then the new `.git/shallow` lines (through `.git/shallow.lock` renamed into place), then the
+  commits, then the remote-tracking ref. `.git/shallow` comes before the commits so that no
+  written commit ever lacks its `shallow` line, as above.
+
+### Cloning without a clone op
+
+There is no clone op. A working copy needs an index and checked-out files, which git's local
+`checkout` makes without a login; only the object transfer reaches GitHub. To clone branch
+`<branch>` into `<dir>`:
+
+```bash
+git init -q -b <branch> <dir>
+# tool-github: {"op": "fetch", "repo_path": "<dir>", "branch": "<branch>", "depth": 1}
+git -C <dir> checkout -q -B <branch> refs/remotes/origin/<branch>
+```
+
+Leave out `depth` for the full history. The result passes `git fsck --connectivity-only`. A
+`fetch` into a folder that holds no repository is `repo_unreadable` before anything is sent, and
+its message gives this recipe; the tool never creates a repository.
+
+## Replacing host git calls
+
+Every git call a board makes against GitHub has a `tool-github` call, so no host `git` command
+needs a GitHub login. The commands that stay on the host (`git init`, `git checkout`, `git commit`,
+`git cat-file`) are local.
+
+| Host command | `tool-github` call | Output to read |
+|---|---|---|
+| `git ls-remote origin refs/heads/<branch>` | `{"op": "branch_view", "branch": "<branch>"}` | `exists`, `head_sha` (`null` when absent) |
+| `git ls-remote https://github.com/<repo>.git HEAD` | `{"op": "branch_view"}` (the default branch), with `repo` when several are pinned | `branch`, `head_sha` |
+| `git fetch origin +refs/heads/<branch>:refs/remotes/origin/<branch>` | `{"op": "fetch", "branch": "<branch>"}` | `head_sha`, `remote_ref` |
+| `git fetch origin refs/pull/<n>/head` | `{"op": "fetch", "number": <n>}` | `head_sha`; the commit is then local, under `refs/remotes/origin/pull/<n>/head` |
+| `git push --force-with-lease=refs/heads/<branch>:<cur> origin HEAD:refs/heads/<branch>` | `{"op": "push", "head_sha": "<sha>", "remote_branch": "<branch>", "expected_remote_sha": "<cur>", "force": true}` (`<cur>` from `branch_view`, forty zeros when `exists` is `false`) | `ok`, `previous_sha`; `error_kind: remote_moved` with `remote_sha` |
+| `git push origin HEAD:refs/heads/<branch>` | `{"op": "push", "head_sha": "<sha>", "remote_branch": "<branch>"}` | `ok`, `created` |
+| `git clone --branch <branch> [--depth <n>] <url> <dir>` | `git init -q -b <branch> <dir>`, then `{"op": "fetch", "repo_path": "<dir>", "branch": "<branch>", "depth": <n>}`, then `git -C <dir> checkout -q -B <branch> refs/remotes/origin/<branch>` | `head_sha` |
+
+`force: true` needs `allow_force_push: true` in `config:`, and pushing the default branch needs
+`allow_push_default_branch: true`.
+
+A board that signs its commits (`commit.gpgsign = true`) cannot push them through this tool:
+GitHub's API cannot create a signed commit, so a push of a signed commit GitHub does not have yet
+is refused with `invalid_input`.
 
 ## Pull requests
 
@@ -527,15 +616,21 @@ something other than a list counts as an empty page.
 
 | Op | Does |
 |---|---|
+| `branch_view` | Reads one branch's tip: `git ls-remote origin refs/heads/<branch>`, the repo's default branch when `branch` is omitted |
 | `branch_delete` | Deletes one branch of the pinned repo, if `allow_delete_branch` allows it, and reports the SHA it held |
+
+`branch_view` returns `{branch, exists, head_sha}`. A branch that does not exist is
+`exists: false` with `head_sha: null`, not a failure. `branch_view`, `branch_delete`, `push` and
+`fetch` read a branch the same way, by exactly its name: GitHub answers
+`GET /repos/{repo}/git/refs/heads/feat` with every branch `feat` is a prefix of (`feature`,
+`feature-x`) when `feat` itself does not exist, and that answer reads as absent.
 
 `branch_delete` never deletes the repo's default branch, whatever `config:` says:
 `allow_delete_branch` and `allow_push_default_branch` together do not allow it. The tool reads the
 repo first (`GET /repos/{repo}`), compares the branch with its default branch ignoring case, and
 refuses a match with `operation_not_allowed` before it reads or deletes anything. It then reads
 the branch (`GET /repos/{repo}/git/refs/heads/{branch}`). A branch that does not exist is
-`deleted: false` with `head_sha: null`, not an error: GitHub answers 404, or a list of the
-branches whose names start with the one given. Otherwise the tool sends `DELETE
+`deleted: false` with `head_sha: null`, not an error. Otherwise the tool sends `DELETE
 /repos/{repo}/git/refs/heads/{branch}` with no body. A branch deleted between the read and the
 `DELETE` (GitHub's 422 "Reference does not exist") is `deleted: false` with the SHA read.
 
@@ -703,7 +798,7 @@ capabilities:
       # … one line for each account number
 artifacts:
   - name: murmur/tool-github
-    version: 0.17.0
+    version: 0.18.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -759,9 +854,10 @@ A field set to `""`, `0`, `false` or `null` counts as absent, so a model that
 fills every schema property on every call, as OpenAI's strict function calling does, sends the
 same request as one that sends only the op's own fields. No field gives one of those values
 a meaning of its own: every boolean defaults to `false`, an empty `branch` is the default
-branch, an empty `method` is the first of `merge_methods`, and `number: 0` is refused as a
-missing `number`. A field that does not belong to the op and holds any other value is
-`invalid_input`, and the message names the op and the fields it takes:
+branch, an empty `method` is the first of `merge_methods`, `depth: 0` fetches every commit, an
+empty `expected_remote_sha` pushes without a lease, and `number: 0` is refused as a missing
+`number` (on `fetch`, it is absent). A field that does not belong to the op and holds any other
+value is `invalid_input`, and the message names the op and the fields it takes:
 
 ```text
 'title' is not a field of pr_view; pr_view takes number, repo
@@ -772,8 +868,9 @@ An unknown `op` is `invalid_input` with a message listing every op. `repo_path`,
 
 | Op | Fields |
 |---|---|
-| `push` | `head_sha` (40 hex, required), `remote_branch` (required), `repo_path`, `force` |
-| `fetch` | `repo_path`, `branch`, `remote` |
+| `push` | `head_sha` (40 hex, required), `remote_branch` (required), `repo_path`, `force`, `expected_remote_sha` (40 hex; forty zeros for a branch that must not exist) |
+| `fetch` | `repo_path`, `branch` or `number` (never both), `remote`, `depth` (a positive integer) |
+| `branch_view` | `branch` |
 | `pr_create` | `title` (required), `head` (required), `base` (required), `body` or `body_file`, `draft` |
 | `pr_edit` | `number` (required), and at least one of `title`, `body`, `body_file` (`body` and `body_file` never together) |
 | `pr_view` | `number` (required) |
@@ -793,8 +890,9 @@ A success returns `data` as compact JSON with `"ok": true`:
 
 | Op | Fields |
 |---|---|
-| `push` | `remote_branch`, `head_sha`, `created` (the branch was new), `objects_uploaded` |
-| `fetch` | `branch`, `remote_ref`, `head_sha`, `previous_sha` (the ref's earlier value, or `null`), `objects_written` |
+| `push` | `remote_branch`, `head_sha`, `created` (the branch was new), `previous_sha` (the branch's tip before the push, or `null` when created), `objects_uploaded` |
+| `fetch` | `branch` (or `number` for a pull request), `remote_ref`, `head_sha`, `previous_sha` (the ref's earlier value, or `null`), `objects_written` |
+| `branch_view` | `branch`, `exists`, `head_sha` (`null` when the branch does not exist) |
 | `pr_create` | `number`, `url`, `head_sha`; with `body_file`, also `body_file`, `body_bytes`, `body_verified: true` |
 | `pr_edit` | `number`, `url`, `head_sha`, `state`; with `body_file`, also `body_file`, `body_bytes`, `body_verified: true` |
 | `pr_view` | `number`, `state` (GitHub's `open` or `closed`), `merged` (`true` when GitHub records a merge time), `merged_at` (GitHub's timestamp, or `null`), `title`, `body` (`""` when the PR has none), `url`, `head_ref`, `base_ref`, `draft`, `mergeable` (`true`, `false` or `null`), `mergeable_state` (a string, or `null`), `head_sha`, `reviews` (`[{user, state}]`, or `null`), `checks` (`[{name, kind, status, conclusion}]`, `kind` being `check_run` or `status`; `null` only when neither part was read), `comments` (`[{user, body, created_at}]`, oldest first, or `null`), `unverified_commits` (a count, or `null`), `missing` (always present, `[]` when complete) |
@@ -827,6 +925,10 @@ whose head moved is `head_moved` (adding `expected_head_sha` and `head_sha`), an
 will not queue is `not_mergeable`. Its `upstream_forbidden` and `not_found` read from a GraphQL
 `errors` list come with HTTP 200, so they carry no `http_status` or `request` record. A
 `pr_close` that fails after its comment was posted adds `comment_url`.
+
+`remote_moved` (a push whose `expected_remote_sha` the branch does not hold) adds `remote_sha`
+and `expected_remote_sha`. A `fetch` into a folder with no repository is `repo_unreadable`, and
+its message gives the [clone recipe](#cloning-without-a-clone-op).
 
 A `squash` with `commit_identity` set that fails after it rewrote the PR's head branch adds
 `head_sha`: the squashed commit the head branch now holds.
@@ -900,6 +1002,7 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `response_invalid` | A body that is not JSON or lacks a field, an object whose SHA differs from the one expected, or a job-log redirect whose `Location` the tool does not follow |
 | `log_host_not_allowed` | murmur refused `job_log`'s download because the log host is not in the entry's effective `capabilities.network.allow`. `log_host` names the host; add it to the entry's list and the capsule's (see [Granting the log host](#granting-the-log-host)) |
 | `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit`, and do not merge it until a retry returns `body_verified: true` |
+| `remote_moved` | A push's `expected_remote_sha` is not what the branch holds, at the tool's read or at GitHub's compare-and-swap. Adds `remote_sha` and `expected_remote_sha`; the branch did not move. Read it again with `branch_view` before retrying |
 
 Configuration, input, the call's repo and its credential (the gateway, or the owner's variable)
 are checked, in that order, before any request.
@@ -948,9 +1051,10 @@ Not changed:
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
 | `tests/fetch_shallow.rs` | fetch into a `git clone --depth` a few commits behind takes exactly what `git rev-list --objects` names, merges, side branches forking below the boundary, a tip below the boundary and a retry after a failed write included, and leaves `git fsck --connectivity-only` clean. Builds its repositories with the system `git` at test time |
+| `tests/board_git_calls.rs` | each host git call's replacement against a fake GitHub serving a `git`-built repository: `branch_view` and the exact branch read, `fetch` by `number` (a fork's included), the push lease (`remote_moved` at the read and from GitHub's compare-and-swap, forty zeros, the force and default-branch guards), and `depth` compared against a real `git clone --depth`, with `git fsck` clean |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
-| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, per-owner routing with the request record, and a fetch with several requests in flight through a slow fake. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |
+| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, per-owner routing with the request record, a fetch with several requests in flight through a slow fake, `branch_view`, and a push lease that holds and one that is stale. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |
 | `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace; a granted log host serves `job_log` without the token, and an ungranted one is `log_host_not_allowed` with no connection made |
 
 ```bash

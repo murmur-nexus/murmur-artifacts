@@ -3565,7 +3565,7 @@ fn strict_form_with_body_file_on_fetch_is_refused_as_unrecognised() {
     let response = run(Some(CONFIG), &input, &mut fake, Path::new("."));
     assert_eq!(
         data(&response)["message"],
-        json!("'body_file' is not a field of fetch; fetch takes repo_path, branch, remote, repo")
+        json!("'body_file' is not a field of fetch; fetch takes repo_path, branch, number, remote, depth, repo")
     );
     assert!(fake.requests().is_empty());
 }
@@ -3584,7 +3584,7 @@ fn a_misspelt_op_or_a_foreign_field_is_refused_naming_the_fix_with_nothing_sent(
         ),
         (
             r#"{"op":"fetch","force":true}"#,
-            "'force' is not a field of fetch; fetch takes repo_path, branch, remote, repo"
+            "'force' is not a field of fetch; fetch takes repo_path, branch, number, remote, depth, repo"
                 .to_string(),
         ),
     ] {

@@ -2340,3 +2340,220 @@ fn the_wasm_component_sends_nothing_for_a_close_delete_or_enqueue_no_gate_allows
     }
     assert!(fake.requests().is_empty(), "{:?}", fake.requests());
 }
+
+// ── branch_view and a leased push ────────────────────────────────────────────────────────────
+
+const LEASE_NODE_ID: &str = "R_kgDOwidgets";
+
+/// [`EchoGithub`]'s Git Data endpoints, plus `GET` of the repo with its `node_id`, exact
+/// branch reads from a ref table, and GraphQL `updateRefs` applying its compare-and-swap: a
+/// `beforeOid` the branch no longer holds is refused with HTTP 200, `errors` and a null
+/// `updateRefs`, and moves nothing. Every request is recorded.
+struct LeaseGithub {
+    endpoint: String,
+    refs: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl LeaseGithub {
+    fn start(refs: &[(&str, &str)]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let refs = Arc::new(Mutex::new(
+            refs.iter()
+                .map(|(b, s)| (b.to_string(), s.to_string()))
+                .collect::<std::collections::HashMap<_, _>>(),
+        ));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (refs_thread, recorded) = (Arc::clone(&refs), Arc::clone(&requests));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                recorded.lock().unwrap().push(request.clone());
+                let (status_line, body) = lease_handle(&request, &refs_thread);
+                let response = format!(
+                    "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self {
+            endpoint,
+            refs,
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    fn ref_of(&self, branch: &str) -> Option<String> {
+        self.refs.lock().unwrap().get(branch).cloned()
+    }
+}
+
+fn lease_handle(
+    request: &Recorded,
+    refs: &Arc<Mutex<std::collections::HashMap<String, String>>>,
+) -> (&'static str, String) {
+    let mut parts = request.request_line.split(' ');
+    let method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or_default();
+    if path == "/repos/acme/widgets" {
+        return (
+            "HTTP/1.1 200 OK",
+            json!({"default_branch": "main", "node_id": LEASE_NODE_ID}).to_string(),
+        );
+    }
+    if let Some(branch) = path.strip_prefix("/repos/acme/widgets/git/refs/heads/") {
+        if method == "GET" {
+            return match refs.lock().unwrap().get(branch) {
+                Some(sha) => (
+                    "HTTP/1.1 200 OK",
+                    json!({"ref": format!("refs/heads/{branch}"), "object": {"sha": sha}})
+                        .to_string(),
+                ),
+                None => (
+                    "HTTP/1.1 404 Not Found",
+                    json!({"message": "Not Found"}).to_string(),
+                ),
+            };
+        }
+    }
+    if path == "/graphql" {
+        let input = &request.body["variables"]["input"];
+        assert_eq!(input["repositoryId"], json!(LEASE_NODE_ID));
+        let update = &input["refUpdates"][0];
+        let branch = update["name"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("refs/heads/")
+            .unwrap()
+            .to_string();
+        let before = update["beforeOid"].as_str();
+        let after = update["afterOid"].as_str().unwrap().to_string();
+        let mut refs = refs.lock().unwrap();
+        let holds = match (before, refs.get(&branch)) {
+            (None, _) => true,
+            (Some(before), None) => before == "0".repeat(40),
+            (Some(before), Some(current)) => before == current,
+        };
+        if !holds {
+            return (
+                "HTTP/1.1 200 OK",
+                json!({"data": {"updateRefs": null},
+                       "errors": [{"message": format!("A ref update for {branch} failed")}]})
+                .to_string(),
+            );
+        }
+        refs.insert(branch, after);
+        return (
+            "HTTP/1.1 200 OK",
+            json!({"data": {"updateRefs": {"clientMutationId": null}}}).to_string(),
+        );
+    }
+    handle(request, "main", refs)
+}
+
+/// The fixture's C3 and its parent C2.
+fn packed_clone_c3_and_c2() -> (String, String) {
+    let c3 = "f310270529aa5bd40cc65dfba01b276bc296e087".to_string();
+    let dir = fixture_dir("packed_clone");
+    let store = tool_github::git::store::ObjectStore::open(&dir).unwrap();
+    let commit = tool_github::git::object::parse_commit(&store.read(&c3).unwrap().content).unwrap();
+    (c3, commit.parents[0].clone())
+}
+
+#[test]
+fn the_wasm_component_views_a_branch_and_a_missing_one() {
+    let (c3, _) = packed_clone_c3_and_c2();
+    let fake = LeaseGithub::start(&[("feature", &c3), ("feature-x", &c3)]);
+    for (branch, exists, head) in [("feature", true, json!(c3)), ("nope", false, Value::Null)] {
+        let result = run_component(
+            Some(&fake.endpoint),
+            Some(CONFIG),
+            &json!({"op": "branch_view", "branch": branch}).to_string(),
+        );
+        assert!(
+            matches!(result.status, Status::Passed),
+            "{:?}",
+            result.summary
+        );
+        let data: Value = serde_json::from_str(&result.data.unwrap()).unwrap();
+        assert_eq!(
+            data,
+            json!({"ok": true, "branch": branch, "exists": exists, "head_sha": head})
+        );
+    }
+    assert_eq!(fake.requests().len(), 2, "one GET per view");
+}
+
+#[test]
+fn the_wasm_component_pushes_under_a_lease_that_holds() {
+    let (c3, c2) = packed_clone_c3_and_c2();
+    let fake = LeaseGithub::start(&[("feature-x", &c2)]);
+    let input = json!({"op": "push", "head_sha": c3, "remote_branch": "feature-x",
+                       "expected_remote_sha": c2});
+    let result = run_component_in_dir(
+        &fixture_dir("packed_clone"),
+        Some(&fake.endpoint),
+        Some(CONFIG),
+        &input.to_string(),
+    );
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{:?} {:?}",
+        result.summary,
+        result.data
+    );
+    let data: Value = serde_json::from_str(&result.data.unwrap()).unwrap();
+    assert_eq!(data["previous_sha"], json!(c2));
+    assert_eq!(fake.ref_of("feature-x"), Some(c3.clone()));
+    let graphql: Vec<Recorded> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.request_line.starts_with("POST /graphql "))
+        .collect();
+    assert_eq!(graphql.len(), 1);
+    assert_eq!(
+        graphql[0].body["variables"]["input"]["refUpdates"][0]["beforeOid"],
+        json!(c2)
+    );
+    assert!(!fake
+        .requests()
+        .iter()
+        .any(|r| r.request_line.starts_with("PATCH ")));
+}
+
+#[test]
+fn the_wasm_component_refuses_a_stale_lease_sending_no_post() {
+    let (c3, c2) = packed_clone_c3_and_c2();
+    let fake = LeaseGithub::start(&[("feature-x", &c2)]);
+    let stale = "b".repeat(40);
+    let input = json!({"op": "push", "head_sha": c3, "remote_branch": "feature-x",
+                       "expected_remote_sha": stale});
+    let result = run_component_in_dir(
+        &fixture_dir("packed_clone"),
+        Some(&fake.endpoint),
+        Some(CONFIG),
+        &input.to_string(),
+    );
+    let data: Value = serde_json::from_str(&result.data.unwrap()).unwrap();
+    assert_eq!(data["error_kind"], json!("remote_moved"), "{data}");
+    assert_eq!(data["remote_sha"], json!(c2));
+    assert_eq!(data["expected_remote_sha"], json!(stale));
+    let requests = fake.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.request_line.starts_with("POST ")),
+        "{:?}",
+        requests.iter().map(|r| &r.request_line).collect::<Vec<_>>()
+    );
+    assert_eq!(fake.ref_of("feature-x"), Some(c2));
+}

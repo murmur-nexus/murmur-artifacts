@@ -1,5 +1,5 @@
-//! What the agent may ask this tool to do: `{"op": "push"|"fetch"|"pr_create"|"pr_view"|
-//! "pr_list"|"pr_merge"|"pr_edit"|"run_list"|"run_jobs"|"job_log"|"run_rerun_failed"|
+//! What the agent may ask this tool to do: `{"op": "push"|"fetch"|"branch_view"|"pr_create"|
+//! "pr_view"|"pr_list"|"pr_merge"|"pr_edit"|"run_list"|"run_jobs"|"job_log"|"run_rerun_failed"|
 //! "pr_close"|"branch_delete"|"pr_enqueue", ...}`. Every op-specific field is validated here, and the
 //! `repo` field every op takes is read here; which repos may be named and *whether an op is
 //! even allowed* lives in `config:` (see [`crate::config`]) and is checked by [`crate::ops`].
@@ -23,16 +23,37 @@ pub struct PushInput {
     pub head_sha: String,
     pub remote_branch: String,
     pub force: bool,
+    /// The lease: the commit `remote_branch` must hold for the push to land, lowercased;
+    /// [`NO_BRANCH_SHA`] means the branch must not exist yet. `None` pushes without a lease.
+    pub expected_remote_sha: Option<String>,
 }
+
+/// An `expected_remote_sha` of forty zeros: the branch must not exist yet. An empty string
+/// would mean "absent", like every other empty field.
+pub const NO_BRANCH_SHA: &str = "0000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchInput {
     /// Where the local git repository is, relative to the tool's workdir.
     pub repo_path: String,
-    /// The branch on the pinned repo to fetch; `None` means its default branch.
+    /// The branch on the pinned repo to fetch; `None` (with no `number`) means its default
+    /// branch. Never `Some` together with `number`.
     pub branch: Option<String>,
-    /// The remote name the remote-tracking ref is written under: `refs/remotes/<remote>/<branch>`.
+    /// A pull request whose head commit to fetch instead of a branch.
+    pub number: Option<u64>,
+    /// The remote name the remote-tracking ref is written under: `refs/remotes/<remote>/<branch>`,
+    /// or `refs/remotes/<remote>/pull/<number>/head`.
     pub remote: String,
+    /// Keep at most this many commits below and including the tip (git's `--depth`); `None`
+    /// fetches every commit the repository lacks.
+    pub depth: Option<u64>,
+}
+
+/// `branch_view`: whether a branch exists on the pinned repo, and its tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchViewInput {
+    /// The branch to read; `None` means the repo's default branch.
+    pub branch: Option<String>,
 }
 
 /// Where a pull request body comes from.
@@ -141,6 +162,7 @@ pub struct PrEnqueueInput {
 pub enum Input {
     Push(PushInput),
     Fetch(FetchInput),
+    BranchView(BranchViewInput),
     PrCreate(PrCreateInput),
     PrView(PrViewInput),
     PrList(PrListInput),
@@ -175,6 +197,7 @@ pub fn parse_input(data: &str) -> Result<Input, String> {
 pub const OPS: &[&str] = &[
     "push",
     "fetch",
+    "branch_view",
     "pr_create",
     "pr_view",
     "pr_list",
@@ -211,6 +234,7 @@ pub fn parse_request(data: &str) -> Result<Request, String> {
     let input = match op.as_str() {
         "push" => parse_push(map).map(Input::Push),
         "fetch" => parse_fetch(map).map(Input::Fetch),
+        "branch_view" => parse_branch_view(map).map(Input::BranchView),
         "pr_create" => parse_pr_create(map).map(Input::PrCreate),
         "pr_view" => parse_pr_view(map).map(Input::PrView),
         "pr_list" => parse_pr_list(map).map(Input::PrList),
@@ -255,13 +279,18 @@ fn require_string(map: &mut Map<String, Value>, key: &str) -> Result<String, Str
 }
 
 fn require_sha(map: &mut Map<String, Value>, key: &str) -> Result<String, String> {
-    let value = require_string(map, key)?;
-    if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(value.to_lowercase())
-    } else {
-        Err(format!(
+    take_sha(map, key)?.ok_or_else(|| format!("\"{key}\" is required"))
+}
+
+fn take_sha(map: &mut Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match take_string(map, key)? {
+        None => Ok(None),
+        Some(value) if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(Some(value.to_lowercase()))
+        }
+        Some(value) => Err(format!(
             "\"{key}\" must be a 40-character hex commit SHA, got {value:?}"
-        ))
+        )),
     }
 }
 
@@ -274,11 +303,16 @@ fn take_bool(map: &mut Map<String, Value>, key: &str) -> Result<bool, String> {
 }
 
 fn require_number(map: &mut Map<String, Value>, key: &str) -> Result<u64, String> {
+    take_number(map, key)?.ok_or_else(|| format!("\"{key}\" is required"))
+}
+
+fn take_number(map: &mut Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
     match map.remove(key) {
         Some(value) => value
             .as_u64()
+            .map(Some)
             .ok_or_else(|| format!("\"{key}\" must be a positive integer, got {value}")),
-        None => Err(format!("\"{key}\" is required")),
+        None => Ok(None),
     }
 }
 
@@ -298,13 +332,20 @@ fn parse_push(mut map: Map<String, Value>) -> Result<PushInput, String> {
     reject_unknown(
         &map,
         "push",
-        &["repo_path", "head_sha", "remote_branch", "force"],
+        &[
+            "repo_path",
+            "head_sha",
+            "remote_branch",
+            "force",
+            "expected_remote_sha",
+        ],
     )?;
     Ok(PushInput {
         repo_path: take_string(&mut map, "repo_path")?.unwrap_or_else(|| ".".to_string()),
         head_sha: require_sha(&mut map, "head_sha")?,
         remote_branch: require_string(&mut map, "remote_branch")?,
         force: take_bool(&mut map, "force")?,
+        expected_remote_sha: take_sha(&mut map, "expected_remote_sha")?,
     })
 }
 
@@ -333,11 +374,32 @@ fn take_ref_name(map: &mut Map<String, Value>, key: &str) -> Result<Option<Strin
 }
 
 fn parse_fetch(mut map: Map<String, Value>) -> Result<FetchInput, String> {
-    reject_unknown(&map, "fetch", &["repo_path", "branch", "remote"])?;
-    Ok(FetchInput {
+    reject_unknown(
+        &map,
+        "fetch",
+        &["repo_path", "branch", "number", "remote", "depth"],
+    )?;
+    let input = FetchInput {
         repo_path: take_string(&mut map, "repo_path")?.unwrap_or_else(|| ".".to_string()),
         branch: take_ref_name(&mut map, "branch")?,
+        number: take_number(&mut map, "number")?,
         remote: take_ref_name(&mut map, "remote")?.unwrap_or_else(|| "origin".to_string()),
+        depth: take_number(&mut map, "depth")?,
+    };
+    if input.branch.is_some() && input.number.is_some() {
+        return Err(
+            "give \"branch\" or \"number\", not both: \"number\" fetches a pull request's head \
+             commit, \"branch\" a branch's tip"
+                .to_string(),
+        );
+    }
+    Ok(input)
+}
+
+fn parse_branch_view(mut map: Map<String, Value>) -> Result<BranchViewInput, String> {
+    reject_unknown(&map, "branch_view", &["branch"])?;
+    Ok(BranchViewInput {
+        branch: take_ref_name(&mut map, "branch")?,
     })
 }
 
@@ -551,6 +613,7 @@ mod tests {
                 head_sha: sha,
                 remote_branch: "feature-x".to_string(),
                 force: false,
+                expected_remote_sha: None,
             })
         );
     }
@@ -562,7 +625,9 @@ mod tests {
             Input::Fetch(FetchInput {
                 repo_path: ".".to_string(),
                 branch: None,
-                remote: "origin".to_string()
+                number: None,
+                remote: "origin".to_string(),
+                depth: None,
             })
         );
         assert_eq!(
@@ -570,7 +635,9 @@ mod tests {
             Input::Fetch(FetchInput {
                 repo_path: ".".to_string(),
                 branch: Some("feature/x".to_string()),
+                number: None,
                 remote: "upstream".to_string(),
+                depth: None,
             })
         );
     }
@@ -617,9 +684,9 @@ mod tests {
         let err = parse_input(r#"{"op":"delete_repo"}"#).unwrap_err();
         assert_eq!(
             err,
-            "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, \
-             pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, \
-             pr_enqueue, got \"delete_repo\""
+            "\"op\" must be one of push, fetch, branch_view, pr_create, pr_view, pr_list, \
+             pr_merge, pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, \
+             branch_delete, pr_enqueue, got \"delete_repo\""
         );
     }
 
@@ -649,8 +716,9 @@ mod tests {
     /// The fields each op takes, as its unknown-field refusal lists them (`repo` last).
     fn takes(op: &str) -> &'static str {
         match op {
-            "push" => "repo_path, head_sha, remote_branch, force, repo",
-            "fetch" => "repo_path, branch, remote, repo",
+            "push" => "repo_path, head_sha, remote_branch, force, expected_remote_sha, repo",
+            "fetch" => "repo_path, branch, number, remote, depth, repo",
+            "branch_view" => "branch, repo",
             "pr_create" => "title, body, body_file, head, base, draft, repo",
             "pr_view" => "number, repo",
             "pr_list" => "state, head, base, repo",
@@ -685,19 +753,20 @@ mod tests {
         let err = parse_input(r#"{"op":"fetch","force":true}"#).unwrap_err();
         assert_eq!(
             err,
-            "'force' is not a field of fetch; fetch takes repo_path, branch, remote, repo"
+            "'force' is not a field of fetch; fetch takes repo_path, branch, number, remote, depth, repo"
         );
     }
 
     /// Every `input_schema` property, as a strict-mode model sends it on every call.
     fn strict_form(fields: Value) -> String {
         let mut full = serde_json::json!({
-            "base": "", "body": "", "body_file": "", "branch": "", "comment": "", "draft": false,
-            "expected_head_sha": "", "force": false, "head": "", "head_sha": "", "message": "", "method": "",
-            "job_id": 0, "number": 0, "op": "", "remote": "", "remote_branch": "", "repo_path": "",
-            "run_id": 0, "state": "", "tail_lines": 0, "title": ""
+            "base": "", "body": "", "body_file": "", "branch": "", "comment": "", "depth": 0,
+            "draft": false, "expected_head_sha": "", "expected_remote_sha": "", "force": false,
+            "head": "", "head_sha": "", "message": "", "method": "", "job_id": 0, "number": 0,
+            "op": "", "remote": "", "remote_branch": "", "repo_path": "", "run_id": 0,
+            "state": "", "tail_lines": 0, "title": ""
         });
-        assert_eq!(full.as_object().unwrap().len(), 22);
+        assert_eq!(full.as_object().unwrap().len(), 24);
         for (key, value) in fields.as_object().unwrap() {
             full[key] = value.clone();
         }
@@ -727,6 +796,14 @@ mod tests {
             serde_json::json!({"op": "pr_close", "number": 7, "comment": "closing\nfor now"}),
             serde_json::json!({"op": "branch_delete", "branch": "probe/ae30"}),
             serde_json::json!({"op": "pr_enqueue", "number": 7, "expected_head_sha": sha}),
+            serde_json::json!({"op": "branch_view"}),
+            serde_json::json!({"op": "branch_view", "branch": "feature"}),
+            serde_json::json!({"op": "fetch", "number": 7, "depth": 1}),
+            serde_json::json!({"op": "fetch", "branch": "main", "depth": 3, "repo_path": "w"}),
+            serde_json::json!({"op": "push", "head_sha": sha, "remote_branch": "feature-x",
+                               "expected_remote_sha": sha, "force": true}),
+            serde_json::json!({"op": "push", "head_sha": sha, "remote_branch": "feature-x",
+                               "expected_remote_sha": NO_BRANCH_SHA}),
         ] {
             assert_eq!(
                 parse_input(&strict_form(sparse.clone())).unwrap(),
@@ -759,7 +836,7 @@ mod tests {
         for (field, value) in [
             ("title", serde_json::json!("x")),
             ("force", serde_json::json!(true)),
-            ("number", serde_json::json!(4)),
+            ("run_id", serde_json::json!(4)),
             ("body_file", serde_json::json!("x")),
         ] {
             let mut input = serde_json::json!({"op": "fetch"});
@@ -1089,6 +1166,7 @@ mod tests {
             serde_json::json!({"op": "run_rerun_failed", "run_id": 1}),
             serde_json::json!({"op": "branch_delete", "branch": "x"}),
             serde_json::json!({"op": "pr_enqueue", "number": 1, "expected_head_sha": sha}),
+            serde_json::json!({"op": "branch_view", "branch": "x"}),
         ] {
             let mut input = input;
             input["comment"] = serde_json::json!("x");
@@ -1118,5 +1196,114 @@ mod tests {
             let err = parse_input(bad).unwrap_err();
             assert!(err.contains("\"expected_head_sha\""), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn parses_branch_view_fetch_by_number_depth_and_a_lease() {
+        assert_eq!(
+            parse_input(r#"{"op":"branch_view"}"#).unwrap(),
+            Input::BranchView(BranchViewInput { branch: None })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"branch_view","branch":"transit/x"}"#).unwrap(),
+            Input::BranchView(BranchViewInput {
+                branch: Some("transit/x".to_string())
+            })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"fetch","number":7,"depth":2,"remote":"up"}"#).unwrap(),
+            Input::Fetch(FetchInput {
+                repo_path: ".".to_string(),
+                branch: None,
+                number: Some(7),
+                remote: "up".to_string(),
+                depth: Some(2),
+            })
+        );
+        let sha = "A".repeat(40);
+        let Input::Push(push) = parse_input(&format!(
+            r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","expected_remote_sha":"{sha}"}}"#
+        ))
+        .unwrap() else {
+            panic!("not a push")
+        };
+        assert_eq!(push.expected_remote_sha, Some("a".repeat(40)));
+        let Input::Push(push) = parse_input(&format!(
+            r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","expected_remote_sha":"{NO_BRANCH_SHA}"}}"#
+        ))
+        .unwrap() else {
+            panic!("not a push")
+        };
+        assert_eq!(push.expected_remote_sha.as_deref(), Some(NO_BRANCH_SHA));
+    }
+
+    #[test]
+    fn a_bad_depth_number_or_lease_is_refused_naming_the_field() {
+        let sha = "a".repeat(40);
+        for (input, field) in [
+            (r#"{"op":"fetch","depth":-1}"#.to_string(), "depth"),
+            (r#"{"op":"fetch","depth":1.5}"#.to_string(), "depth"),
+            (r#"{"op":"fetch","depth":"3"}"#.to_string(), "depth"),
+            (r#"{"op":"fetch","number":-1}"#.to_string(), "number"),
+            (r#"{"op":"fetch","number":"7"}"#.to_string(), "number"),
+            (
+                format!(
+                    r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","expected_remote_sha":"abc"}}"#
+                ),
+                "expected_remote_sha",
+            ),
+            (
+                format!(
+                    r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","expected_remote_sha":"{}"}}"#,
+                    "g".repeat(40)
+                ),
+                "expected_remote_sha",
+            ),
+            (
+                format!(r#"{{"op":"fetch","expected_remote_sha":"{sha}"}}"#),
+                "expected_remote_sha",
+            ),
+            (
+                format!(r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","depth":2}}"#),
+                "depth",
+            ),
+            (r#"{"op":"branch_view","number":3}"#.to_string(), "number"),
+            (
+                r#"{"op":"branch_view","branch":"a..b"}"#.to_string(),
+                "branch",
+            ),
+            (
+                r#"{"op":"branch_view","branch":"x.lock"}"#.to_string(),
+                "branch",
+            ),
+        ] {
+            let err = parse_input(&input).unwrap_err();
+            assert!(err.contains(field), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_names_a_branch_or_a_pull_request_not_both() {
+        let err = parse_input(r#"{"op":"fetch","branch":"main","number":7}"#).unwrap_err();
+        assert!(err.contains("\"branch\" or \"number\", not both"), "{err}");
+    }
+
+    #[test]
+    fn zero_depth_and_an_empty_lease_are_absent() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            parse_input(r#"{"op":"fetch","depth":0,"number":0}"#).unwrap(),
+            parse_input(r#"{"op":"fetch"}"#).unwrap()
+        );
+        assert_eq!(
+            parse_input(&format!(
+                r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b","expected_remote_sha":""}}"#
+            ))
+            .unwrap(),
+            parse_input(&format!(
+                r#"{{"op":"push","head_sha":"{sha}","remote_branch":"b"}}"#
+            ))
+            .unwrap()
+        );
     }
 }

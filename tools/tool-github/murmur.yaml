@@ -1,11 +1,12 @@
 name: tool-github
-version: 0.17.0
+version: 0.18.0
 runtime: tool
 implementation: wasm
 description: |
   GitHub, through its API, for the repos this entry's config pins; the tool never holds the token.
-  push: land a local commit on a remote branch with the same SHA. fetch: download a branch into
-  refs/remotes/<remote>/<branch>, never touching a local branch, the index or the work tree.
+  push: land a local commit on a remote branch with the same SHA; expected_remote_sha is a lease.
+  fetch: download a branch or a pull request's head (number) into refs/remotes/, never touching
+  a local branch, the index or the work tree; depth: shallow. branch_view: a branch's SHA.
   branch_delete.
   pr_create, pr_edit: body_file sends a work-folder file as the body byte for byte, so a long body
   never passes through you. pr_view: head SHA, mergeability, checks, reviews, comments. pr_list.
@@ -32,7 +33,7 @@ input_schema:
   properties:
     op:
       type: string
-      enum: [push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, pr_enqueue]
+      enum: [push, fetch, branch_view, pr_create, pr_view, pr_list, pr_merge, pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, pr_enqueue]
       description: "The operation to run."
     repo:
       type: string
@@ -49,9 +50,15 @@ input_schema:
     force:
       type: boolean
       description: "push: allow a non-fast-forward update."
+    expected_remote_sha:
+      type: string
+      description: "push: the commit remote_branch must still hold, or forty zeros for none; never grants force."
+    depth:
+      type: integer
+      description: "fetch: keep at most this many generations from the tip, as git clone --depth."
     branch:
       type: string
-      description: "fetch: the branch to download, default the repo's default; branch_delete: the branch."
+      description: "fetch, branch_view: the branch, default the repo's default; branch_delete: the branch."
     remote:
       type: string
       description: "fetch: the remote name to record the branch under; default origin."
@@ -75,7 +82,7 @@ input_schema:
       description: "pr_create: true opens the pull request as a draft."
     number:
       type: integer
-      description: "The pull request number, for pr_view, pr_edit, pr_merge, pr_close and pr_enqueue."
+      description: "The pull request number, for pr_view, pr_edit, pr_merge, pr_close, pr_enqueue and fetch."
     state:
       type: string
       description: "pr_list: open, closed or all; a merged pull request is closed, with merged true."
