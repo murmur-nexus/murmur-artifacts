@@ -1,0 +1,11 @@
+name: capsule-tool-calls
+version: 0.1.0
+runtime: capsule
+description: |
+  A script capsule that runs a JSON list of tool calls in order, with no model and no tokens.
+  The task is {"calls": [{"tool", "input"?, "id"?}, ...]}. An input value {"$ref": "<id>#<json-pointer>"} takes a value from an earlier call's data.
+  Rewrites out/result.txt in the work folder before the first call and after each one, with every call's status, summary and data.
+  The first call that does not pass (failed, error, refused by the runtime, or a reference that finds nothing) stops the run; later calls are not_run and the capsule traps, so mur run exits non-zero.
+  It declares no tools, config or credentials: the folder's own murmur.yaml grants the tools it may call.
+requires_files:
+  - capsule_tool_calls.wasm

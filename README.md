@@ -210,6 +210,18 @@ component (`wasm32-wasip2`, exporting `murmur:tool/run`), shipped as one zip for
 | `tool-computer` | `tools/tool-computer/` | The capsule's own 1440x900 virtual display (Xvfb): screenshot, click, drag, scroll, type, keys, wait and zoom, one action per call, each returning the cursor and a PNG screenshot. Starts Xvfb, a window manager and the configured programs as `murmur:process@0.2.0` session processes, so it needs a `mur` reporting WIT level 7 or higher (the murmur release after v0.11.0, not tagged yet) and a Linux host with Xvfb. Declares `provider_tool: {kind: computer}`, so it runs only in a `sealed` capsule; see its [README](./tools/tool-computer/README.md) |
 | `tool-repl-js` | `tools/tool-repl-js/` | Code mode: one tool that runs JavaScript in a QuickJS context lasting for the session. A program lists the capsule's tools (`tools()`), calls one (`call`) or several at once (`callAll`) through `murmur:bus`, runs an allowlisted program (`run`, through `murmur:process@0.2.0`) and prints; only what it prints and the value of its last expression reach the model. Named in `code_mode.repl`; needs a `mur` at WIT level 8 or higher (the murmur release after v0.11.0, not tagged yet) and `inference.transport: http`; see its [README](./tools/tool-repl-js/README.md) |
 
+## Script capsules
+
+Script capsule components (`runtime: capsule`), each a WASM component exporting
+`murmur:capsule/run` (`world capsule`). A script capsule runs no model: `mur run` in a folder whose
+`murmur.yaml` has no `inference:` block runs the folder's `capsule.wasm`, which calls the tools that
+`murmur.yaml` declares through `murmur:tool-registry/invoke`. The component's own `murmur.yaml`
+declares no `artifacts:` and no `capabilities:`, so it grants nothing.
+
+| Artifact | Location | Description |
+|---|---|---|
+| `capsule-tool-calls` | `capsules/capsule-tool-calls/` | Runs a JSON list of tool calls, `{"calls": [{"tool", "input", "id"}, …]}` given with `mur run --task`, in order, with no model and no tokens. An input value `{"$ref": "<id>#<json-pointer>"}` takes a value from an earlier call's `data`. Rewrites `out/result.txt` in the work folder before the first call and after each one, with every call's status, summary and data. The first call that does not pass stops the run: later calls are `not_run` and the capsule traps, so `mur run` prints `status: trapped` and exits non-zero. A folder places it as `capsule.wasm` from the installed zip; see its [README](./capsules/capsule-tool-calls/README.md) |
+
 ## Skills
 
 Documentation artifacts, each a standard [Agent Skills](https://agentskills.io/specification)

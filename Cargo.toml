@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "capsules/capsule-tool-calls",
   "drivers/driver-anthropic",
   "drivers/driver-baseten",
   "drivers/driver-claude-code",

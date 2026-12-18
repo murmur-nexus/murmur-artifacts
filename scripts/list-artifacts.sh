@@ -4,8 +4,9 @@
 # This is the one enumeration of "what ships". An artifact is a directory
 # `<category>/<name>/`:
 #
-#   drivers, hooks, tools   a directory holding a murmur.yaml; that manifest is the
-#                           only place its name and version are written.
+#   drivers, hooks, tools,  a directory holding a murmur.yaml; that manifest is the
+#   capsules                only place its name and version are written. A capsules/
+#                           artifact is a script capsule component, `runtime: capsule`.
 #   skills                  every directory `skills/<name>/`, a standard Agent Skills
 #                           folder holding SKILL.md; its front block's `name` and
 #                           `metadata.version` are the only place its name and
@@ -54,7 +55,7 @@ cd "$REPO_ROOT"
 rows=""
 fail=0
 shopt -s nullglob
-manifests=(drivers/*/murmur.yaml hooks/*/murmur.yaml tools/*/murmur.yaml)
+manifests=(capsules/*/murmur.yaml drivers/*/murmur.yaml hooks/*/murmur.yaml tools/*/murmur.yaml)
 skill_dirs=(skills/*/)
 shopt -u nullglob
 skill_dirs=("${skill_dirs[@]%/}")

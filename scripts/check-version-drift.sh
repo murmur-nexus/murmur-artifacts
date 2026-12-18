@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that no artifact's published bytes changed while its version stayed put:
-# the `version:` in a driver's, hook's or tool's murmur.yaml, or the
+# the `version:` in a capsule's, driver's, hook's or tool's murmur.yaml, or the
 # `metadata.version` in a skill's SKILL.md front block.
 #
 # A `.mur.zip` is served by name and version alone. `mur install` writes the
@@ -15,7 +15,7 @@
 # promise about bytes", applied to every input: if a change alters what an artifact
 # ships, its version moves in the same commit.
 #
-# Which artifacts exist at a ref is read from that ref: drivers, hooks and tools
+# Which artifacts exist at a ref is read from that ref: capsules, drivers, hooks and tools
 # from `<category>/<name>/murmur.yaml`, skills only from `skills/<name>/SKILL.md`,
 # through the front-block reader in scripts/lib/skill_folder.py. A skill's
 # murmur.yaml is never read, so at a tag from before skills became SKILL.md
@@ -214,7 +214,7 @@ def show(ref, path):
 # same manifests, with the versions their release shipped, so one reader serves
 # every ref.
 # --------------------------------------------------------------------------
-MANIFEST_PATH = re.compile(r"^(drivers|hooks|tools)/[^/]+/murmur\.yaml$")
+MANIFEST_PATH = re.compile(r"^(capsules|drivers|hooks|tools)/[^/]+/murmur\.yaml$")
 SKILL_PATH = re.compile(r"^skills/[^/]+/SKILL\.md$")
 TOP_LEVEL = re.compile(r"""^(name|version|implementation):\s*["']?([^"'#\s]+)""")
 

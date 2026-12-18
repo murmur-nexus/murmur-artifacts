@@ -255,6 +255,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "capsule-tool-calls"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen 0.59.0",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"

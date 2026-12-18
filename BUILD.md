@@ -1,6 +1,6 @@
 # Build and Release Guide
 
-This repository holds the artifacts Murmur publishes in the `murmur` scope — inference drivers, hooks, tools and skills —
+This repository holds the artifacts Murmur publishes in the `murmur` scope — script capsules, inference drivers, hooks, tools and skills —
 and publishes them as GitHub release assets. For the general flow of publishing an artifact
 source, see murmur's [Publish your own artifact source](https://docs.murmur.nexus/how-to/publish-artifact-source/);
 this page covers what is particular to this repository.
@@ -34,9 +34,9 @@ export MUR_BIN=$PWD/../murmur/target/debug/mur
 
 ## Layout
 
-An artifact is a directory `<category>/<name>/`, where the category is `drivers`, `hooks`, `tools`
-or `skills`, named after the artifact. A driver, hook or tool holds a `murmur.yaml`, the only place
-its name and version are written. A skill is `skills/<name>/SKILL.md`, a standard Agent Skills
+An artifact is a directory `<category>/<name>/`, where the category is `capsules`, `drivers`,
+`hooks`, `tools` or `skills`, named after the artifact. A script capsule, driver, hook or tool holds
+a `murmur.yaml`, the only place its name and version are written. A skill is `skills/<name>/SKILL.md`, a standard Agent Skills
 folder whose front block holds its name, description and `metadata.version`, the only place its
 name and version are written; it holds no `murmur.yaml`, and `mur build` generates the zip's from
 the front block. Every artifact installs as `murmur/<name>`. `./scripts/list-artifacts.sh` lists
@@ -44,7 +44,7 @@ them, and refuses a directory that differs from its `name:` or a name with a `mu
 
 | Kind | Declared by | Payload | Built by |
 |---|---|---|---|
-| wasm | `implementation: wasm`, or none (drivers, hooks) | `<name with - as _>.wasm` | `./scripts/build-wasm.sh` |
+| wasm | `implementation: wasm`, or none (capsules, drivers, hooks) | `<name with - as _>.wasm` | `./scripts/build-wasm.sh` |
 | skill | `skills/<name>/SKILL.md` front block | `SKILL.md` and the files it names | nothing to compile |
 
 `./scripts/check-skill-folders.sh` holds every skill folder to the standard: `SKILL.md` spelled
@@ -63,6 +63,14 @@ the network through `wasi:http`, under `capabilities.network.allow`; the credent
 third-party API's key to those requests. C sources compile into the component with the pinned
 wasi-sdk (see Prerequisites): rusqlite's bundled SQLite and tree-sitter with its grammars do so in
 `tool-test-report`, `tool-code-coverage` and `tool-code-graph`, and QuickJS does in `tool-repl-js`.
+
+A script capsule artifact, under `capsules/`, is `runtime: capsule`: a component that exports
+`murmur:capsule/run` and imports only `murmur:tool-registry/invoke`, packed as one wasm. Its
+`murmur.yaml` declares no `artifacts:` and no `capabilities:`, so it grants nothing: it calls only
+the tools the folder it runs from declares. It is never an `artifacts:` entry. A capsule folder
+runs it as its `capsule.wasm`, which `mur run` loads first from a folder whose `murmur.yaml` has no
+`inference:` block; `./scripts/local-install.sh <name> <folder>` builds, validates and packs it and
+places the zip's wasm there, and `./scripts/validate-component.sh` holds it to category `capsule`.
 
 `libs/` holds shared crates compiled into the artifacts that use them; they have no `murmur.yaml`
 and are never published. `libs/` also holds `murmur-fake-computer`, a test component the drivers'
@@ -136,7 +144,8 @@ features. CI runs it on every push and pull request, in `ci.yml`'s `build-isolat
    artifact's bytes on each release.
 3. A wasm tool also needs an arm in `scripts/validate-component.sh`'s category map; `hook-*` and
    `driver-*` names are covered by their wildcards. A process driver gets its own arm ahead of
-   `driver-*`, because it exports a different interface under the same prefix.
+   `driver-*`, because it exports a different interface under the same prefix. A `capsule-*`
+   name is covered by its wildcard.
 
 Nothing else lists it: the release, CI and every script find it through `list-artifacts.sh` and
 `classify-crates.sh`.
