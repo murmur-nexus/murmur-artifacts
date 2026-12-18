@@ -8,6 +8,13 @@ It is a `runtime: capsule` WASM component exporting `murmur:capsule/run@0.1.0` a
 `murmur:tool-registry/invoke@0.2.0`. It never reads an environment variable, never adds a scope
 prefix, `config` or credential to a call, and makes no network request of its own.
 
+## Requirements
+
+| Needs | Why |
+|---|---|
+| `mur` at WIT level 9 or higher (murmur v0.16.0 or newer) | The package is built at WIT level 9; an older `mur` refuses to install it. |
+| Each tool pinned to a version the release index publishes | `mur install` refuses an unpublished version with `E-REG-001`. The example below pins `tool-github` to the version in this repository, which a release may not have published yet; use the newest version `mur search` lists. |
+
 ## Run it
 
 A folder whose `murmur.yaml` has no `inference:` block is a script capsule. `mur run` in it runs the
