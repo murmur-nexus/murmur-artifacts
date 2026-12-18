@@ -108,6 +108,11 @@ pub struct Config {
     pub allow_merge: bool,
     /// `run_rerun_failed` is refused with `operation_not_allowed` unless this is `true`.
     pub allow_rerun: bool,
+    /// `pr_close` is refused with `operation_not_allowed` unless this is `true`.
+    pub allow_close_pr: bool,
+    /// `branch_delete` is refused with `operation_not_allowed` unless this is `true`. It never
+    /// opens the repo's default branch, which `branch_delete` refuses whatever `config:` says.
+    pub allow_delete_branch: bool,
     pub merge_methods: Vec<MergeMethod>,
     pub allow_force_push: bool,
     pub allow_push_default_branch: bool,
@@ -211,6 +216,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
 
     let allow_merge = bool_field(&raw, "allow_merge")?.unwrap_or(false);
     let allow_rerun = bool_field(&raw, "allow_rerun")?.unwrap_or(false);
+    let allow_close_pr = bool_field(&raw, "allow_close_pr")?.unwrap_or(false);
+    let allow_delete_branch = bool_field(&raw, "allow_delete_branch")?.unwrap_or(false);
     let allow_force_push = bool_field(&raw, "allow_force_push")?.unwrap_or(false);
     let allow_push_default_branch = bool_field(&raw, "allow_push_default_branch")?.unwrap_or(false);
     let pr_footer = pr_footer_field(&raw)?;
@@ -239,6 +246,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         "api_url",
         "allow_merge",
         "allow_rerun",
+        "allow_close_pr",
+        "allow_delete_branch",
         "merge_methods",
         "allow_force_push",
         "allow_push_default_branch",
@@ -257,6 +266,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         api_url,
         allow_merge,
         allow_rerun,
+        allow_close_pr,
+        allow_delete_branch,
         merge_methods,
         allow_force_push,
         allow_push_default_branch,
@@ -689,6 +700,33 @@ mod tests {
             assert!(
                 err.starts_with("allow_rerun must be a boolean"),
                 "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_close_pr_and_allow_delete_branch_default_to_false_and_must_be_booleans() {
+        let config = parse_config(&minimal().to_string()).unwrap();
+        assert!(!config.allow_close_pr);
+        assert!(!config.allow_delete_branch);
+        let mut value = minimal();
+        value["allow_close_pr"] = Value::from(true);
+        value["allow_delete_branch"] = Value::from(true);
+        let config = parse_config(&value.to_string()).unwrap();
+        assert!(config.allow_close_pr);
+        assert!(config.allow_delete_branch);
+        assert!(
+            !config.allow_merge,
+            "neither key opens pr_merge or pr_enqueue"
+        );
+        for (key, bad) in [
+            ("allow_close_pr", Value::from("yes")),
+            ("allow_delete_branch", Value::from(1)),
+        ] {
+            let err = refusal(key, bad.clone());
+            assert!(
+                err.starts_with(&format!("{key} must be a boolean")),
+                "{key} {bad}: {err}"
             );
         }
     }

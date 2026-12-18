@@ -170,6 +170,11 @@ pub fn update_ref_path(repo: &str, branch: &str) -> String {
     format!("{}/git/refs/heads/{branch}", repo_base(repo))
 }
 
+/// `DELETE` removes the branch; it is sent with no body, and GitHub answers 204 with none.
+pub fn delete_ref_path(repo: &str, branch: &str) -> String {
+    format!("{}/git/refs/heads/{branch}", repo_base(repo))
+}
+
 pub fn update_ref_body(sha: &str, force: bool) -> Value {
     json!({ "sha": sha, "force": force })
 }
@@ -209,6 +214,63 @@ pub fn graphql_errors(body: &Value) -> Option<String> {
         })
         .collect();
     (!messages.is_empty()).then(|| messages.join("; "))
+}
+
+/// The `type` of each entry in a GraphQL response's `errors` (`FORBIDDEN`, `NOT_FOUND`, …),
+/// skipping an entry that has none.
+pub fn graphql_error_types(body: &Value) -> Vec<String> {
+    body.get("errors")
+        .and_then(Value::as_array)
+        .map(|errors| {
+            errors
+                .iter()
+                .filter_map(|error| error.get("type").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Adds a pull request to its base branch's merge queue, pinned to the head the caller saw:
+/// GitHub refuses the mutation when the head is no longer `$oid`.
+const ENQUEUE_PR_MUTATION: &str = "mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { \
+    enqueuePullRequest(input: {pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid}) { \
+    mergeQueueEntry { position state enqueuedAt headCommit { oid } } } }";
+
+/// The `POST /graphql` body that puts the pull request whose GraphQL id is `node_id` in its
+/// merge queue.
+pub fn enqueue_pr_body(node_id: &str, expected_head_sha: &str) -> Value {
+    json!({
+        "query": ENQUEUE_PR_MUTATION,
+        "variables": { "pullRequestId": node_id, "expectedHeadOid": expected_head_sha },
+    })
+}
+
+/// A merge queue entry, from an [`enqueue_pr_body`] response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeQueueEntry {
+    /// The entry's place in the queue, as GitHub counts it.
+    pub position: Option<u64>,
+    /// `MergeQueueEntryState`: `AWAITING_CHECKS`, `LOCKED`, `MERGEABLE`, `QUEUED` or
+    /// `UNMERGEABLE`.
+    pub state: Option<String>,
+    pub enqueued_at: Option<String>,
+    /// The head commit the queue holds (`headCommit.oid`).
+    pub head_sha: Option<String>,
+}
+
+/// `data.enqueuePullRequest.mergeQueueEntry`; `Err` when GitHub returned no entry.
+pub fn parse_merge_queue_entry(body: &Value) -> Result<MergeQueueEntry, String> {
+    let entry = body
+        .pointer("/data/enqueuePullRequest/mergeQueueEntry")
+        .filter(|entry| entry.is_object())
+        .ok_or("GitHub's enqueuePullRequest response has no mergeQueueEntry")?;
+    Ok(MergeQueueEntry {
+        position: entry.get("position").and_then(Value::as_u64),
+        state: optional_text(entry.get("state")),
+        enqueued_at: optional_text(entry.get("enqueuedAt")),
+        head_sha: optional_text(entry.pointer("/headCommit/oid")),
+    })
 }
 
 /// The commits of a [`commit_history_body`] response, newest first.
@@ -353,6 +415,22 @@ pub fn create_pr_body(
 
 pub fn get_pr_path(repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}", repo_base(repo))
+}
+
+/// The `PATCH .../pulls/{number}` body for `pr_close`.
+pub fn close_pr_body() -> Value {
+    json!({ "state": "closed" })
+}
+
+/// `POST` adds a conversation comment to a pull request, which GitHub keeps on the issue the
+/// pull request is.
+pub fn create_issue_comment_path(repo: &str, number: u64) -> String {
+    format!("{}/issues/{number}/comments", repo_base(repo))
+}
+
+/// The comment's text, sent as given.
+pub fn create_issue_comment_body(comment: &str) -> Value {
+    json!({ "body": comment })
 }
 
 /// The `PATCH .../pulls/{number}` body for `pr_edit`: only the fields being changed.
@@ -501,6 +579,17 @@ pub struct PullRequest {
     /// string. Both `GET .../pulls/{number}` and the list endpoint carry it, so it is the one
     /// test of "merged" every op shares.
     pub merged_at: Option<String>,
+    /// GitHub's own `merged`; `false` when absent, as it is in the list endpoint's items.
+    pub merged: bool,
+    /// The pull request's GraphQL id (`node_id`), which `pr_enqueue` names it by.
+    pub node_id: Option<String>,
+}
+
+impl PullRequest {
+    /// Whether the pull request was merged: GitHub's `merged`, or a `merged_at`.
+    pub fn is_merged(&self) -> bool {
+        self.merged || self.merged_at.is_some()
+    }
 }
 
 pub fn parse_pull_request(body: &Value) -> Result<PullRequest, String> {
@@ -548,6 +637,8 @@ pub fn parse_pull_request(body: &Value) -> Result<PullRequest, String> {
         head_repo: optional_text(head.pointer("/repo/full_name")),
         default_branch: optional_text(base.pointer("/repo/default_branch")),
         merged_at: optional_text(body.get("merged_at")),
+        merged: body.get("merged").and_then(Value::as_bool).unwrap_or(false),
+        node_id: optional_text(body.get("node_id")),
     })
 }
 
@@ -746,6 +837,86 @@ mod tests {
             create_tree_body(&entries)["tree"][1]["mode"],
             json!("040000")
         );
+    }
+
+    #[test]
+    fn close_delete_and_comment_requests_have_their_exact_shapes() {
+        assert_eq!(close_pr_body(), json!({"state": "closed"}));
+        assert_eq!(
+            create_issue_comment_path("acme/widgets", 7),
+            "/repos/acme/widgets/issues/7/comments"
+        );
+        assert_eq!(
+            create_issue_comment_body("line one\n\n  line two  \n"),
+            json!({"body": "line one\n\n  line two  \n"})
+        );
+        assert_eq!(
+            delete_ref_path("acme/widgets", "probe/ae30"),
+            "/repos/acme/widgets/git/refs/heads/probe/ae30"
+        );
+    }
+
+    #[test]
+    fn the_enqueue_mutation_names_its_variables_as_it_sends_them() {
+        let body = enqueue_pr_body("PR_kwDOtest", &"a".repeat(40));
+        let query = body["query"].as_str().unwrap();
+        for needle in [
+            "mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!)",
+            "enqueuePullRequest(input: {pullRequestId: $pullRequestId, expectedHeadOid: \
+             $expectedHeadOid})",
+            "mergeQueueEntry { position state enqueuedAt headCommit { oid } }",
+        ] {
+            assert!(query.contains(needle), "{needle} not in {query}");
+        }
+        assert_eq!(
+            body["variables"],
+            json!({"pullRequestId": "PR_kwDOtest", "expectedHeadOid": "a".repeat(40)})
+        );
+    }
+
+    #[test]
+    fn reads_a_merge_queue_entry_and_refuses_a_null_one() {
+        let body = json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+            "position": 2, "state": "QUEUED", "enqueuedAt": "2026-12-17T10:00:00Z",
+            "headCommit": {"oid": "a".repeat(40)}}}}});
+        assert_eq!(
+            parse_merge_queue_entry(&body).unwrap(),
+            MergeQueueEntry {
+                position: Some(2),
+                state: Some("QUEUED".to_string()),
+                enqueued_at: Some("2026-12-17T10:00:00Z".to_string()),
+                head_sha: Some("a".repeat(40)),
+            }
+        );
+        for empty in [
+            json!({"data": {"enqueuePullRequest": null}}),
+            json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": null}}}),
+            json!({"data": null}),
+        ] {
+            assert!(parse_merge_queue_entry(&empty).is_err(), "{empty}");
+        }
+    }
+
+    #[test]
+    fn graphql_error_types_skip_an_entry_without_one() {
+        let body = json!({"errors": [{"type": "FORBIDDEN", "message": "no"}, {"message": "x"}]});
+        assert_eq!(graphql_error_types(&body), vec!["FORBIDDEN".to_string()]);
+        assert!(graphql_error_types(&json!({"data": {}})).is_empty());
+    }
+
+    #[test]
+    fn reads_merged_and_node_id_and_counts_either_merge_signal() {
+        let mut body = json!({"number": 7, "head": {"sha": "a"}, "base": {"ref": "main"}});
+        let pr = parse_pull_request(&body).unwrap();
+        assert!(!pr.merged && pr.node_id.is_none() && !pr.is_merged());
+        body["merged"] = json!(true);
+        body["node_id"] = json!("PR_kwDOtest");
+        let pr = parse_pull_request(&body).unwrap();
+        assert!(pr.merged && pr.is_merged());
+        assert_eq!(pr.node_id.as_deref(), Some("PR_kwDOtest"));
+        body["merged"] = json!(false);
+        body["merged_at"] = json!("2026-12-17T10:00:00Z");
+        assert!(parse_pull_request(&body).unwrap().is_merged());
     }
 
     #[test]

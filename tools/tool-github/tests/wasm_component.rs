@@ -2114,3 +2114,201 @@ fn a_live_fetch_from_github_writes_what_the_clone_lacks_quickly() {
     );
     assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
 }
+
+// ── closing, deleting and queueing ───────────────────────────────────────────
+
+const ALL_GATES: &str = r#"{"config_version":1,"repo":"acme/widgets","allow_close_pr":true,
+    "allow_delete_branch":true,"allow_merge":true,"allow_push_default_branch":true,
+    "allow_force_push":true}"#;
+
+/// Each request `fake` saw, as `"METHOD path"` and the JSON body (`null` with none), after
+/// checking that none carried an `authorization` header.
+fn calls_without_a_token(fake: &ScriptedGithub) -> Vec<(String, Value)> {
+    fake.requests()
+        .into_iter()
+        .map(|request| {
+            assert_eq!(authorization(&request), None, "{}", request.request_line);
+            let line = request
+                .request_line
+                .rsplit_once(' ')
+                .map(|(line, _version)| line.to_string())
+                .unwrap_or(request.request_line);
+            (line, request.body)
+        })
+        .collect()
+}
+
+fn open_pr(state: &str) -> Value {
+    json!({
+        "number": 7, "node_id": "PR_kwDOtest", "state": state, "merged": false,
+        "html_url": "https://github.com/acme/widgets/pull/7",
+        "head": {"sha": "a".repeat(40), "ref": "feature-x"},
+        "base": {"ref": "main", "repo": {"default_branch": "main"}},
+    })
+}
+
+#[test]
+fn the_wasm_component_deletes_a_branch_with_a_bodiless_delete() {
+    let fake = ScriptedGithub::start_raw(vec![
+        (
+            "HTTP/1.1 200 OK",
+            "content-type: application/json\r\n".to_string(),
+            json!({"default_branch": "main"}).to_string().into_bytes(),
+        ),
+        (
+            "HTTP/1.1 200 OK",
+            "content-type: application/json\r\n".to_string(),
+            json!({"ref": "refs/heads/probe/ae30", "object": {"sha": "b".repeat(40)}})
+                .to_string()
+                .into_bytes(),
+        ),
+        ("HTTP/1.1 204 No Content", String::new(), Vec::new()),
+    ]);
+    let input = json!({"op": "branch_delete", "branch": "probe/ae30"}).to_string();
+    let result = run_component(Some(&fake.endpoint), Some(ALL_GATES), &input);
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{}",
+        result_text(&result)
+    );
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        data,
+        json!({"ok": true, "branch": "probe/ae30", "deleted": true, "head_sha": "b".repeat(40)})
+    );
+    assert_eq!(
+        calls_without_a_token(&fake),
+        vec![
+            ("GET /repos/acme/widgets".to_string(), Value::Null),
+            (
+                "GET /repos/acme/widgets/git/refs/heads/probe/ae30".to_string(),
+                Value::Null
+            ),
+            (
+                "DELETE /repos/acme/widgets/git/refs/heads/probe/ae30".to_string(),
+                Value::Null
+            ),
+        ]
+    );
+    let delete = &fake.requests()[2];
+    assert!(
+        delete
+            .headers
+            .iter()
+            .all(|(name, value)| name != "content-type"
+                && (name != "content-length" || value == "0")),
+        "{:?}",
+        delete.headers
+    );
+}
+
+#[test]
+fn the_wasm_component_comments_on_and_closes_a_pr() {
+    let comment = "Reversing this card.\n\n  - the probe failed  \n";
+    let fake = ScriptedGithub::start(vec![
+        ("HTTP/1.1 200 OK", open_pr("open")),
+        (
+            "HTTP/1.1 201 Created",
+            json!({"html_url": "https://github.com/acme/widgets/pull/7#issuecomment-1"}),
+        ),
+        ("HTTP/1.1 200 OK", open_pr("closed")),
+    ]);
+    let input = json!({"op": "pr_close", "number": 7, "comment": comment}).to_string();
+    let result = run_component(Some(&fake.endpoint), Some(ALL_GATES), &input);
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{}",
+        result_text(&result)
+    );
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    assert_eq!(data["state"], json!("closed"));
+    assert_eq!(
+        data["comment_url"],
+        json!("https://github.com/acme/widgets/pull/7#issuecomment-1")
+    );
+    assert_eq!(
+        calls_without_a_token(&fake),
+        vec![
+            ("GET /repos/acme/widgets/pulls/7".to_string(), Value::Null),
+            (
+                "POST /repos/acme/widgets/issues/7/comments".to_string(),
+                json!({"body": comment})
+            ),
+            (
+                "PATCH /repos/acme/widgets/pulls/7".to_string(),
+                json!({"state": "closed"})
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_wasm_component_queues_a_pr_pinned_to_its_head() {
+    let sha = "a".repeat(40);
+    let fake = ScriptedGithub::start(vec![
+        ("HTTP/1.1 200 OK", open_pr("open")),
+        (
+            "HTTP/1.1 200 OK",
+            json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+                "position": 2, "state": "QUEUED", "enqueuedAt": "2026-12-17T10:00:00Z",
+                "headCommit": {"oid": sha}}}}}),
+        ),
+    ]);
+    let input = json!({"op": "pr_enqueue", "number": 7, "expected_head_sha": sha}).to_string();
+    let result = run_component(Some(&fake.endpoint), Some(ALL_GATES), &input);
+    assert!(
+        matches!(result.status, Status::Passed),
+        "{}",
+        result_text(&result)
+    );
+    let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+    assert_eq!(data["queued"], json!(true));
+    assert_eq!(data["position"], json!(2));
+    let calls = calls_without_a_token(&fake);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        ("GET /repos/acme/widgets/pulls/7".to_string(), Value::Null)
+    );
+    assert_eq!(calls[1].0, "POST /graphql");
+    assert!(calls[1].1["query"]
+        .as_str()
+        .unwrap()
+        .contains("enqueuePullRequest"));
+    assert_eq!(
+        calls[1].1["variables"],
+        json!({"pullRequestId": "PR_kwDOtest", "expectedHeadOid": sha})
+    );
+}
+
+#[test]
+fn the_wasm_component_sends_nothing_for_a_close_delete_or_enqueue_no_gate_allows() {
+    let fake = ScriptedGithub::start(vec![]);
+    for (input, key) in [
+        (
+            json!({"op": "pr_close", "number": 7, "comment": "x"}),
+            "allow_close_pr",
+        ),
+        (
+            json!({"op": "branch_delete", "branch": "probe"}),
+            "allow_delete_branch",
+        ),
+        (
+            json!({"op": "pr_enqueue", "number": 7, "expected_head_sha": "a".repeat(40)}),
+            "allow_merge",
+        ),
+    ] {
+        let result = run_component(Some(&fake.endpoint), Some(CONFIG), &input.to_string());
+        let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            data["error_kind"],
+            json!("operation_not_allowed"),
+            "{input}"
+        );
+        assert!(
+            data["message"].as_str().unwrap().contains(key),
+            "{input}: {data}"
+        );
+    }
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+}

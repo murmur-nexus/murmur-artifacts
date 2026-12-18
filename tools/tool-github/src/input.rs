@@ -1,5 +1,6 @@
 //! What the agent may ask this tool to do: `{"op": "push"|"fetch"|"pr_create"|"pr_view"|
-//! "pr_list"|"pr_merge"|"pr_edit"|"run_list"|"run_jobs"|"job_log"|"run_rerun_failed", ...}`. Every op-specific field is validated here, and the
+//! "pr_list"|"pr_merge"|"pr_edit"|"run_list"|"run_jobs"|"job_log"|"run_rerun_failed"|
+//! "pr_close"|"branch_delete"|"pr_enqueue", ...}`. Every op-specific field is validated here, and the
 //! `repo` field every op takes is read here; which repos may be named and *whether an op is
 //! even allowed* lives in `config:` (see [`crate::config`]) and is checked by [`crate::ops`].
 //!
@@ -113,6 +114,29 @@ pub struct RunRerunInput {
     pub run_id: u64,
 }
 
+/// `pr_close`: close one pull request, after posting `comment` on it when given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCloseInput {
+    pub number: u64,
+    /// Posted verbatim as a conversation comment before the close; `None` posts nothing.
+    pub comment: Option<String>,
+}
+
+/// `branch_delete`: delete one branch of the pinned repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDeleteInput {
+    /// A valid git ref name ([`is_valid_ref_name`]), without `refs/heads/`.
+    pub branch: String,
+}
+
+/// `pr_enqueue`: add one pull request to its base branch's merge queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrEnqueueInput {
+    pub number: u64,
+    /// The head the caller last saw, as a 40-character hex SHA, lowercased.
+    pub expected_head_sha: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Push(PushInput),
@@ -126,6 +150,9 @@ pub enum Input {
     RunJobs(RunJobsInput),
     JobLog(JobLogInput),
     RunRerunFailed(RunRerunInput),
+    PrClose(PrCloseInput),
+    BranchDelete(BranchDeleteInput),
+    PrEnqueue(PrEnqueueInput),
 }
 
 /// One call: the repo it names, if any, and the operation.
@@ -174,9 +201,13 @@ pub fn parse_request(data: &str) -> Result<Request, String> {
         "run_jobs" => parse_run_jobs(map).map(Input::RunJobs),
         "job_log" => parse_job_log(map).map(Input::JobLog),
         "run_rerun_failed" => parse_run_rerun_failed(map).map(Input::RunRerunFailed),
+        "pr_close" => parse_pr_close(map).map(Input::PrClose),
+        "branch_delete" => parse_branch_delete(map).map(Input::BranchDelete),
+        "pr_enqueue" => parse_pr_enqueue(map).map(Input::PrEnqueue),
         other => Err(format!(
             "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, \
-             run_list, run_jobs, job_log, run_rerun_failed, got {other:?}"
+             run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, pr_enqueue, \
+             got {other:?}"
         )),
     }?;
     Ok(Request { repo, input })
@@ -415,6 +446,30 @@ fn parse_run_rerun_failed(mut map: Map<String, Value>) -> Result<RunRerunInput, 
     })
 }
 
+fn parse_pr_close(mut map: Map<String, Value>) -> Result<PrCloseInput, String> {
+    reject_unknown(&map, &["number", "comment"])?;
+    Ok(PrCloseInput {
+        number: require_number(&mut map, "number")?,
+        comment: take_string(&mut map, "comment")?,
+    })
+}
+
+fn parse_branch_delete(mut map: Map<String, Value>) -> Result<BranchDeleteInput, String> {
+    reject_unknown(&map, &["branch"])?;
+    Ok(BranchDeleteInput {
+        branch: take_ref_name(&mut map, "branch")?
+            .ok_or_else(|| "\"branch\" is required".to_string())?,
+    })
+}
+
+fn parse_pr_enqueue(mut map: Map<String, Value>) -> Result<PrEnqueueInput, String> {
+    reject_unknown(&map, &["number", "expected_head_sha"])?;
+    Ok(PrEnqueueInput {
+        number: require_number(&mut map, "number")?,
+        expected_head_sha: require_sha(&mut map, "expected_head_sha")?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,7 +586,8 @@ mod tests {
         assert_eq!(
             err,
             "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, \
-             pr_edit, run_list, run_jobs, job_log, run_rerun_failed, got \"delete_repo\""
+             pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, \
+             pr_enqueue, got \"delete_repo\""
         );
     }
 
@@ -544,12 +600,12 @@ mod tests {
     /// Every `input_schema` property, as a strict-mode model sends it on every call.
     fn strict_form(fields: Value) -> String {
         let mut full = serde_json::json!({
-            "base": "", "body": "", "body_file": "", "branch": "", "draft": false,
+            "base": "", "body": "", "body_file": "", "branch": "", "comment": "", "draft": false,
             "expected_head_sha": "", "force": false, "head": "", "head_sha": "", "message": "", "method": "",
             "job_id": 0, "number": 0, "op": "", "remote": "", "remote_branch": "", "repo_path": "",
             "run_id": 0, "state": "", "tail_lines": 0, "title": ""
         });
-        assert_eq!(full.as_object().unwrap().len(), 21);
+        assert_eq!(full.as_object().unwrap().len(), 22);
         for (key, value) in fields.as_object().unwrap() {
             full[key] = value.clone();
         }
@@ -575,6 +631,10 @@ mod tests {
             serde_json::json!({"op": "job_log", "job_id": 555}),
             serde_json::json!({"op": "job_log", "job_id": 555, "tail_lines": 50}),
             serde_json::json!({"op": "run_rerun_failed", "run_id": 77}),
+            serde_json::json!({"op": "pr_close", "number": 7}),
+            serde_json::json!({"op": "pr_close", "number": 7, "comment": "closing\nfor now"}),
+            serde_json::json!({"op": "branch_delete", "branch": "probe/ae30"}),
+            serde_json::json!({"op": "pr_enqueue", "number": 7, "expected_head_sha": sha}),
         ] {
             assert_eq!(
                 parse_input(&strict_form(sparse.clone())).unwrap(),
@@ -594,7 +654,7 @@ mod tests {
 
     #[test]
     fn number_zero_is_the_missing_number_refusal() {
-        for op in ["pr_view", "pr_merge", "pr_edit"] {
+        for op in ["pr_view", "pr_merge", "pr_edit", "pr_close", "pr_enqueue"] {
             let zero = parse_input(&format!(r#"{{"op":"{op}","number":0}}"#)).unwrap_err();
             let missing = parse_input(&format!(r#"{{"op":"{op}"}}"#)).unwrap_err();
             assert_eq!(zero, missing);
@@ -869,6 +929,102 @@ mod tests {
                 format!("'{foreign}' is not a recognised field for this op"),
                 "{input}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_the_close_delete_and_enqueue_ops() {
+        assert_eq!(
+            parse_input(r#"{"op":"pr_close","number":7}"#).unwrap(),
+            Input::PrClose(PrCloseInput {
+                number: 7,
+                comment: None
+            })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"pr_close","number":7,"comment":"  why\n\nbecause  "}"#).unwrap(),
+            Input::PrClose(PrCloseInput {
+                number: 7,
+                comment: Some("  why\n\nbecause  ".to_string())
+            })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"branch_delete","branch":"probe/ae30"}"#).unwrap(),
+            Input::BranchDelete(BranchDeleteInput {
+                branch: "probe/ae30".to_string()
+            })
+        );
+        assert_eq!(
+            parse_input(&format!(
+                r#"{{"op":"pr_enqueue","number":7,"expected_head_sha":"{}"}}"#,
+                "AB".repeat(20)
+            ))
+            .unwrap(),
+            Input::PrEnqueue(PrEnqueueInput {
+                number: 7,
+                expected_head_sha: "ab".repeat(20)
+            })
+        );
+    }
+
+    #[test]
+    fn branch_delete_needs_a_valid_branch_name() {
+        for bad in [
+            r#"{"op":"branch_delete"}"#,
+            r#"{"op":"branch_delete","branch":""}"#,
+            r#"{"op":"branch_delete","branch":"../x"}"#,
+            r#"{"op":"branch_delete","branch":"a b"}"#,
+            r#"{"op":"branch_delete","branch":"main.lock"}"#,
+        ] {
+            let err = parse_input(bad).unwrap_err();
+            assert!(err.starts_with("\"branch\""), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn comment_belongs_to_pr_close_and_expected_head_sha_not_to_it() {
+        let sha = "a".repeat(40);
+        for input in [
+            serde_json::json!({"op": "push", "head_sha": sha, "remote_branch": "x"}),
+            serde_json::json!({"op": "fetch"}),
+            serde_json::json!({"op": "pr_create", "title": "t", "head": "h", "base": "main"}),
+            serde_json::json!({"op": "pr_edit", "number": 1, "title": "t"}),
+            serde_json::json!({"op": "pr_view", "number": 1}),
+            serde_json::json!({"op": "pr_list"}),
+            serde_json::json!({"op": "pr_merge", "number": 1, "expected_head_sha": sha}),
+            serde_json::json!({"op": "run_list", "head_sha": sha}),
+            serde_json::json!({"op": "run_jobs", "run_id": 1}),
+            serde_json::json!({"op": "job_log", "job_id": 1}),
+            serde_json::json!({"op": "run_rerun_failed", "run_id": 1}),
+            serde_json::json!({"op": "branch_delete", "branch": "x"}),
+            serde_json::json!({"op": "pr_enqueue", "number": 1, "expected_head_sha": sha}),
+        ] {
+            let mut input = input;
+            input["comment"] = serde_json::json!("x");
+            assert_eq!(
+                parse_input(&input.to_string()).unwrap_err(),
+                "'comment' is not a recognised field for this op",
+                "{input}"
+            );
+        }
+        let err = parse_input(&format!(
+            r#"{{"op":"pr_close","number":1,"expected_head_sha":"{sha}"}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "'expected_head_sha' is not a recognised field for this op"
+        );
+    }
+
+    #[test]
+    fn pr_enqueue_needs_a_full_expected_head_sha() {
+        for bad in [
+            r#"{"op":"pr_enqueue","number":7}"#,
+            r#"{"op":"pr_enqueue","number":7,"expected_head_sha":"abc"}"#,
+        ] {
+            let err = parse_input(bad).unwrap_err();
+            assert!(err.contains("\"expected_head_sha\""), "{bad}: {err}");
         }
     }
 }

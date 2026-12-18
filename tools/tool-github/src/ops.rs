@@ -4,7 +4,9 @@
 //!
 //! Every check that can fail runs before the first request an operation would send from a
 //! refused call, so a refused `push`, `pr_create`, `pr_edit` or `pr_merge` sends nothing, and
-//! neither does a call refused for its repo or its credential.
+//! neither does a call refused for its repo or its credential. The gate of each op that
+//! `config:` must open (`pr_merge`, `pr_enqueue`, `run_rerun_failed`, `pr_close`,
+//! `branch_delete`) is checked before its first request.
 //!
 //! A call goes one of two ways ([`Route`]): through the credential gateway, which attaches the
 //! entry's token itself, or — for a repo whose owner `config.owners` maps to an environment
@@ -33,8 +35,9 @@ use crate::git::walk::{self, PlanError};
 use crate::git::write;
 use crate::github;
 use crate::input::{
-    self, BodySource, FetchInput, Input, JobLogInput, PrCreateInput, PrEditInput, PrListInput,
-    PrMergeInput, PrViewInput, PushInput, RunJobsInput, RunListInput, RunRerunInput,
+    self, BodySource, BranchDeleteInput, FetchInput, Input, JobLogInput, PrCloseInput,
+    PrCreateInput, PrEditInput, PrEnqueueInput, PrListInput, PrMergeInput, PrViewInput, PushInput,
+    RunJobsInput, RunListInput, RunRerunInput,
 };
 use crate::log::{self as job_log_text, LOG_DOWNLOAD_WINDOW_BYTES};
 use crate::trailer;
@@ -440,6 +443,9 @@ fn run_inner(
         Input::RunJobs(input) => run_jobs(repo, input, transport),
         Input::JobLog(input) => job_log(repo, input, transport),
         Input::RunRerunFailed(input) => run_rerun_failed(config, repo, input, transport),
+        Input::PrClose(input) => pr_close(config, repo, input, transport),
+        Input::BranchDelete(input) => branch_delete(config, repo, input, transport),
+        Input::PrEnqueue(input) => pr_enqueue(config, repo, input, transport),
     }
 }
 
@@ -3306,6 +3312,326 @@ fn run_rerun_failed(
                 format!("github:{repo}:actions:run:{}", input.run_id),
             ),
         ],
+    })
+}
+
+// ── closing, deleting and queueing ───────────────────────────────────────────
+
+fn pr_metadata(state_effect: &str, repo: &str, number: u64) -> Vec<(String, String)> {
+    vec![
+        ("state_effect".to_string(), state_effect.to_string()),
+        (
+            "resource_id".to_string(),
+            format!("github:{repo}:pr:{number}"),
+        ),
+    ]
+}
+
+/// The pull request `number`, read with one `GET`.
+fn read_pr(repo: &str, number: u64, link: &mut Link<'_>) -> Result<github::PullRequest, Response> {
+    let reply = send(link, "GET", &github::get_pr_path(repo, number), None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    github::parse_pull_request(&reply.body).map_err(response_invalid)
+}
+
+/// `pr_close`: read the pull request, post `comment` on it when given, then close it. A pull
+/// request already closed without merging writes nothing; a merged one is refused.
+fn pr_close(
+    config: &Config,
+    repo: &str,
+    input: PrCloseInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    if !config.allow_close_pr {
+        return Err(failure(
+            kind::OPERATION_NOT_ALLOWED,
+            "this tool's config: does not set allow_close_pr: true".to_string(),
+            Map::new(),
+        ));
+    }
+    let number = input.number;
+    let pr = read_pr(repo, number, transport)?;
+    if pr.is_merged() {
+        return Err(failure(
+            kind::CONFLICT,
+            format!("PR #{number} is merged; a merged pull request cannot be closed"),
+            Map::from_iter([("number".to_string(), json!(number))]),
+        ));
+    }
+    if pr.state == "closed" {
+        let mut data = Map::new();
+        data.insert("ok".to_string(), json!(true));
+        data.insert("number".to_string(), json!(number));
+        data.insert("url".to_string(), json!(pr.url));
+        data.insert("state".to_string(), json!(pr.state));
+        data.insert("head_ref".to_string(), json!(pr.head_ref));
+        data.insert("head_sha".to_string(), json!(pr.head_sha));
+        data.insert("already_closed".to_string(), json!(true));
+        data.insert("comment_url".to_string(), Value::Null);
+        return Ok(Response {
+            status: OpStatus::Passed,
+            summary: format!("PR #{number} on {repo} is already closed; nothing was written"),
+            data: Value::Object(data).to_string(),
+            metadata: pr_metadata("read", repo, number),
+        });
+    }
+
+    let comment_url = match &input.comment {
+        None => None,
+        Some(comment) => {
+            let body = github::create_issue_comment_body(comment);
+            let reply = send(
+                transport,
+                "POST",
+                &github::create_issue_comment_path(repo, number),
+                Some(&body),
+            )?;
+            if !(200..300).contains(&reply.status) {
+                return Err(refusal(&reply));
+            }
+            Some(
+                reply
+                    .body
+                    .get("html_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+    };
+    // A failure from here on leaves the comment posted; say where it is.
+    let posted = |response: Response| match &comment_url {
+        Some(url) => with_data(response, "comment_url", json!(url)),
+        None => response,
+    };
+
+    let reply = send(
+        transport,
+        "PATCH",
+        &github::get_pr_path(repo, number),
+        Some(&github::close_pr_body()),
+    )
+    .map_err(posted)?;
+    if reply.status != 200 {
+        return Err(posted(refusal(&reply)));
+    }
+    let closed =
+        github::parse_pull_request(&reply.body).map_err(|e| posted(response_invalid(e)))?;
+
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("number".to_string(), json!(number));
+    data.insert("url".to_string(), json!(closed.url));
+    data.insert("state".to_string(), json!(closed.state));
+    data.insert("head_ref".to_string(), json!(closed.head_ref));
+    data.insert("head_sha".to_string(), json!(closed.head_sha));
+    data.insert("already_closed".to_string(), json!(false));
+    data.insert("comment_url".to_string(), json!(comment_url));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary: match &comment_url {
+            Some(_) => format!("commented on and closed PR #{number} on {repo}"),
+            None => format!("closed PR #{number} on {repo}"),
+        },
+        data: Value::Object(data).to_string(),
+        metadata: pr_metadata("mutate", repo, number),
+    })
+}
+
+/// What GitHub says, as a 422, when it is asked to delete a ref that is already gone.
+const REF_ALREADY_GONE: &str = "Reference does not exist";
+
+/// `branch_delete`: read the repo's default branch and refuse it, read the branch's tip, then
+/// delete the branch. A branch that is not there is reported, not refused.
+fn branch_delete(
+    config: &Config,
+    repo: &str,
+    input: BranchDeleteInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    if !config.allow_delete_branch {
+        return Err(failure(
+            kind::OPERATION_NOT_ALLOWED,
+            "this tool's config: does not set allow_delete_branch: true".to_string(),
+            Map::new(),
+        ));
+    }
+    let branch = input.branch;
+    let reply = send(transport, "GET", &github::get_repo_path(repo), None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    let default_branch = github::default_branch(&reply.body).map_err(response_invalid)?;
+    if branch.eq_ignore_ascii_case(&default_branch) {
+        return Err(failure(
+            kind::OPERATION_NOT_ALLOWED,
+            format!(
+                "'{branch}' is {repo}'s default branch ('{default_branch}'); this tool never \
+                 deletes the default branch"
+            ),
+            Map::new(),
+        ));
+    }
+
+    let path = github::get_ref_path(repo, &branch);
+    let reply = send(transport, "GET", &path, None)?;
+    // GitHub answers a name that matches no branch exactly with a list of the branches it
+    // prefixes, which is no branch of that name either.
+    let head_sha = match (reply.status, &reply.body) {
+        (404, _) | (200, Value::Array(_)) => None,
+        (200, body) => Some(github::ref_sha(body).map_err(response_invalid)?),
+        _ => return Err(refusal(&reply)),
+    };
+    let deleted = match head_sha {
+        None => false,
+        Some(_) => {
+            let reply = send(
+                transport,
+                "DELETE",
+                &github::delete_ref_path(repo, &branch),
+                None,
+            )?;
+            let message = reply
+                .body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match reply.status {
+                200..=299 => true,
+                422 if message.contains(REF_ALREADY_GONE) => false,
+                _ => return Err(refusal(&reply)),
+            }
+        }
+    };
+
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("branch".to_string(), json!(branch));
+    data.insert("deleted".to_string(), json!(deleted));
+    data.insert("head_sha".to_string(), json!(head_sha));
+    let summary = match (&head_sha, deleted) {
+        (Some(sha), true) => format!("deleted branch '{branch}' on {repo} (was {})", short(sha)),
+        (Some(_), false) => format!(
+            "branch '{branch}' on {repo} was already gone when it was deleted; nothing was \
+             written"
+        ),
+        (None, _) => format!("{repo} has no branch '{branch}'; nothing was written"),
+    };
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: Value::Object(data).to_string(),
+        metadata: vec![
+            (
+                "state_effect".to_string(),
+                if deleted { "mutate" } else { "read" }.to_string(),
+            ),
+            (
+                "resource_id".to_string(),
+                format!("github:{repo}:branch:{branch}"),
+            ),
+        ],
+    })
+}
+
+/// Appended to a merge queue refusal GitHub explains in GraphQL `errors`.
+const NO_MERGE_QUEUE_HINT: &str = "; a base branch with no merge queue refuses this, and \
+     pr_merge merges such a pull request directly";
+
+/// `pr_enqueue`: read the pull request, check it is open with the head the caller saw, then add
+/// it to its base branch's merge queue with one GraphQL mutation.
+fn pr_enqueue(
+    config: &Config,
+    repo: &str,
+    input: PrEnqueueInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    if !config.allow_merge {
+        return Err(failure(
+            kind::OPERATION_NOT_ALLOWED,
+            "this tool's config: does not set allow_merge: true".to_string(),
+            Map::new(),
+        ));
+    }
+    let number = input.number;
+    let expected = &input.expected_head_sha;
+    let pr = read_pr(repo, number, transport)?;
+    if pr.is_merged() || pr.state != "open" {
+        let state = if pr.is_merged() { "merged" } else { "closed" };
+        return Err(failure(
+            kind::CONFLICT,
+            format!("PR #{number} is {state}; only an open pull request can join a merge queue"),
+            Map::from_iter([("number".to_string(), json!(number))]),
+        ));
+    }
+    if !pr.head_sha.eq_ignore_ascii_case(expected) {
+        return Err(failure(
+            kind::HEAD_MOVED,
+            format!(
+                "PR #{number}'s head is {}, not the expected {expected}; the pull request's head \
+                 moved since it was read; read it again with pr_view and retry with its head_sha",
+                pr.head_sha
+            ),
+            Map::from_iter([
+                ("number".to_string(), json!(number)),
+                ("expected_head_sha".to_string(), json!(expected)),
+                ("head_sha".to_string(), json!(pr.head_sha)),
+            ]),
+        ));
+    }
+    let node_id = pr.node_id.as_deref().ok_or_else(|| {
+        response_invalid("GitHub's pull request response has no node_id".to_string())
+    })?;
+
+    let body = github::enqueue_pr_body(node_id, expected);
+    let reply = send(transport, "POST", github::GRAPHQL_PATH, Some(&body))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(refusal(&reply));
+    }
+    if let Some(messages) = github::graphql_errors(&reply.body) {
+        let types = github::graphql_error_types(&reply.body);
+        let extra = Map::from_iter([("number".to_string(), json!(number))]);
+        let message = format!("GitHub refused to queue PR #{number}: {messages}");
+        return Err(if types.iter().any(|t| t == "FORBIDDEN") {
+            failure(kind::UPSTREAM_FORBIDDEN, message, extra)
+        } else if types.iter().any(|t| t == "NOT_FOUND") {
+            failure(kind::NOT_FOUND, message, extra)
+        } else {
+            failure(
+                kind::NOT_MERGEABLE,
+                format!("{message}{NO_MERGE_QUEUE_HINT}"),
+                extra,
+            )
+        });
+    }
+    let entry = github::parse_merge_queue_entry(&reply.body).map_err(response_invalid)?;
+
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("number".to_string(), json!(number));
+    data.insert("url".to_string(), json!(pr.url));
+    data.insert(
+        "head_sha".to_string(),
+        json!(entry.head_sha.as_deref().unwrap_or(expected)),
+    );
+    data.insert("queued".to_string(), json!(true));
+    data.insert("position".to_string(), json!(entry.position));
+    data.insert("queue_state".to_string(), json!(entry.state));
+    data.insert("enqueued_at".to_string(), json!(entry.enqueued_at));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary: format!(
+            "queued PR #{number} on {repo} for merge into {}{}",
+            pr.base_ref,
+            entry
+                .position
+                .map(|position| format!(" at position {position}"))
+                .unwrap_or_default()
+        ),
+        data: Value::Object(data).to_string(),
+        metadata: pr_metadata("mutate", repo, number),
     })
 }
 
