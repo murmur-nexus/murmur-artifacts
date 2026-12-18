@@ -1,5 +1,5 @@
 //! What the agent may ask this tool to do: `{"op": "push"|"fetch"|"pr_create"|"pr_view"|
-//! "pr_list"|"pr_merge"|"pr_edit", ...}`. Every op-specific field is validated here, and the
+//! "pr_list"|"pr_merge"|"pr_edit"|"run_list"|"run_jobs"|"job_log"|"run_rerun_failed", ...}`. Every op-specific field is validated here, and the
 //! `repo` field every op takes is read here; which repos may be named and *whether an op is
 //! even allowed* lives in `config:` (see [`crate::config`]) and is checked by [`crate::ops`].
 //!
@@ -11,6 +11,8 @@
 use std::path::{Component, Path};
 
 use serde_json::{Map, Value};
+
+use crate::log::{DEFAULT_LOG_TAIL_LINES, MAX_LOG_TAIL_LINES};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushInput {
@@ -83,6 +85,34 @@ pub struct PrEditInput {
     pub body: Option<BodySource>,
 }
 
+/// `run_list`: the workflow runs for one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunListInput {
+    /// The commit, as a 40-character hex SHA, lowercased.
+    pub head_sha: String,
+}
+
+/// `run_jobs`: the jobs of one run's latest attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunJobsInput {
+    pub run_id: u64,
+}
+
+/// `job_log`: one job's log, cut to its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobLogInput {
+    pub job_id: u64,
+    /// Lines to keep from the end, 1 to [`MAX_LOG_TAIL_LINES`]; absent means
+    /// [`DEFAULT_LOG_TAIL_LINES`].
+    pub tail_lines: usize,
+}
+
+/// `run_rerun_failed`: rerun one run's failed jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRerunInput {
+    pub run_id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     Push(PushInput),
@@ -92,6 +122,10 @@ pub enum Input {
     PrList(PrListInput),
     PrMerge(PrMergeInput),
     PrEdit(PrEditInput),
+    RunList(RunListInput),
+    RunJobs(RunJobsInput),
+    JobLog(JobLogInput),
+    RunRerunFailed(RunRerunInput),
 }
 
 /// One call: the repo it names, if any, and the operation.
@@ -136,9 +170,13 @@ pub fn parse_request(data: &str) -> Result<Request, String> {
         "pr_list" => parse_pr_list(map).map(Input::PrList),
         "pr_merge" => parse_pr_merge(map).map(Input::PrMerge),
         "pr_edit" => parse_pr_edit(map).map(Input::PrEdit),
+        "run_list" => parse_run_list(map).map(Input::RunList),
+        "run_jobs" => parse_run_jobs(map).map(Input::RunJobs),
+        "job_log" => parse_job_log(map).map(Input::JobLog),
+        "run_rerun_failed" => parse_run_rerun_failed(map).map(Input::RunRerunFailed),
         other => Err(format!(
             "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, \
-             got {other:?}"
+             run_list, run_jobs, job_log, run_rerun_failed, got {other:?}"
         )),
     }?;
     Ok(Request { repo, input })
@@ -338,6 +376,45 @@ fn parse_pr_edit(mut map: Map<String, Value>) -> Result<PrEditInput, String> {
     })
 }
 
+fn parse_run_list(mut map: Map<String, Value>) -> Result<RunListInput, String> {
+    reject_unknown(&map, &["head_sha"])?;
+    Ok(RunListInput {
+        head_sha: require_sha(&mut map, "head_sha")?,
+    })
+}
+
+fn parse_run_jobs(mut map: Map<String, Value>) -> Result<RunJobsInput, String> {
+    reject_unknown(&map, &["run_id"])?;
+    Ok(RunJobsInput {
+        run_id: require_number(&mut map, "run_id")?,
+    })
+}
+
+fn parse_job_log(mut map: Map<String, Value>) -> Result<JobLogInput, String> {
+    reject_unknown(&map, &["job_id", "tail_lines"])?;
+    let job_id = require_number(&mut map, "job_id")?;
+    // `0` was dropped as absent with every other empty value, so it reads as the default.
+    let tail_lines = match map.remove("tail_lines") {
+        None => DEFAULT_LOG_TAIL_LINES,
+        Some(value) => match value.as_u64() {
+            Some(n) if (1..=MAX_LOG_TAIL_LINES as u64).contains(&n) => n as usize,
+            _ => {
+                return Err(format!(
+                    "\"tail_lines\" must be an integer from 1 to {MAX_LOG_TAIL_LINES}, got {value}"
+                ))
+            }
+        },
+    };
+    Ok(JobLogInput { job_id, tail_lines })
+}
+
+fn parse_run_rerun_failed(mut map: Map<String, Value>) -> Result<RunRerunInput, String> {
+    reject_unknown(&map, &["run_id"])?;
+    Ok(RunRerunInput {
+        run_id: require_number(&mut map, "run_id")?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +531,7 @@ mod tests {
         assert_eq!(
             err,
             "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, \
-             pr_edit, got \"delete_repo\""
+             pr_edit, run_list, run_jobs, job_log, run_rerun_failed, got \"delete_repo\""
         );
     }
 
@@ -469,10 +546,10 @@ mod tests {
         let mut full = serde_json::json!({
             "base": "", "body": "", "body_file": "", "branch": "", "draft": false,
             "expected_head_sha": "", "force": false, "head": "", "head_sha": "", "message": "", "method": "",
-            "number": 0, "op": "", "remote": "", "remote_branch": "", "repo_path": "",
-            "state": "", "title": ""
+            "job_id": 0, "number": 0, "op": "", "remote": "", "remote_branch": "", "repo_path": "",
+            "run_id": 0, "state": "", "tail_lines": 0, "title": ""
         });
-        assert_eq!(full.as_object().unwrap().len(), 18);
+        assert_eq!(full.as_object().unwrap().len(), 21);
         for (key, value) in fields.as_object().unwrap() {
             full[key] = value.clone();
         }
@@ -493,6 +570,11 @@ mod tests {
                                "body_file": "pr-body.md"}),
             serde_json::json!({"op": "pr_edit", "number": 3, "body_file": "pr-body.md"}),
             serde_json::json!({"op": "pr_edit", "number": 3, "title": "t", "body": "b"}),
+            serde_json::json!({"op": "run_list", "head_sha": sha}),
+            serde_json::json!({"op": "run_jobs", "run_id": 77}),
+            serde_json::json!({"op": "job_log", "job_id": 555}),
+            serde_json::json!({"op": "job_log", "job_id": 555, "tail_lines": 50}),
+            serde_json::json!({"op": "run_rerun_failed", "run_id": 77}),
         ] {
             assert_eq!(
                 parse_input(&strict_form(sparse.clone())).unwrap(),
@@ -650,6 +732,141 @@ mod tests {
             assert_eq!(
                 parse_input(&input.to_string()).unwrap_err(),
                 "'body_file' is not a recognised field for this op",
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_the_actions_ops() {
+        let sha = "AB".repeat(20);
+        assert_eq!(
+            parse_input(&format!(r#"{{"op":"run_list","head_sha":"{sha}"}}"#)).unwrap(),
+            Input::RunList(RunListInput {
+                head_sha: "ab".repeat(20)
+            })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"run_jobs","run_id":77}"#).unwrap(),
+            Input::RunJobs(RunJobsInput { run_id: 77 })
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"job_log","job_id":555}"#).unwrap(),
+            Input::JobLog(JobLogInput {
+                job_id: 555,
+                tail_lines: DEFAULT_LOG_TAIL_LINES
+            })
+        );
+        assert_eq!(DEFAULT_LOG_TAIL_LINES, 500);
+        for tail_lines in [1, 50, 5000] {
+            assert_eq!(
+                parse_input(&format!(
+                    r#"{{"op":"job_log","job_id":555,"tail_lines":{tail_lines}}}"#
+                ))
+                .unwrap(),
+                Input::JobLog(JobLogInput {
+                    job_id: 555,
+                    tail_lines
+                })
+            );
+        }
+        assert_eq!(
+            parse_input(r#"{"op":"run_rerun_failed","run_id":77}"#).unwrap(),
+            Input::RunRerunFailed(RunRerunInput { run_id: 77 })
+        );
+    }
+
+    #[test]
+    fn run_list_needs_a_full_hex_head_sha() {
+        for bad in [
+            r#"{"op":"run_list"}"#.to_string(),
+            r#"{"op":"run_list","head_sha":"abc123"}"#.to_string(),
+            format!(r#"{{"op":"run_list","head_sha":"{}"}}"#, "g".repeat(40)),
+            r#"{"op":"run_list","head_sha":7}"#.to_string(),
+        ] {
+            let err = parse_input(&bad).unwrap_err();
+            assert!(err.contains("\"head_sha\""), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn run_and_job_ids_must_be_positive_integers() {
+        for (op, key) in [
+            ("run_jobs", "run_id"),
+            ("run_rerun_failed", "run_id"),
+            ("job_log", "job_id"),
+        ] {
+            let missing = parse_input(&format!(r#"{{"op":"{op}"}}"#)).unwrap_err();
+            assert_eq!(missing, format!("\"{key}\" is required"));
+            let zero = parse_input(&format!(r#"{{"op":"{op}","{key}":0}}"#)).unwrap_err();
+            assert_eq!(zero, missing);
+            for bad in ["-1", "\"77\"", "1.5"] {
+                let err = parse_input(&format!(r#"{{"op":"{op}","{key}":{bad}}}"#)).unwrap_err();
+                assert_eq!(
+                    err,
+                    format!("\"{key}\" must be a positive integer, got {bad}"),
+                    "{op} {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tail_lines_outside_its_range_is_refused_naming_the_range() {
+        for bad in ["5001", "-1", "2.5", "\"50\"", "true"] {
+            let err = parse_input(&format!(
+                r#"{{"op":"job_log","job_id":1,"tail_lines":{bad}}}"#
+            ))
+            .unwrap_err();
+            assert_eq!(
+                err,
+                format!("\"tail_lines\" must be an integer from 1 to 5000, got {bad}")
+            );
+        }
+        // 0 is an empty value, so it reads as absent.
+        assert_eq!(
+            parse_input(r#"{"op":"job_log","job_id":1,"tail_lines":0}"#).unwrap(),
+            parse_input(r#"{"op":"job_log","job_id":1}"#).unwrap()
+        );
+    }
+
+    #[test]
+    fn each_actions_op_refuses_the_fields_of_the_others() {
+        let sha = "a".repeat(40);
+        for (input, foreign) in [
+            (
+                serde_json::json!({"op": "run_list", "head_sha": sha}),
+                "run_id",
+            ),
+            (serde_json::json!({"op": "run_jobs", "run_id": 1}), "job_id"),
+            (
+                serde_json::json!({"op": "run_jobs", "run_id": 1}),
+                "head_sha",
+            ),
+            (serde_json::json!({"op": "job_log", "job_id": 1}), "run_id"),
+            (
+                serde_json::json!({"op": "run_rerun_failed", "run_id": 1}),
+                "tail_lines",
+            ),
+            (
+                serde_json::json!({"op": "run_rerun_failed", "run_id": 1}),
+                "number",
+            ),
+            (serde_json::json!({"op": "pr_view", "number": 1}), "run_id"),
+            (
+                serde_json::json!({"op": "push", "head_sha": sha, "remote_branch": "x"}),
+                "tail_lines",
+            ),
+        ] {
+            let mut input = input;
+            input[foreign] = serde_json::json!(if foreign == "head_sha" {
+                serde_json::json!(sha)
+            } else {
+                serde_json::json!(5)
+            });
+            assert_eq!(
+                parse_input(&input.to_string()).unwrap_err(),
+                format!("'{foreign}' is not a recognised field for this op"),
                 "{input}"
             );
         }

@@ -23,6 +23,7 @@ pub mod footer;
 pub mod git;
 pub mod github;
 pub mod input;
+pub mod log;
 pub mod ops;
 pub mod trailer;
 
@@ -69,7 +70,8 @@ mod wasm_tool {
     use exports::murmur::tool::run::{Guest, Status, ToolInput, ToolResult};
     use murmur_wasi_http::{write_body, BodyWrite};
 
-    use crate::ops::{self, HttpReply, OpStatus, Route, Transport};
+    use crate::log::TailBuffer;
+    use crate::ops::{self, Download, DownloadError, HttpReply, OpStatus, Route, Transport};
 
     /// Largest response body read into memory.
     const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -151,20 +153,66 @@ mod wasm_tool {
                 Route::Direct { base_url, .. } => base_url,
             };
             let url = format!("{}{}", base.trim_end_matches('/'), path);
-            let response = dispatch_request(method, &url, headers, &body_bytes)?;
+            let response =
+                dispatch_request(method, &url, headers, &body_bytes).map_err(|e| e.message)?;
             let status = response.status();
-            let location = response
-                .headers()
-                .get("location")
-                .into_iter()
-                .next()
-                .map(|value| String::from_utf8_lossy(&value).into_owned());
+            let location = location_header(&response);
             let body = consume_body(response)?;
             Ok(HttpReply {
                 status,
                 location,
                 body,
             })
+        }
+
+        /// A GET of the absolute `url` with exactly `headers`, which `ops` builds without a
+        /// token, holding only the body's last `keep_last` bytes. murmur checks it against the
+        /// entry's `capabilities.network.allow`, since it is not addressed to the gateway.
+        fn download(
+            &mut self,
+            url: &str,
+            headers: &[(String, String)],
+            keep_last: usize,
+        ) -> Result<Download, DownloadError> {
+            let response = dispatch_request("GET", url, headers, &[]).map_err(|e| {
+                if e.denied {
+                    DownloadError::Denied
+                } else {
+                    DownloadError::Failed(e.message)
+                }
+            })?;
+            let status = response.status();
+            let location = location_header(&response);
+            let mut tail = TailBuffer::new(keep_last);
+            read_body(response, |chunk| {
+                tail.push(chunk);
+                Ok(())
+            })
+            .map_err(DownloadError::Failed)?;
+            let (tail, bytes_total, newlines_total) = tail.finish();
+            Ok(Download {
+                status,
+                location,
+                tail,
+                bytes_total,
+                newlines_total,
+            })
+        }
+    }
+
+    /// Why a request got no response: `denied` when murmur refused it
+    /// (`ErrorCode::HttpRequestDenied`), whether `handle` or the response future says so.
+    struct HttpFailure {
+        denied: bool,
+        message: String,
+    }
+
+    impl From<String> for HttpFailure {
+        fn from(message: String) -> Self {
+            Self {
+                denied: false,
+                message,
+            }
         }
     }
 
@@ -173,7 +221,7 @@ mod wasm_tool {
         url: &str,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<wasip2::http::types::IncomingResponse, String> {
+    ) -> Result<wasip2::http::types::IncomingResponse, HttpFailure> {
         let (scheme, authority, path_with_query) = split_url(url)?;
 
         let fields = wasip2::http::types::Fields::new();
@@ -200,15 +248,18 @@ mod wasm_tool {
         let outgoing_body = request
             .body()
             .map_err(|()| "failed to acquire request body".to_string())?;
-        let future = wasip2::http::outgoing_handler::handle(request, None)
-            .map_err(|err| format!("failed to dispatch HTTP request: {err:?}"))?;
+        let future =
+            wasip2::http::outgoing_handler::handle(request, None).map_err(|err| HttpFailure {
+                denied: matches!(err, wasip2::http::types::ErrorCode::HttpRequestDenied),
+                message: format!("failed to dispatch HTTP request: {err:?}"),
+            })?;
         match write_body(&outgoing_body, body) {
             Ok(()) => wasip2::http::types::OutgoingBody::finish(outgoing_body, None)
                 .map_err(|err| format!("failed to finalize request body: {err:?}"))?,
             // The host dropped the request without reading the rest of its body; the response
             // future reports why.
             Err(BodyWrite::Closed) => drop(outgoing_body),
-            Err(BodyWrite::Failed(message)) => return Err(message),
+            Err(BodyWrite::Failed(message)) => return Err(message.into()),
         }
 
         await_response(future)
@@ -225,28 +276,50 @@ mod wasm_tool {
         }
     }
 
-    fn consume_body(response: wasip2::http::types::IncomingResponse) -> Result<Vec<u8>, String> {
+    fn location_header(response: &wasip2::http::types::IncomingResponse) -> Option<String> {
+        response
+            .headers()
+            .get("location")
+            .into_iter()
+            .next()
+            .map(|value| String::from_utf8_lossy(&value).into_owned())
+    }
+
+    /// Hand each chunk of the response body to `on_chunk` until the body ends or it fails.
+    fn read_body(
+        response: wasip2::http::types::IncomingResponse,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let incoming_body = response
             .consume()
             .map_err(|()| "failed to consume response body".to_string())?;
         let stream = incoming_body
             .stream()
             .map_err(|()| "failed to stream response body".to_string())?;
-        let mut bytes = Vec::new();
         loop {
             let chunk = read_chunk(&stream)?;
             if chunk.is_empty() {
                 break;
             }
-            bytes.extend_from_slice(&chunk);
+            on_chunk(&chunk)?;
+        }
+        drop(stream);
+        let _ = wasip2::http::types::IncomingBody::finish(incoming_body);
+        Ok(())
+    }
+
+    /// The whole response body, up to [`MAX_RESPONSE_BYTES`].
+    fn consume_body(response: wasip2::http::types::IncomingResponse) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        read_body(response, |chunk| {
+            bytes.extend_from_slice(chunk);
             if bytes.len() > MAX_RESPONSE_BYTES {
                 return Err(format!(
                     "response body exceeded {MAX_RESPONSE_BYTES} bytes; not reading further"
                 ));
             }
-        }
-        drop(stream);
-        let _ = wasip2::http::types::IncomingBody::finish(incoming_body);
+            Ok(())
+        })?;
         Ok(bytes)
     }
 
@@ -260,14 +333,17 @@ mod wasm_tool {
 
     fn await_response(
         future: wasip2::http::types::FutureIncomingResponse,
-    ) -> Result<wasip2::http::types::IncomingResponse, String> {
+    ) -> Result<wasip2::http::types::IncomingResponse, HttpFailure> {
         loop {
             match future.get() {
                 Some(Ok(Ok(response))) => return Ok(response),
                 Some(Ok(Err(err))) => {
-                    return Err(format!("transport error while awaiting response: {err:?}"));
+                    return Err(HttpFailure {
+                        denied: matches!(err, wasip2::http::types::ErrorCode::HttpRequestDenied),
+                        message: format!("transport error while awaiting response: {err:?}"),
+                    });
                 }
-                Some(Err(())) => return Err("response future already consumed".to_string()),
+                Some(Err(())) => return Err("response future already consumed".to_string().into()),
                 None => future.subscribe().block(),
             }
         }
@@ -305,6 +381,7 @@ mod tests {
             ("config.rs", include_str!("config.rs")),
             ("footer.rs", include_str!("footer.rs")),
             ("input.rs", include_str!("input.rs")),
+            ("log.rs", include_str!("log.rs")),
             ("ops.rs", include_str!("ops.rs")),
             ("trailer.rs", include_str!("trailer.rs")),
             ("git/mod.rs", include_str!("git/mod.rs")),
@@ -490,5 +567,60 @@ mod tests {
         );
         assert!(write < finish, "the body is finished after it is written");
         assert!(finish < awaited, "the response is awaited after the body");
+    }
+
+    /// The adapter's `download`, lowercased.
+    fn adapter_download() -> String {
+        let lib = include_str!("lib.rs");
+        let start = lib
+            .find("        fn download(")
+            .expect("the adapter implements download");
+        let rest = &lib[start..];
+        let end = rest.find("\n    }\n").expect("the impl block ends");
+        rest[..end].to_lowercase()
+    }
+
+    #[test]
+    fn the_log_download_carries_no_token_and_sends_before_it_reads() {
+        let download = adapter_download();
+        for needle in [
+            concat!("author", "ization"),
+            concat!("bear", "er"),
+            "secret",
+            "standard_headers",
+            "route::direct",
+        ] {
+            assert!(
+                !download.contains(needle),
+                "the adapter's download must not contain {needle}:\n{download}"
+            );
+        }
+        // It dials through dispatch_request, so it keeps send-before-write, and never calls
+        // handle itself.
+        assert!(download.contains("dispatch_request(\"get\", url, headers, &[])"));
+        assert!(!download.contains("outgoing_handler::handle("));
+        // The one header ops gives it is the user agent.
+        let ops = include_str!("ops.rs");
+        let start = ops.find("pub fn download_headers()").unwrap();
+        let body = &ops[start..start + ops[start..].find("\n}\n").unwrap()];
+        assert_eq!(body.matches("\"user-agent\"").count(), 1, "{body}");
+        assert_eq!(body.matches(".to_string()").count(), 2, "{body}");
+        let call = concat!("crate::author", "ization_header(");
+        let calls: usize = non_test_sources()
+            .iter()
+            .map(|(_, source)| source.matches(call).count())
+            .sum();
+        assert_eq!(calls, 1, "authorization_header has exactly one caller");
+    }
+
+    #[test]
+    fn the_source_names_no_log_host() {
+        let needle = concat!("blob.core", ".windows");
+        for (name, source) in non_test_sources() {
+            assert!(
+                !source.contains(needle),
+                "src/{name}: which log hosts the tool reaches is the operator's grant alone"
+            );
+        }
     }
 }

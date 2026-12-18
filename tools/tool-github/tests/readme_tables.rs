@@ -307,3 +307,81 @@ fn the_manifest_names_every_needs_value() {
 fn the_readme_no_longer_says_commit_statuses_are_never_read() {
     assert!(!README.contains("never reads commit statuses"));
 }
+
+/// Every op the input parser accepts, read from its own unknown-op message rather than a list
+/// kept here.
+fn parser_ops() -> Vec<String> {
+    let message = tool_github::input::parse_input(r#"{"op":"?"}"#).unwrap_err();
+    let list = message
+        .strip_prefix("\"op\" must be one of ")
+        .and_then(|rest| rest.split_once(", got "))
+        .map(|(list, _)| list)
+        .unwrap_or_else(|| panic!("unexpected unknown-op message: {message}"));
+    let ops: Vec<String> = list.split(", ").map(str::to_string).collect();
+    for op in &ops {
+        let probe = tool_github::input::parse_input(&format!(r#"{{"op":"{op}"}}"#));
+        assert!(
+            !matches!(&probe, Err(e) if e.starts_with("\"op\" must be one of")),
+            "{op} is listed but not parsed"
+        );
+    }
+    ops
+}
+
+/// The `## Token permissions` rows: `(op, fine-grained permission, classic scope)`.
+fn token_permission_rows() -> Vec<(String, String, String)> {
+    let lines = section("## Token permissions");
+    let header = lines
+        .iter()
+        .position(|line| line.starts_with("| Op | Fine-grained"))
+        .expect("## Token permissions has a table headed | Op | Fine-grained …");
+    lines[header + 2..]
+        .iter()
+        .take_while(|line| line.starts_with('|'))
+        .map(|row| {
+            let cells = cells(row);
+            assert_eq!(cells.len(), 3, "{row}");
+            (
+                cells[0].trim_matches('`').to_string(),
+                cells[1].to_string(),
+                cells[2].to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_token_permissions_table_has_a_row_for_every_op() {
+    let ops = parser_ops();
+    assert_eq!(ops.len(), 11, "{ops:?}");
+    let rows = token_permission_rows();
+    for op in &ops {
+        let matching: Vec<_> = rows.iter().filter(|(name, _, _)| name == op).collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "## Token permissions has no single row for {op}"
+        );
+        let (_, fine, classic) = matching[0];
+        assert!(
+            fine.contains(": read"),
+            "{op}'s fine-grained cell names no permission: {fine}"
+        );
+        assert!(
+            classic.contains("`repo`"),
+            "{op}'s classic cell names no scope: {classic}"
+        );
+    }
+    assert_eq!(
+        rows.len(),
+        ops.len(),
+        "a row for an op the parser does not accept"
+    );
+    for (name, fine, _) in &rows {
+        match name.as_str() {
+            "run_list" | "run_jobs" | "job_log" => assert_eq!(fine, "Actions: read"),
+            "run_rerun_failed" => assert_eq!(fine, "Actions: read and write"),
+            _ => assert!(!fine.contains("Actions"), "{name}: {fine}"),
+        }
+    }
+}

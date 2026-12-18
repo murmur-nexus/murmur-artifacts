@@ -3027,6 +3027,7 @@ dependencies = [
  "gix-object",
  "gix-pack",
  "gix-zlib",
+ "http",
  "murmur-wasi-http",
  "serde_json",
  "serde_norway",

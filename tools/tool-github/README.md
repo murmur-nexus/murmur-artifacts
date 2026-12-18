@@ -2,7 +2,9 @@
 
 Pushes a local commit range from a capsule's workdir to a pinned GitHub repo, and the remote
 branch lands on the identical SHA. It also fetches a branch back, and opens, edits, inspects,
-lists and merges pull requests on the pinned repos. The operator pins the repos and binds the
+lists and merges pull requests on the pinned repos, and watches CI: it lists a commit's GitHub
+Actions runs and a run's jobs, reads a job's log and reruns failed jobs. The operator pins the
+repos and binds the
 GitHub token on the tool's entry, and the runtime attaches the token to every request. The tool
 never holds, reads or builds that token. An owner the operator maps to an environment variable
 is the one exception: see [One token per owner](#one-token-per-owner). The tool never spawns
@@ -16,7 +18,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.14.0
+mur install -g murmur/tool-github@0.15.0
 ```
 
 ## Binding the token
@@ -27,7 +29,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.14.0
+    version: 0.15.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -46,12 +48,8 @@ Store the token with:
 mur config set -g credentials.GITHUB_TOKEN <token>
 ```
 
-The token needs these permissions on the pinned repo:
-
-| Token | Permissions |
-|---|---|
-| Fine-grained (recommended), limited to the pinned repo | Contents: read and write (`push`, `fetch`); Pull requests: read and write (`pr_*`); Metadata: read; optionally Commit statuses: read (the commit statuses in `pr_view`'s `checks`) |
-| Classic | `repo` |
+The token needs, on the pinned repos, the permissions of the ops the capsule uses: see
+[Token permissions](#token-permissions).
 
 An entry with no `gateway:` sends nothing. Every call returns `gateway_missing`:
 
@@ -60,6 +58,31 @@ this tool's entry binds no credential gateway, so there is nowhere to send the r
 gateway: {endpoint: https://api.github.com, api_key: ${GITHUB_TOKEN}} to the tool-github entry
 in the capsule manifest and store the token with mur config set -g credentials.GITHUB_TOKEN <token>
 ```
+
+## Token permissions
+
+Use a fine-grained token limited to the pinned repos (recommended), or a classic token. Each op
+needs only its own permission:
+
+| Op | Fine-grained token permission | Classic token scope |
+|---|---|---|
+| `push` | Contents: read and write. A commit that changes a file under `.github/workflows/` also needs Workflows: read and write | `repo`, plus `workflow` for a commit that changes a file under `.github/workflows/` |
+| `fetch` | Contents: read | `repo` |
+| `pr_create` | Pull requests: read and write | `repo` |
+| `pr_edit` | Pull requests: read and write | `repo` |
+| `pr_view` | Pull requests: read, and optionally Commit statuses: read (see [What pr_view needs from the token](#what-pr_view-needs-from-the-token)) | `repo` |
+| `pr_list` | Pull requests: read | `repo` |
+| `pr_merge` | Contents: read and write | `repo` |
+| `run_list` | Actions: read | `repo` |
+| `run_jobs` | Actions: read | `repo` |
+| `job_log` | Actions: read | `repo` |
+| `run_rerun_failed` | Actions: read and write | `repo` |
+
+Every fine-grained token also holds Metadata: read, which `push` and `fetch` use to read the
+repo's default branch. These are the permissions GitHub lists for each endpoint the op calls in
+[Permissions required for fine-grained personal access tokens](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens).
+A classic token needs no scope to read a public repo, and `public_repo` instead of `repo` to
+write to one.
 
 ## Who holds the token
 
@@ -91,6 +114,11 @@ and murmur warns `W-SEC-025`. `allow: []` on the entry removes all direct egress
 gateway as the tool's only way out. With `owners`, the direct requests need the `api_url` host in
 both the entry's and the capsule's `network.allow` (see [One token per owner](#one-token-per-owner)).
 
+`job_log` is the one op that reaches a host other than GitHub's API: the storage host GitHub
+redirects a job log to. Without that host in both lists, `job_log` fails with
+`log_host_not_allowed` and every other op works as with `allow: []`. See
+[Granting the log host](#granting-the-log-host).
+
 ## One token per owner
 
 One entry can work on repos of several owners. murmur brokers one key per artifact entry, and it
@@ -107,7 +135,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.14.0
+    version: 0.15.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -184,6 +212,7 @@ is refused with `config_invalid`.
 | `owners` | mapping of owner → variable name | unset | The environment variable holding each listed owner's token (see [One token per owner](#one-token-per-owner)). Each owner must own a pinned repo; two owners that differ only in case are refused. Each value is a variable name matching `^[A-Z_][A-Z0-9_]*$`, never a token. A name murmur refuses with `E-CAP-016` is refused. Unset sends every call through the gateway |
 | `api_url` | string | `https://api.github.com` | Where an owner-mapped call goes: `https://` with a host and optional port and path, or `http://` to `localhost`, `127.0.0.1` or `[::1]`. Userinfo, a query and a fragment are refused. Only allowed with `owners` |
 | `allow_merge` | boolean | `false` | `pr_merge` is refused with `operation_not_allowed` unless `true` |
+| `allow_rerun` | boolean | `false` | `run_rerun_failed` is refused with `operation_not_allowed`, before anything is sent, unless `true` |
 | `merge_methods` | list of `merge`, `squash`, `rebase` | `[]` | The methods `pr_merge` may use. The first is the default when the call names none |
 | `allow_force_push` | boolean | `false` | A `push` with `force: true` is refused with `operation_not_allowed` unless `true` |
 | `allow_push_default_branch` | boolean | `false` | A `push` to the repo's default branch is refused with `operation_not_allowed` unless `true` |
@@ -493,6 +522,144 @@ No ref is written until the commit exists. A squash failure after step 5 adds `h
 squashed commit the PR's head branch now holds, with the same change as before. A squash
 `conflict` says so and says to retry with `expected_head_sha` set to it.
 
+## CI runs and logs
+
+Four ops read the pinned repo's GitHub Actions and rerun its failed jobs. Each sends one request
+through the call's route, the gateway or `api_url`. `job_log` then follows one redirect to
+GitHub's log storage.
+
+| Op | Request | Output (`data`, besides `ok: true`) |
+|---|---|---|
+| `run_list` | `GET /repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100` | `head_sha`, `total_count` (GitHub's count of every run for the commit), and `runs`, newest first and at most 100: `[{id, name, workflow_id, event, status, conclusion, head_sha, head_branch, run_attempt, url, created_at, updated_at}]`. `conclusion` is `null` until a run completes, and `url` is the run's page on GitHub |
+| `run_jobs` | `GET /repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100` | `run_id`, `total_count`, and `jobs`, the jobs of the run's latest attempt, at most 100: `[{id, name, status, conclusion, started_at, completed_at, url, failed_steps}]`. `failed_steps` is `[{number, name, conclusion}]` for each step that ended `failure`, `timed_out` or `cancelled`, and `[]` when none did |
+| `job_log` | `GET /repos/{repo}/actions/jobs/{job_id}/logs`, then one `GET` of the log host GitHub redirects to | `job_id`, `log`, `truncated`, `lines_total`, `lines_returned`, `bytes_total`, `log_host` |
+| `run_rerun_failed` | `POST /repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs` with the body `{}` | `run_id`, `rerun_requested: true`. GitHub reruns the run's failed jobs and the jobs that depend on them, as a new attempt of the same run. Refused with `operation_not_allowed`, before anything is sent, unless `config:` sets `allow_rerun: true` |
+
+A typical loop: `run_list` with the pushed commit's SHA until every run's `status` is
+`completed`, `run_jobs` on a run whose `conclusion` is `failure`, `job_log` on a job with
+`failed_steps`, then `run_rerun_failed` once the cause is fixed or found to be a flake.
+
+### How job_log cuts a log
+
+| Limit | Value |
+|---|---|
+| `tail_lines` default | 500 |
+| `tail_lines` range | 1 to 5000; any other value is `invalid_input` (`0`, like every empty value, reads as absent) |
+| `log` size | At most 65536 bytes, its marker line included |
+| Bytes held from a download | The last 1048576 (1 MiB). A longer log is still read to its end, and counted |
+
+The tool removes terminal codes from the log, then cuts it:
+
+1. It splits the log into lines and keeps the last `tail_lines`.
+2. It drops lines from the front until the text, marker line included, is at most 65536 bytes.
+3. If one line alone is over that size, it keeps the end of that line, cut on a UTF-8 character
+   boundary.
+4. If anything was cut, `log` starts with one marker line, and `truncated` is `true`.
+
+The marker line reads:
+
+```text
+[tool-github: 1500 lines cut, showing the last 500 of 2000 lines]
+```
+
+When one line was shortened, it adds `; the first line shown is cut to its last <N> bytes`
+before the `]`. `lines_total` counts the whole log, not only the 1 MiB held: one line per
+newline, plus one for a last line with no newline after it. `lines_returned` counts the lines in
+`log`, the marker not included. `bytes_total` is the whole log's length in bytes. When the
+download holds only the end of a longer log, its first, partial line is dropped.
+
+GitHub's runner writes colour codes into its logs. The tool removes:
+
+- a UTF-8 byte order mark at the start of the log
+- CSI sequences: `ESC [`, parameter bytes 0x30–0x3F, intermediate bytes 0x20–0x2F, and a final
+  byte 0x40–0x7E (colours, bold, cursor moves)
+- OSC sequences: `ESC ]` up to BEL or `ESC \` (window titles, hyperlinks), or to the end of
+  the line when neither comes first
+- any other `ESC` sequence of `ESC`, intermediate bytes 0x20–0x2F, and one byte 0x30–0x7E
+- a lone `ESC`
+
+A `\r` before a `\n` is dropped, and bytes that are not valid UTF-8 read as U+FFFD, so
+neither stops the log from being read. No newline is ever removed.
+
+### Where the log comes from
+
+GitHub answers the log request with a `302` whose `Location` is a signed URL on its results
+storage, valid for about a minute. On 2026-12-17 that was
+`https://productionresultssa<N>.blob.core.windows.net/actions-results/…?<signed query>`. murmur's
+credential gateway returns the redirect to the tool and never sends the token to its
+`Location`. The tool follows that one redirect itself, outside the gateway:
+
+| Rule | Behaviour |
+|---|---|
+| Headers sent | Only `user-agent: tool-github`. Never the token, an `authorization` header or a GitHub header, on either route |
+| Followed | An absolute `https://` `Location`, or `http://` to `127.0.0.1`, `localhost` or `[::1]` |
+| Refused with `response_invalid`, nothing downloaded | A missing or relative `Location`, `http://` to any other host, userinfo (`user:password@`), any other scheme, no host, a malformed host or port, or a query or fragment before any path |
+| Another redirect | Never followed: a `3xx` from the log host is `upstream_error` |
+| In a result | Only `log_host`: the scheme and host, plus the port when it is not the default. The signed URL's path and query never appear in any result, summary or failure |
+| A log in GitHub's own reply | Used as the log, stripped and cut the same way, with `log_host: null` and no download |
+
+The download is checked against the entry's `capabilities.network.allow`, as murmur checks every
+request that does not go to the gateway.
+
+### Granting the log host
+
+List each storage host in the tool-github entry's `capabilities.network.allow` and in the
+capsule-wide `capabilities.network.allow`. The capsule-wide list is the ceiling the entry is
+clamped to: an entry host the ceiling lacks is dropped, with `W-SEC-007`.
+
+```yaml
+capabilities:
+  network:
+    allow:
+      - https://productionresultssa0.blob.core.windows.net
+      - https://productionresultssa1.blob.core.windows.net
+      # … one line for each account number
+artifacts:
+  - name: murmur/tool-github
+    version: 0.15.0
+    runtime: tool
+    gateway:
+      endpoint: https://api.github.com
+      api_key: ${GITHUB_TOKEN}
+    capabilities:
+      network:
+        allow:
+          - https://productionresultssa0.blob.core.windows.net
+          - https://productionresultssa1.blob.core.windows.net
+          # … the same list
+    config:
+      config_version: 1
+      repo: owner/name
+```
+
+murmur matches allow-list hosts exactly: it has no wildcard or suffix form. The account number
+`<N>` changes from run to run. On 2026-12-17, 40 runs of one repo used 20 different values
+between 0 and 32. This prints a starting list for 0 to 39, which is not a guarantee:
+
+```bash
+for n in $(seq 0 39); do echo "      - https://productionresultssa$n.blob.core.windows.net"; done
+```
+
+A host that is missing fails with `log_host_not_allowed`, with `log_host` set to that host and a
+message that names both lists to add it to:
+
+```text
+murmur refused the job log download from https://productionresultssa7.blob.core.windows.net:
+GitHub keeps job logs on that host, and it is not in this entry's network allow-list. Add
+https://productionresultssa7.blob.core.windows.net to the tool-github entry's
+capabilities.network.allow and to the capsule's capabilities.network.allow; murmur matches hosts
+exactly, so each log host GitHub redirects to needs its own entry
+```
+
+What the grant widens, and what it does not:
+
+| | Effect |
+|---|---|
+| GitHub API calls | Unchanged: they still go only through the gateway (or, with `owners`, to `api_url`) |
+| The storage hosts | Receive no token. Each log can be read only through the signed URL GitHub hands out, which expires in about a minute |
+| Other entries | An entry that declares its own `network.allow` gains nothing. A tool entry with none inherits the capsule-wide list, so it can reach the storage hosts too |
+| The capsule ceiling | The capsule-wide list now names the storage hosts, so anything the ceiling governs can reach them, capsule shell commands included |
+
 ## Input
 
 `{"op": …, …}`. Every op also takes `repo`, the pinned repo the call is for, as `owner/name`. It
@@ -518,6 +685,10 @@ missing `number`. A field that does not belong to the op and holds any other val
 | `pr_view` | `number` (required) |
 | `pr_list` | `state` (`open`, `closed` or `all`), `head`, `base` |
 | `pr_merge` | `number` (required), `expected_head_sha` (40 hex, required), `method`, `message` |
+| `run_list` | `head_sha` (40 hex, required) |
+| `run_jobs` | `run_id` (required) |
+| `job_log` | `job_id` (required), `tail_lines` (1 to 5000, default 500) |
+| `run_rerun_failed` | `run_id` (required) |
 
 ## Output
 
@@ -532,6 +703,10 @@ A success returns `data` as compact JSON with `"ok": true`:
 | `pr_view` | `number`, `state` (GitHub's `open` or `closed`), `merged` (`true` when GitHub records a merge time), `merged_at` (GitHub's timestamp, or `null`), `title`, `body` (`""` when the PR has none), `url`, `head_ref`, `base_ref`, `draft`, `mergeable` (`true`, `false` or `null`), `mergeable_state` (a string, or `null`), `head_sha`, `reviews` (`[{user, state}]`, or `null`), `checks` (`[{name, kind, status, conclusion}]`, `kind` being `check_run` or `status`; `null` only when neither part was read), `comments` (`[{user, body, created_at}]`, oldest first, or `null`), `unverified_commits` (a count, or `null`), `missing` (always present, `[]` when complete) |
 | `pr_list` | `prs`: `[{number, state, title, head_ref, base_ref, head_sha, merged, merged_at, url}]` |
 | `pr_merge` | `merged`, `merge_sha`, `trailer` (the trailer line sent, or `null`), `identity` (`{name, email}`; present only when `commit_identity` is configured, and `null` for a rebase) |
+| `run_list` | `head_sha`, `total_count`, `runs`: `[{id, name, workflow_id, event, status, conclusion, head_sha, head_branch, run_attempt, url, created_at, updated_at}]` |
+| `run_jobs` | `run_id`, `total_count`, `jobs`: `[{id, name, status, conclusion, started_at, completed_at, url, failed_steps}]`, each `failed_steps` entry `{number, name, conclusion}` |
+| `job_log` | `job_id`, `log` (the log text, cut as in [How job_log cuts a log](#how-job_log-cuts-a-log)), `truncated`, `lines_total`, `lines_returned`, `bytes_total`, `log_host` (the log's origin, or `null` when GitHub's reply held the log) |
+| `run_rerun_failed` | `run_id`, `rerun_requested: true` |
 
 ## Errors
 
@@ -551,6 +726,10 @@ A `squash` with `commit_identity` set that fails after it rewrote the PR's head 
 
 `body_mismatch` adds `number`, `url`, `body_file`, `sent_bytes`, `stored_bytes` and
 `first_difference`.
+
+A `job_log` failure at the log host (`log_host_not_allowed`, and an `upstream_error` or
+`transport_error` from the download) adds `log_host`, and an answer from the log host adds its
+`http_status`. None of these carries a `request` record or the log host's body.
 
 ### The request record
 
@@ -575,8 +754,8 @@ failures, `conflict`, `head_moved` and `not_mergeable` read from a GitHub status
 The record never holds a header or a token. These carry no record: a success, `pr_view`'s
 `missing` entries, failures found before sending (`invalid_input`, `config_invalid`,
 `repo_not_allowed`, `operation_not_allowed`, `credential_missing`, `gateway_missing`,
-`repo_unreadable`, `body_file` refusals), a redirect, a `transport_error`, and a
-`response_invalid` on a 2xx.
+`repo_unreadable`, `body_file` refusals), a redirect, a `transport_error`, a
+`response_invalid` on a 2xx or a redirect, and every failure at `job_log`'s log host.
 
 The record reaches the session trace inside the call's `tool_call.output`, which murmur writes
 only under `trace.capture: content`. Under the default `meta`, murmur's `network_request` lines
@@ -601,17 +780,18 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `repo_not_allowed` | The call's `repo` is not pinned, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it |
 | `repo_unreadable` | The local repository has no objects directory, uses alternates, has an unpaired pack, a pack set over 256 MiB, or lacks or cannot decode an object the operation needs |
 | `repo_unwritable` | `fetch` could not write an object or update the remote-tracking ref |
-| `operation_not_allowed` | A `config:` gate refuses the call: merging, a merge method, force-pushing, pushing the default branch, or a fetch over 10,000 commits |
+| `operation_not_allowed` | A `config:` gate refuses the call: merging, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, or a fetch over 10,000 commits |
 | `conflict` | A non-fast-forward push without `force`, GitHub refused the ref update, or a `commit_identity` merge found GitHub's test merge out of date or the base moved |
 | `not_mergeable` | GitHub answered the merge with HTTP 405, or a `commit_identity` merge found the PR not open or not (yet) mergeable |
 | `head_moved` | GitHub answered the merge with HTTP 409, or a `commit_identity` merge found the PR head or head branch no longer at `expected_head_sha` |
 | `upstream_unauthorized` | HTTP 401 |
 | `upstream_forbidden` | HTTP 403 that is not a rate limit |
-| `not_found` | HTTP 404 where the operation needed the resource, or `fetch` of a branch the repo lacks |
+| `not_found` | HTTP 404 where the operation needed the resource, `fetch` of a branch the repo lacks, or HTTP 410 for a job log that expired or was deleted |
 | `rate_limited` | HTTP 429, or a 403 whose message names a rate limit. The tool never sleeps or retries |
-| `upstream_error` | Any other non-2xx, or any 3xx: the tool never follows a redirect |
-| `transport_error` | The request could not be sent, including when the runtime denies it |
-| `response_invalid` | A body that is not JSON or lacks a field, or an object whose SHA differs from the one expected |
+| `upstream_error` | Any other non-2xx, or any 3xx: the tool never follows a redirect, except `job_log`'s one redirect to the log host. A non-2xx answer from the log host, a redirect from it included |
+| `transport_error` | The request could not be sent, including when the runtime denies it, or the log download failed for a reason other than murmur's refusal |
+| `response_invalid` | A body that is not JSON or lacks a field, an object whose SHA differs from the one expected, or a job-log redirect whose `Location` the tool does not follow |
+| `log_host_not_allowed` | murmur refused `job_log`'s download because the log host is not in the entry's effective `capabilities.network.allow`. `log_host` names the host; add it to the entry's list and the capsule's (see [Granting the log host](#granting-the-log-host)) |
 | `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit` |
 
 Configuration, input, the call's repo and its credential (the gateway, or the owner's variable)
@@ -647,21 +827,22 @@ Not changed:
 
 | Item | Location |
 |---|---|
-| Transport | `wasm_tool` in `src/lib.rs`: blocking requests over `wasi:http` to the gateway or `api_url`, and the crate's only environment reads |
+| Transport | `wasm_tool` in `src/lib.rs`: blocking requests over `wasi:http` to the gateway or `api_url`, `job_log`'s one download, and the crate's only environment reads |
 | Direct-route header | `authorization_header` in `src/lib.rs`, the only function that puts a token in a header |
-| Everything else | Host-testable modules that take their inputs as parameters: `config`, `input`, `ops`, `github`, `footer`, `trailer`, and the object store and push planner under `git/` |
+| Everything else | Host-testable modules that take their inputs as parameters: `config`, `input`, `ops`, `github`, `footer`, `trailer`, `log` (the job-log tail buffer, terminal-code stripping and cut), and the object store and push planner under `git/` |
 
 | Suite | Proves |
 |---|---|
 | unit tests (`src/`) | config, input, footer and trailer rules, the object reader and push planner, and source invariants: environment reads limited to the two `MURMUR_*` variables and the owner lookup, the token header built in one function, no GitHub host outside one constant, no predecessor-product name |
 | `tests/ops_scenarios.rs` | every op and `error_kind` against a recording fake, including a fake GitHub that recomputes real git ids |
-| `tests/readme_tables.rs` | this README's `## Output` rows, `pr_view` permission table and `missing` table, and the `murmur.yaml` description, name every key, `field` and `needs` the code emits, taken from running the ops against a fake |
+| `tests/readme_tables.rs` | this README's `## Output` rows, `pr_view` permission table and `missing` table, and the `murmur.yaml` description, name every key, `field` and `needs` the code emits, taken from running the ops against a fake; `## Token permissions` has a row for every op the parser accepts |
+| `tests/ci_runs.rs` | `run_list`, `run_jobs`, `job_log` and `run_rerun_failed` against a fake that records every request and download: the redirect rules, the cut, `log_host_not_allowed`, and the `allow_rerun` gate |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
-| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, and per-owner routing with the request record |
-| `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace |
+| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, and per-owner routing with the request record |
+| `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace; a granted log host serves `job_log` without the token, and an ungranted one is `log_host_not_allowed` with no connection made |
 
 ```bash
 cargo test -p tool-github

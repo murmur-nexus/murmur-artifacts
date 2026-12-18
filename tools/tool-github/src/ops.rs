@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{self, repo_owner, CommitIdentity, Config, MergeMethod};
+use crate::config::{
+    self, is_loopback_host, is_valid_host, parse_port, repo_owner, split_host_port, CommitIdentity,
+    Config, MergeMethod,
+};
 use crate::git::object::ObjectKind;
 use crate::git::pack::OpenError as PackOpenError;
 use crate::git::rebuild;
@@ -29,9 +32,10 @@ use crate::git::walk::{self, PlanError};
 use crate::git::write;
 use crate::github;
 use crate::input::{
-    self, BodySource, FetchInput, Input, PrCreateInput, PrEditInput, PrListInput, PrMergeInput,
-    PrViewInput, PushInput,
+    self, BodySource, FetchInput, Input, JobLogInput, PrCreateInput, PrEditInput, PrListInput,
+    PrMergeInput, PrViewInput, PushInput, RunJobsInput, RunListInput, RunRerunInput,
 };
+use crate::log::{self as job_log_text, LOG_DOWNLOAD_WINDOW_BYTES};
 use crate::trailer;
 
 /// The `error_kind` values a failure carries.
@@ -55,6 +59,7 @@ pub mod kind {
     pub const RESPONSE_INVALID: &str = "response_invalid";
     pub const BODY_MISMATCH: &str = "body_mismatch";
     pub const CREDENTIAL_MISSING: &str = "credential_missing";
+    pub const LOG_HOST_NOT_ALLOWED: &str = "log_host_not_allowed";
 }
 
 /// The longest request body a refusal record keeps, in bytes; a longer one is cut on a UTF-8
@@ -135,6 +140,47 @@ pub trait Transport {
             Route::Direct { .. } => Err("this transport sends only to the gateway".to_string()),
         }
     }
+
+    /// Fetch the absolute `url` a GitHub redirect named, outside the gateway, holding only the
+    /// last `keep_last` bytes of the body however long it is. `headers` is complete and never
+    /// carries a token. The default follows nothing.
+    fn download(
+        &mut self,
+        url: &str,
+        headers: &[(String, String)],
+        keep_last: usize,
+    ) -> Result<Download, DownloadError> {
+        let _ = (url, headers, keep_last);
+        Err(DownloadError::Failed(
+            "this transport does not follow log redirects".into(),
+        ))
+    }
+}
+
+/// What a [`Transport::download`] read: the status, the `Location` header (set on a redirect),
+/// the last bytes of the body, and the whole body's length and number of `\n` bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Download {
+    pub status: u16,
+    pub location: Option<String>,
+    pub tail: Vec<u8>,
+    pub bytes_total: u64,
+    pub newlines_total: u64,
+}
+
+/// Why a [`Transport::download`] read nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadError {
+    /// murmur refused the request: its host is not in the entry's effective
+    /// `capabilities.network.allow`.
+    Denied,
+    /// Anything else; the text may name the URL, so it is scrubbed before it reaches a result.
+    Failed(String),
+}
+
+/// The only header a log download carries.
+pub fn download_headers() -> Vec<(String, String)> {
+    vec![("user-agent".to_string(), "tool-github".to_string())]
 }
 
 /// Standard headers on every request this tool sends, whatever the operation. `body_len` is
@@ -356,6 +402,10 @@ fn run_inner(
         Input::PrView(input) => pr_view(repo, input, transport),
         Input::PrList(input) => pr_list(repo, input, transport),
         Input::PrMerge(input) => pr_merge(config, repo, input, transport),
+        Input::RunList(input) => run_list(repo, input, transport),
+        Input::RunJobs(input) => run_jobs(repo, input, transport),
+        Input::JobLog(input) => job_log(repo, input, transport),
+        Input::RunRerunFailed(input) => run_rerun_failed(config, repo, input, transport),
     }
 }
 
@@ -408,6 +458,32 @@ fn send(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Reply, Response> {
+    let (reply, sent) = send_raw(link, method, path, body)?;
+    if (300..400).contains(&reply.status) {
+        let location = reply
+            .location
+            .clone()
+            .unwrap_or_else(|| "<no Location header>".to_string());
+        return Err(failure(
+            kind::UPSTREAM_ERROR,
+            format!(
+                "GitHub answered HTTP {} (redirect to {location}); this tool does not follow \
+                 redirects from the upstream",
+                reply.status
+            ),
+            Map::new(),
+        ));
+    }
+    parse_reply(link, reply, sent)
+}
+
+/// Send one request and return the reply as it came, with the record of what was sent.
+fn send_raw(
+    link: &mut Link<'_>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(HttpReply, Sent), Response> {
     let body_text = body.map(|value| value.to_string());
     let mut headers = standard_headers(body_text.as_ref().map(String::len));
     if let Route::Direct { secret, .. } = link.route {
@@ -430,23 +506,11 @@ fn send(
         body_bytes: body_text.as_ref().map_or(0, String::len),
         body_text: body_text.map(|text| link.redact(text)),
     };
+    Ok((reply, sent))
+}
 
-    if (300..400).contains(&reply.status) {
-        let location = reply
-            .location
-            .clone()
-            .unwrap_or_else(|| "<no Location header>".to_string());
-        return Err(failure(
-            kind::UPSTREAM_ERROR,
-            format!(
-                "GitHub answered HTTP {} (redirect to {location}); this tool does not follow \
-                 redirects from the upstream",
-                reply.status
-            ),
-            Map::new(),
-        ));
-    }
-
+/// `reply` with its body parsed as JSON, and the direct route's token redacted from a refusal.
+fn parse_reply(link: &Link<'_>, reply: HttpReply, sent: Sent) -> Result<Reply, Response> {
     let mut parsed: Value = if reply.body.is_empty() {
         Value::Null
     } else {
@@ -2289,6 +2353,486 @@ fn fast_forward_base(
         ));
     }
     Err(refusal_with_hint(&reply, PROTECTED_BASE_HINT))
+}
+
+// ── GitHub Actions ───────────────────────────────────────────────────────────
+
+/// Whether a run, job or step ended `failure`, `timed_out` or `cancelled`.
+fn ended_badly(item: &Value) -> bool {
+    matches!(
+        item.get("conclusion").and_then(Value::as_str),
+        Some("failure" | "timed_out" | "cancelled")
+    )
+}
+
+/// `item[key]`, or `null` when absent.
+fn field(item: &Value, key: &str) -> Value {
+    item.get(key).cloned().unwrap_or(Value::Null)
+}
+
+fn read_metadata(resource_id: String) -> Vec<(String, String)> {
+    vec![
+        ("state_effect".to_string(), "read".to_string()),
+        ("resource_id".to_string(), resource_id),
+    ]
+}
+
+/// `run_list`: one GET of the workflow runs for a commit, newest first.
+fn run_list(
+    repo: &str,
+    input: RunListInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    let path = github::list_runs_path(repo, &input.head_sha);
+    let reply = send(transport, "GET", &path, None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    let items = reply
+        .body
+        .get("workflow_runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            response_invalid("GitHub's workflow run list has no workflow_runs array".to_string())
+        })?;
+    let runs: Vec<Value> = items
+        .iter()
+        .map(|run| {
+            json!({
+                "id": field(run, "id"),
+                "name": field(run, "name"),
+                "workflow_id": field(run, "workflow_id"),
+                "event": field(run, "event"),
+                "status": field(run, "status"),
+                "conclusion": field(run, "conclusion"),
+                "head_sha": field(run, "head_sha"),
+                "head_branch": field(run, "head_branch"),
+                "run_attempt": field(run, "run_attempt"),
+                "url": field(run, "html_url"),
+                "created_at": field(run, "created_at"),
+                "updated_at": field(run, "updated_at"),
+            })
+        })
+        .collect();
+    let total_count = reply
+        .body
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(runs.len() as u64);
+
+    let unfinished = runs
+        .iter()
+        .filter(|run| run["status"] != json!("completed"))
+        .count();
+    let failed = runs.iter().filter(|run| ended_badly(run)).count();
+    let mut summary = format!(
+        "{} workflow run(s) for commit {} on {repo}: {unfinished} not completed, {failed} failed, \
+         cancelled or timed out",
+        runs.len(),
+        short(&input.head_sha)
+    );
+    if total_count > runs.len() as u64 {
+        summary.push_str(&format!(
+            " ({total_count} in all; the newest 100 are listed)"
+        ));
+    }
+
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("head_sha".to_string(), json!(input.head_sha));
+    data.insert("runs".to_string(), json!(runs));
+    data.insert("total_count".to_string(), json!(total_count));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: Value::Object(data).to_string(),
+        metadata: read_metadata(format!("github:{repo}:actions")),
+    })
+}
+
+/// `run_jobs`: one GET of the jobs of a run's latest attempt.
+fn run_jobs(
+    repo: &str,
+    input: RunJobsInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    let path = github::run_jobs_path(repo, input.run_id);
+    let reply = send(transport, "GET", &path, None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    let items = reply
+        .body
+        .get("jobs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| response_invalid("GitHub's job list has no jobs array".to_string()))?;
+    let jobs: Vec<Value> = items
+        .iter()
+        .map(|job| {
+            let failed_steps: Vec<Value> = job
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter(|step| ended_badly(step))
+                .map(|step| {
+                    json!({
+                        "number": field(step, "number"),
+                        "name": field(step, "name"),
+                        "conclusion": field(step, "conclusion"),
+                    })
+                })
+                .collect();
+            json!({
+                "id": field(job, "id"),
+                "name": field(job, "name"),
+                "status": field(job, "status"),
+                "conclusion": field(job, "conclusion"),
+                "started_at": field(job, "started_at"),
+                "completed_at": field(job, "completed_at"),
+                "url": field(job, "html_url"),
+                "failed_steps": failed_steps,
+            })
+        })
+        .collect();
+    let total_count = reply
+        .body
+        .get("total_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(jobs.len() as u64);
+
+    let failed: Vec<String> = jobs
+        .iter()
+        .filter(|job| ended_badly(job))
+        .map(|job| match (job["name"].as_str(), &job["id"]) {
+            (Some(name), id) => format!("{name} ({id})"),
+            (None, id) => id.to_string(),
+        })
+        .collect();
+    let mut summary = format!("{} job(s) in run {} on {repo}", jobs.len(), input.run_id);
+    if total_count > jobs.len() as u64 {
+        summary.push_str(&format!(" ({total_count} in all)"));
+    }
+    if failed.is_empty() {
+        summary.push_str("; none failed");
+    } else {
+        summary.push_str(&format!(
+            "; failed, cancelled or timed out: {}",
+            failed.join(", ")
+        ));
+    }
+
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("run_id".to_string(), json!(input.run_id));
+    data.insert("jobs".to_string(), json!(jobs));
+    data.insert("total_count".to_string(), json!(total_count));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: Value::Object(data).to_string(),
+        metadata: read_metadata(format!("github:{repo}:actions:run:{}", input.run_id)),
+    })
+}
+
+/// Where GitHub redirected a job-log request, once this tool has agreed to follow it.
+struct LogTarget<'a> {
+    /// The `Location` exactly as GitHub sent it: what is downloaded, and never returned.
+    url: &'a str,
+    /// `scheme://host`, plus the port when it is not the scheme's default. The only part of
+    /// the URL a result may hold.
+    origin: String,
+}
+
+/// The `Location` of a job-log redirect as a [`LogTarget`], or the `response_invalid` failure
+/// for one this tool does not follow. A failure names at most the scheme and host: the path
+/// and query are GitHub's signature for one blob.
+fn log_target(location: Option<&str>, status: u16) -> Result<LogTarget<'_>, Response> {
+    let refuse = |why: String| {
+        Err(response_invalid(format!(
+            "GitHub answered the job log request with HTTP {status} and {why}; tool-github \
+             follows only an absolute https:// Location (or http:// to loopback) with no \
+             userinfo"
+        )))
+    };
+    let Some(url) = location else {
+        return refuse("no Location header".to_string());
+    };
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return refuse("a Location holding whitespace or a control character".to_string());
+    }
+    let scheme = match url.find(':') {
+        Some(at)
+            if at > 0
+                && url[..at].starts_with(|c: char| c.is_ascii_alphabetic())
+                && url[..at]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+        {
+            url[..at].to_ascii_lowercase()
+        }
+        _ => return refuse("a relative Location".to_string()),
+    };
+    if scheme != "https" && scheme != "http" {
+        return refuse(format!("a Location with the scheme {scheme:?}"));
+    }
+    let Some(rest) = url[scheme.len() + 1..].strip_prefix("//") else {
+        return refuse(format!("a {scheme}: Location with no host"));
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    // The dialler splits the authority off at the first `/`, so a query or fragment before one
+    // would be dialled as part of the host that was checked here.
+    if matches!(rest[authority.len()..].chars().next(), Some('?' | '#')) {
+        return refuse(format!(
+            "a {scheme}: Location with a query or fragment before any path"
+        ));
+    }
+    if let Some(at) = authority.rfind('@') {
+        let host = split_host_port(&authority[at + 1..])
+            .map(|(host, _)| host)
+            .filter(|host| is_valid_host(host))
+            .unwrap_or("<host>");
+        return refuse(format!(
+            "a Location to {scheme}://{host} carrying userinfo before its host"
+        ));
+    }
+    let Some((host, port)) = split_host_port(authority) else {
+        return refuse(format!(
+            "a {scheme}: Location with a malformed host or port"
+        ));
+    };
+    let host = host.to_ascii_lowercase();
+    if !is_valid_host(&host) {
+        return refuse(format!("a {scheme}: Location with no usable host"));
+    }
+    let port = match port {
+        None => None,
+        Some(port) => match parse_port(port) {
+            Some(port) => Some(port),
+            None => return refuse(format!("a Location to {scheme}://{host} with a bad port")),
+        },
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let origin = match port {
+        Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
+        _ => format!("{scheme}://{host}"),
+    };
+    if scheme == "http" && !is_loopback_host(&host) {
+        return refuse(format!(
+            "a Location to {origin}, plain http to a host that is not loopback"
+        ));
+    }
+    Ok(LogTarget { url, origin })
+}
+
+/// `text` with `target`'s URL, path and query taken out, leaving only its origin.
+fn scrub_log_url(text: &str, target: &LogTarget<'_>) -> String {
+    let mut text = text.replace(target.url, &target.origin);
+    let after_scheme = target.url.find("//").map_or(0, |at| at + 2);
+    let tail = &target.url[after_scheme..];
+    if let Some(at) = tail.find(['/', '?', '#']) {
+        let path_and_query = &tail[at..];
+        if path_and_query.len() > 1 {
+            text = text.replace(path_and_query, "");
+        }
+        if let Some(query) = path_and_query.split_once('?').map(|(_, query)| query) {
+            if !query.is_empty() {
+                text = text.replace(query, "");
+            }
+        }
+    }
+    text
+}
+
+fn log_host_extra(origin: &str, http_status: Option<u16>) -> Map<String, Value> {
+    let mut extra = Map::new();
+    if let Some(status) = http_status {
+        extra.insert("http_status".to_string(), json!(status));
+    }
+    extra.insert("log_host".to_string(), json!(origin));
+    extra
+}
+
+/// Fetch the log GitHub redirected to, with nothing but a `user-agent`.
+fn download_log(link: &mut Link<'_>, target: &LogTarget<'_>) -> Result<Download, Response> {
+    let origin = &target.origin;
+    let download =
+        match link
+            .transport
+            .download(target.url, &download_headers(), LOG_DOWNLOAD_WINDOW_BYTES)
+        {
+            Ok(download) => download,
+            Err(DownloadError::Denied) => {
+                return Err(failure(
+                    kind::LOG_HOST_NOT_ALLOWED,
+                    format!(
+                        "murmur refused the job log download from {origin}: GitHub keeps job logs \
+                     on that host, and it is not in this entry's network allow-list. Add \
+                     {origin} to the tool-github entry's capabilities.network.allow and to the \
+                     capsule's capabilities.network.allow; murmur matches hosts exactly, so each \
+                     log host GitHub redirects to needs its own entry"
+                    ),
+                    log_host_extra(origin, None),
+                ))
+            }
+            Err(DownloadError::Failed(text)) => {
+                return Err(failure(
+                    kind::TRANSPORT_ERROR,
+                    format!(
+                        "the job log download from {origin} failed: {}",
+                        scrub_log_url(&text, target)
+                    ),
+                    log_host_extra(origin, None),
+                ))
+            }
+        };
+    let status = download.status;
+    if (300..400).contains(&status) {
+        return Err(failure(
+            kind::UPSTREAM_ERROR,
+            format!(
+                "the log host {origin} answered HTTP {status}, another redirect; tool-github \
+                 follows one redirect only, GitHub's to the log host"
+            ),
+            log_host_extra(origin, Some(status)),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(failure(
+            kind::UPSTREAM_ERROR,
+            format!(
+                "the log host {origin} answered HTTP {status}; the signed URL GitHub gave may \
+                 have expired, so ask for the log again"
+            ),
+            log_host_extra(origin, Some(status)),
+        ));
+    }
+    Ok(download)
+}
+
+/// `job_log`: one GET through the call's route, then at most one download of the log host
+/// GitHub redirects to, outside the gateway and with no token.
+fn job_log(repo: &str, input: JobLogInput, transport: &mut Link<'_>) -> Result<Response, Response> {
+    let path = github::job_logs_path(repo, input.job_id);
+    let (reply, sent) = send_raw(transport, "GET", &path, None)?;
+    let (log, log_host, bytes_total) = match reply.status {
+        200..=299 => {
+            // GitHub can answer with the log itself; it is plain text, never JSON.
+            let mut buffer = job_log_text::TailBuffer::new(LOG_DOWNLOAD_WINDOW_BYTES);
+            buffer.push(&reply.body);
+            let (tail, bytes_total, newlines_total) = buffer.finish();
+            let log = job_log_text::cut_log(&tail, bytes_total, newlines_total, input.tail_lines);
+            (log, None, bytes_total)
+        }
+        300..=399 => {
+            let target = log_target(reply.location.as_deref(), reply.status)?;
+            let download = download_log(transport, &target)?;
+            let log = job_log_text::cut_log(
+                &download.tail,
+                download.bytes_total,
+                download.newlines_total,
+                input.tail_lines,
+            );
+            (log, Some(target.origin), download.bytes_total)
+        }
+        status => {
+            let reply = parse_reply(transport, reply, sent)?;
+            if status == 410 {
+                let message = reply
+                    .body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<no message>");
+                let mut extra = Map::new();
+                extra.insert("http_status".to_string(), json!(status));
+                return Err(with_record(
+                    failure(
+                        kind::NOT_FOUND,
+                        format!(
+                            "GitHub answered HTTP 410: {message}; the log of job {} expired or \
+                             was deleted",
+                            input.job_id
+                        ),
+                        extra,
+                    ),
+                    &reply,
+                ));
+            }
+            return Err(refusal(&reply));
+        }
+    };
+
+    let from = log_host.as_deref().unwrap_or("GitHub");
+    let summary = if log.truncated {
+        format!(
+            "job {} log from {from}, cut to the last {} of {} lines ({bytes_total} bytes in all)",
+            input.job_id, log.lines_returned, log.lines_total
+        )
+    } else {
+        format!(
+            "job {} log from {from}: {} lines ({bytes_total} bytes)",
+            input.job_id, log.lines_total
+        )
+    };
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("job_id".to_string(), json!(input.job_id));
+    data.insert("log".to_string(), json!(log.text));
+    data.insert("truncated".to_string(), json!(log.truncated));
+    data.insert("lines_total".to_string(), json!(log.lines_total));
+    data.insert("lines_returned".to_string(), json!(log.lines_returned));
+    data.insert("bytes_total".to_string(), json!(bytes_total));
+    data.insert("log_host".to_string(), json!(log_host));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: Value::Object(data).to_string(),
+        metadata: read_metadata(format!("github:{repo}:actions:job:{}", input.job_id)),
+    })
+}
+
+/// `run_rerun_failed`: one POST, if `allow_rerun` allows it.
+fn run_rerun_failed(
+    config: &Config,
+    repo: &str,
+    input: RunRerunInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    if !config.allow_rerun {
+        return Err(failure(
+            kind::OPERATION_NOT_ALLOWED,
+            "this tool's config: does not set allow_rerun: true".to_string(),
+            Map::new(),
+        ));
+    }
+    let path = github::rerun_failed_jobs_path(repo, input.run_id);
+    let reply = send(transport, "POST", &path, Some(&json!({})))?;
+    if !(200..300).contains(&reply.status) {
+        return Err(refusal(&reply));
+    }
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("run_id".to_string(), json!(input.run_id));
+    data.insert("rerun_requested".to_string(), json!(true));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary: format!(
+            "asked GitHub to rerun the failed jobs of run {} on {repo}",
+            input.run_id
+        ),
+        data: Value::Object(data).to_string(),
+        metadata: vec![
+            ("state_effect".to_string(), "mutate".to_string()),
+            (
+                "resource_id".to_string(),
+                format!("github:{repo}:actions:run:{}", input.run_id),
+            ),
+        ],
+    })
 }
 
 /// `response` with `key` added to its `data` object.

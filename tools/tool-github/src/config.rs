@@ -106,6 +106,8 @@ pub struct Config {
     /// [`crate::SUGGESTED_ENDPOINT`].
     pub api_url: String,
     pub allow_merge: bool,
+    /// `run_rerun_failed` is refused with `operation_not_allowed` unless this is `true`.
+    pub allow_rerun: bool,
     pub merge_methods: Vec<MergeMethod>,
     pub allow_force_push: bool,
     pub allow_push_default_branch: bool,
@@ -208,6 +210,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     let api_url = api_url_field(&raw, !owners.is_empty())?;
 
     let allow_merge = bool_field(&raw, "allow_merge")?.unwrap_or(false);
+    let allow_rerun = bool_field(&raw, "allow_rerun")?.unwrap_or(false);
     let allow_force_push = bool_field(&raw, "allow_force_push")?.unwrap_or(false);
     let allow_push_default_branch = bool_field(&raw, "allow_push_default_branch")?.unwrap_or(false);
     let pr_footer = pr_footer_field(&raw)?;
@@ -235,6 +238,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         "owners",
         "api_url",
         "allow_merge",
+        "allow_rerun",
         "merge_methods",
         "allow_force_push",
         "allow_push_default_branch",
@@ -252,6 +256,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         owners,
         api_url,
         allow_merge,
+        allow_rerun,
         merge_methods,
         allow_force_push,
         allow_push_default_branch,
@@ -444,33 +449,17 @@ fn check_api_url(url: &str) -> Result<(), String> {
     let Some((host, port)) = split_host_port(authority) else {
         return refuse("its host or port is malformed");
     };
-    if let Some(port) = port {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().is_err()
-        {
-            return refuse("its port is not a number from 0 to 65535");
-        }
+    if port.is_some_and(|port| parse_port(port).is_none()) {
+        return refuse("its port is not a number from 0 to 65535");
     }
     if host.is_empty() {
         return refuse("it has no host");
     }
     if secure {
-        let valid = if let Some(inner) = host.strip_prefix('[') {
-            inner.strip_suffix(']').is_some_and(|ip| {
-                !ip.is_empty()
-                    && ip
-                        .bytes()
-                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            })
-        } else {
-            host.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        };
-        if !valid {
+        if !is_valid_host(host) {
             return refuse("its host is malformed");
         }
-    } else if !["localhost", "127.0.0.1", "[::1]"].contains(&host.to_ascii_lowercase().as_str()) {
+    } else if !is_loopback_host(host) {
         return refuse("plain http:// is accepted only to localhost, 127.0.0.1 or [::1]");
     }
     Ok(())
@@ -478,7 +467,7 @@ fn check_api_url(url: &str) -> Result<(), String> {
 
 /// `host[:port]`, with a bracketed IPv6 host kept in its brackets. `None` when a bracket is
 /// unbalanced or junk follows it.
-fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+pub(crate) fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     if authority.starts_with('[') {
         let end = authority.find(']')?;
         let (host, rest) = authority.split_at(end + 1);
@@ -492,6 +481,38 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
             None => Some((authority, None)),
         }
     }
+}
+
+/// A port written as digits, from 0 to 65535.
+pub(crate) fn parse_port(port: &str) -> Option<u16> {
+    port.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse().ok())
+        .flatten()
+}
+
+/// A DNS name or IPv4 address, or an IPv6 literal in its brackets.
+pub(crate) fn is_valid_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[') {
+        inner.strip_suffix(']').is_some_and(|ip| {
+            !ip.is_empty()
+                && ip
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        })
+    } else {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    }
+}
+
+/// The hosts plain `http://` is accepted to.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|loopback| host.eq_ignore_ascii_case(loopback))
 }
 
 fn bool_field(raw: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
@@ -652,6 +673,24 @@ mod tests {
         assert!(config.merge_methods.is_empty());
         assert_eq!(config.pr_footer, None);
         assert_eq!(config.merge_trailer, None);
+    }
+
+    #[test]
+    fn allow_rerun_defaults_to_false_and_must_be_a_boolean() {
+        assert!(!parse_config(&minimal().to_string()).unwrap().allow_rerun);
+        let mut value = minimal();
+        value["allow_rerun"] = Value::from(true);
+        assert!(parse_config(&value.to_string()).unwrap().allow_rerun);
+        value["allow_rerun"] = Value::from(false);
+        assert!(!parse_config(&value.to_string()).unwrap().allow_rerun);
+        for bad in [Value::from("true"), Value::from(1), serde_json::json!([])] {
+            value["allow_rerun"] = bad.clone();
+            let err = parse_config(&value.to_string()).unwrap_err();
+            assert!(
+                err.starts_with("allow_rerun must be a boolean"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]
