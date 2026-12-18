@@ -3033,6 +3033,7 @@ dependencies = [
  "serde_norway",
  "sha1",
  "tempfile",
+ "tiktoken-rs",
  "tool-github",
  "wasip2",
  "wasmtime",

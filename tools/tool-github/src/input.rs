@@ -170,6 +170,25 @@ pub fn parse_input(data: &str) -> Result<Input, String> {
     parse_request(data).map(|request| request.input)
 }
 
+/// Every op name `parse_request` accepts, in the order the unknown-op refusal lists them. The
+/// manifest's `op` enum and its description name exactly these (`tests/definition_budget.rs`).
+pub const OPS: &[&str] = &[
+    "push",
+    "fetch",
+    "pr_create",
+    "pr_view",
+    "pr_list",
+    "pr_merge",
+    "pr_edit",
+    "run_list",
+    "run_jobs",
+    "job_log",
+    "run_rerun_failed",
+    "pr_close",
+    "branch_delete",
+    "pr_enqueue",
+];
+
 /// Parse the tool input with the `repo` field every op accepts. The `Err` string is the
 /// agent-facing `invalid_input` message.
 pub fn parse_request(data: &str) -> Result<Request, String> {
@@ -205,9 +224,8 @@ pub fn parse_request(data: &str) -> Result<Request, String> {
         "branch_delete" => parse_branch_delete(map).map(Input::BranchDelete),
         "pr_enqueue" => parse_pr_enqueue(map).map(Input::PrEnqueue),
         other => Err(format!(
-            "\"op\" must be one of push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, \
-             run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, pr_enqueue, \
-             got {other:?}"
+            "\"op\" must be one of {}, got {other:?}",
+            OPS.join(", ")
         )),
     }?;
     Ok(Request { repo, input })
@@ -264,15 +282,24 @@ fn require_number(map: &mut Map<String, Value>, key: &str) -> Result<u64, String
     }
 }
 
-fn reject_unknown(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+/// Refuse the first field of `map` outside `allowed`, naming it and `op` and listing the fields
+/// `op` takes, `repo` last (it was taken before this check runs).
+fn reject_unknown(map: &Map<String, Value>, op: &str, allowed: &[&str]) -> Result<(), String> {
     if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(format!("'{key}' is not a recognised field for this op"));
+        return Err(format!(
+            "'{key}' is not a field of {op}; {op} takes {}, repo",
+            allowed.join(", ")
+        ));
     }
     Ok(())
 }
 
 fn parse_push(mut map: Map<String, Value>) -> Result<PushInput, String> {
-    reject_unknown(&map, &["repo_path", "head_sha", "remote_branch", "force"])?;
+    reject_unknown(
+        &map,
+        "push",
+        &["repo_path", "head_sha", "remote_branch", "force"],
+    )?;
     Ok(PushInput {
         repo_path: take_string(&mut map, "repo_path")?.unwrap_or_else(|| ".".to_string()),
         head_sha: require_sha(&mut map, "head_sha")?,
@@ -306,7 +333,7 @@ fn take_ref_name(map: &mut Map<String, Value>, key: &str) -> Result<Option<Strin
 }
 
 fn parse_fetch(mut map: Map<String, Value>) -> Result<FetchInput, String> {
-    reject_unknown(&map, &["repo_path", "branch", "remote"])?;
+    reject_unknown(&map, "fetch", &["repo_path", "branch", "remote"])?;
     Ok(FetchInput {
         repo_path: take_string(&mut map, "repo_path")?.unwrap_or_else(|| ".".to_string()),
         branch: take_ref_name(&mut map, "branch")?,
@@ -355,6 +382,7 @@ fn take_body(map: &mut Map<String, Value>) -> Result<Option<BodySource>, String>
 fn parse_pr_create(mut map: Map<String, Value>) -> Result<PrCreateInput, String> {
     reject_unknown(
         &map,
+        "pr_create",
         &["title", "body", "body_file", "head", "base", "draft"],
     )?;
     Ok(PrCreateInput {
@@ -367,14 +395,14 @@ fn parse_pr_create(mut map: Map<String, Value>) -> Result<PrCreateInput, String>
 }
 
 fn parse_pr_view(mut map: Map<String, Value>) -> Result<PrViewInput, String> {
-    reject_unknown(&map, &["number"])?;
+    reject_unknown(&map, "pr_view", &["number"])?;
     Ok(PrViewInput {
         number: require_number(&mut map, "number")?,
     })
 }
 
 fn parse_pr_list(mut map: Map<String, Value>) -> Result<PrListInput, String> {
-    reject_unknown(&map, &["state", "head", "base"])?;
+    reject_unknown(&map, "pr_list", &["state", "head", "base"])?;
     Ok(PrListInput {
         state: take_string(&mut map, "state")?,
         head: take_string(&mut map, "head")?,
@@ -383,7 +411,11 @@ fn parse_pr_list(mut map: Map<String, Value>) -> Result<PrListInput, String> {
 }
 
 fn parse_pr_merge(mut map: Map<String, Value>) -> Result<PrMergeInput, String> {
-    reject_unknown(&map, &["number", "method", "expected_head_sha", "message"])?;
+    reject_unknown(
+        &map,
+        "pr_merge",
+        &["number", "method", "expected_head_sha", "message"],
+    )?;
     Ok(PrMergeInput {
         number: require_number(&mut map, "number")?,
         method: take_string(&mut map, "method")?,
@@ -393,7 +425,7 @@ fn parse_pr_merge(mut map: Map<String, Value>) -> Result<PrMergeInput, String> {
 }
 
 fn parse_pr_edit(mut map: Map<String, Value>) -> Result<PrEditInput, String> {
-    reject_unknown(&map, &["number", "title", "body", "body_file"])?;
+    reject_unknown(&map, "pr_edit", &["number", "title", "body", "body_file"])?;
     let number = require_number(&mut map, "number")?;
     let title = take_string(&mut map, "title")?;
     let body = take_body(&mut map)?;
@@ -408,21 +440,21 @@ fn parse_pr_edit(mut map: Map<String, Value>) -> Result<PrEditInput, String> {
 }
 
 fn parse_run_list(mut map: Map<String, Value>) -> Result<RunListInput, String> {
-    reject_unknown(&map, &["head_sha"])?;
+    reject_unknown(&map, "run_list", &["head_sha"])?;
     Ok(RunListInput {
         head_sha: require_sha(&mut map, "head_sha")?,
     })
 }
 
 fn parse_run_jobs(mut map: Map<String, Value>) -> Result<RunJobsInput, String> {
-    reject_unknown(&map, &["run_id"])?;
+    reject_unknown(&map, "run_jobs", &["run_id"])?;
     Ok(RunJobsInput {
         run_id: require_number(&mut map, "run_id")?,
     })
 }
 
 fn parse_job_log(mut map: Map<String, Value>) -> Result<JobLogInput, String> {
-    reject_unknown(&map, &["job_id", "tail_lines"])?;
+    reject_unknown(&map, "job_log", &["job_id", "tail_lines"])?;
     let job_id = require_number(&mut map, "job_id")?;
     // `0` was dropped as absent with every other empty value, so it reads as the default.
     let tail_lines = match map.remove("tail_lines") {
@@ -440,14 +472,14 @@ fn parse_job_log(mut map: Map<String, Value>) -> Result<JobLogInput, String> {
 }
 
 fn parse_run_rerun_failed(mut map: Map<String, Value>) -> Result<RunRerunInput, String> {
-    reject_unknown(&map, &["run_id"])?;
+    reject_unknown(&map, "run_rerun_failed", &["run_id"])?;
     Ok(RunRerunInput {
         run_id: require_number(&mut map, "run_id")?,
     })
 }
 
 fn parse_pr_close(mut map: Map<String, Value>) -> Result<PrCloseInput, String> {
-    reject_unknown(&map, &["number", "comment"])?;
+    reject_unknown(&map, "pr_close", &["number", "comment"])?;
     Ok(PrCloseInput {
         number: require_number(&mut map, "number")?,
         comment: take_string(&mut map, "comment")?,
@@ -455,7 +487,7 @@ fn parse_pr_close(mut map: Map<String, Value>) -> Result<PrCloseInput, String> {
 }
 
 fn parse_branch_delete(mut map: Map<String, Value>) -> Result<BranchDeleteInput, String> {
-    reject_unknown(&map, &["branch"])?;
+    reject_unknown(&map, "branch_delete", &["branch"])?;
     Ok(BranchDeleteInput {
         branch: take_ref_name(&mut map, "branch")?
             .ok_or_else(|| "\"branch\" is required".to_string())?,
@@ -463,7 +495,7 @@ fn parse_branch_delete(mut map: Map<String, Value>) -> Result<BranchDeleteInput,
 }
 
 fn parse_pr_enqueue(mut map: Map<String, Value>) -> Result<PrEnqueueInput, String> {
-    reject_unknown(&map, &["number", "expected_head_sha"])?;
+    reject_unknown(&map, "pr_enqueue", &["number", "expected_head_sha"])?;
     Ok(PrEnqueueInput {
         number: require_number(&mut map, "number")?,
         expected_head_sha: require_sha(&mut map, "expected_head_sha")?,
@@ -592,9 +624,69 @@ mod tests {
     }
 
     #[test]
+    fn every_name_in_ops_parses_as_a_known_op() {
+        for op in OPS {
+            // A known op with no fields either parses or names a missing field; only an unknown
+            // one gets the op-list refusal.
+            if let Err(err) = parse_input(&format!(r#"{{"op":"{op}"}}"#)) {
+                assert!(!err.starts_with("\"op\" must be one of"), "{op}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_outside_ops_is_refused_listing_every_op() {
+        let err = parse_input(r#"{"op":"pr_veiw","number":1}"#).unwrap_err();
+        assert_eq!(
+            err,
+            format!("\"op\" must be one of {}, got \"pr_veiw\"", OPS.join(", "))
+        );
+        for op in OPS {
+            assert!(err.contains(&format!(" {op},")), "{op} missing from {err}");
+        }
+    }
+
+    /// The fields each op takes, as its unknown-field refusal lists them (`repo` last).
+    fn takes(op: &str) -> &'static str {
+        match op {
+            "push" => "repo_path, head_sha, remote_branch, force, repo",
+            "fetch" => "repo_path, branch, remote, repo",
+            "pr_create" => "title, body, body_file, head, base, draft, repo",
+            "pr_view" => "number, repo",
+            "pr_list" => "state, head, base, repo",
+            "pr_merge" => "number, method, expected_head_sha, message, repo",
+            "pr_edit" => "number, title, body, body_file, repo",
+            "run_list" => "head_sha, repo",
+            "run_jobs" | "run_rerun_failed" => "run_id, repo",
+            "job_log" => "job_id, tail_lines, repo",
+            "pr_close" => "number, comment, repo",
+            "branch_delete" => "branch, repo",
+            "pr_enqueue" => "number, expected_head_sha, repo",
+            other => panic!("no field list for {other}"),
+        }
+    }
+
+    fn unknown_field(field: &str, op: &str) -> String {
+        format!("'{field}' is not a field of {op}; {op} takes {}", takes(op))
+    }
+
+    #[test]
     fn rejects_an_unknown_field() {
         let err = parse_input(r#"{"op":"pr_view","number":1,"extra":true}"#).unwrap_err();
-        assert!(err.contains("extra"), "{err}");
+        assert_eq!(
+            err,
+            "'extra' is not a field of pr_view; pr_view takes number, repo"
+        );
+        let err = parse_input(r#"{"op":"pr_view","number":1,"title":"x"}"#).unwrap_err();
+        assert_eq!(
+            err,
+            "'title' is not a field of pr_view; pr_view takes number, repo"
+        );
+        let err = parse_input(r#"{"op":"fetch","force":true}"#).unwrap_err();
+        assert_eq!(
+            err,
+            "'force' is not a field of fetch; fetch takes repo_path, branch, remote, repo"
+        );
     }
 
     /// Every `input_schema` property, as a strict-mode model sends it on every call.
@@ -673,10 +765,7 @@ mod tests {
             let mut input = serde_json::json!({"op": "fetch"});
             input[field] = value;
             let err = parse_input(&strict_form(input)).unwrap_err();
-            assert_eq!(
-                err,
-                format!("'{field}' is not a recognised field for this op")
-            );
+            assert_eq!(err, unknown_field(field, "fetch"));
         }
     }
 
@@ -789,9 +878,10 @@ mod tests {
         ] {
             let mut input = input;
             input["body_file"] = serde_json::json!("x");
+            let op = input["op"].as_str().unwrap();
             assert_eq!(
                 parse_input(&input.to_string()).unwrap_err(),
-                "'body_file' is not a recognised field for this op",
+                unknown_field("body_file", op),
                 "{input}"
             );
         }
@@ -924,9 +1014,10 @@ mod tests {
             } else {
                 serde_json::json!(5)
             });
+            let op = input["op"].as_str().unwrap();
             assert_eq!(
                 parse_input(&input.to_string()).unwrap_err(),
-                format!("'{foreign}' is not a recognised field for this op"),
+                unknown_field(foreign, op),
                 "{input}"
             );
         }
@@ -1001,9 +1092,10 @@ mod tests {
         ] {
             let mut input = input;
             input["comment"] = serde_json::json!("x");
+            let op = input["op"].as_str().unwrap();
             assert_eq!(
                 parse_input(&input.to_string()).unwrap_err(),
-                "'comment' is not a recognised field for this op",
+                unknown_field("comment", op),
                 "{input}"
             );
         }
@@ -1013,7 +1105,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            "'expected_head_sha' is not a recognised field for this op"
+            "'expected_head_sha' is not a field of pr_close; pr_close takes number, comment, repo"
         );
     }
 

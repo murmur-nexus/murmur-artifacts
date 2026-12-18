@@ -1,243 +1,17 @@
 name: tool-github
-version: 0.16.0
+version: 0.17.0
 runtime: tool
 implementation: wasm
 description: |
-  Push a local commit range to GitHub, byte-reproducing each commit so the remote branch
-  lands on the identical local SHA, fetch a remote branch back the same way, open, edit,
-  inspect, list, merge and close pull requests against the repos the operator pinned, add one to
-  its merge queue, delete a branch, and watch CI: list a commit's GitHub Actions runs and a
-  run's jobs, read a job's log and rerun a run's failed jobs. The GitHub
-  token is bound by the operator and attached by the runtime's credential gateway; this tool
-  never holds it. Only a repo owner the operator maps to an environment variable uses that
-  variable's token instead, which this tool sends directly to GitHub.
-
-  Input is {"op": "push"|"fetch"|"pr_create"|"pr_edit"|"pr_view"|"pr_list"|"pr_merge"|
-  "run_list"|"run_jobs"|"job_log"|"run_rerun_failed"|"pr_close"|"branch_delete"|"pr_enqueue", ...}:
-
-    push       {repo_path?, head_sha, remote_branch, force?}  -> {remote_branch, head_sha, created, objects_uploaded}
-    fetch      {repo_path?, branch?, remote?}  -> {branch, remote_ref, head_sha, previous_sha, objects_written}
-    pr_create  {title, body? | body_file?, head, base, draft?}  -> {number, url, head_sha, body_file?, body_bytes?, body_verified?}
-    pr_edit    {number, title?, body? | body_file?}  -> {number, url, head_sha, state, body_file?, body_bytes?, body_verified?}
-    pr_view    {number}  -> {number, state, merged, merged_at, mergeable, mergeable_state, draft, head_sha, head_ref, base_ref, title, body, url, checks, reviews, comments, unverified_commits, missing}
-    pr_list    {state?, head?, base?}  -> {prs: [{number, state, title, head_ref, base_ref, head_sha, merged, merged_at, url}]}
-    pr_merge   {number, expected_head_sha, method?, message?}  -> {merged, merge_sha, trailer, identity?}
-    run_list   {head_sha}  -> {head_sha, total_count, runs: [{id, name, workflow_id, event, status, conclusion, head_sha, head_branch, run_attempt, url, created_at, updated_at}]}
-    run_jobs   {run_id}  -> {run_id, total_count, jobs: [{id, name, status, conclusion, started_at, completed_at, url, failed_steps: [{number, name, conclusion}]}]}
-    job_log    {job_id, tail_lines?}  -> {job_id, log, truncated, lines_total, lines_returned, bytes_total, log_host}
-    run_rerun_failed {run_id}  -> {run_id, rerun_requested}
-    pr_close   {number, comment?}  -> {number, url, state, head_ref, head_sha, already_closed, comment_url}
-    branch_delete {branch}  -> {branch, deleted, head_sha}
-    pr_enqueue {number, expected_head_sha}  -> {number, url, head_sha, queued, position, queue_state, enqueued_at}
-
-  Every op also takes repo: the pinned repo the call is for, as owner/name (any case). It is
-  required when config: pins more than one repo, and optional with one; a repo that is not
-  pinned is refused with repo_not_allowed, before anything is sent.
-
-  A field set to "", 0, false or null counts as absent, so a caller that sends every
-  property on every call (empty for the ones it does not use) sends the same request as one
-  that sends only the op's own fields; number: 0 is refused as a missing number. A field
-  outside the op's own list that holds any other value is refused with invalid_input.
-
-  repo_path is the local repository's directory relative to the workdir ("." by default). Any
-  self-contained repository works, a shallow clone (git clone --depth 1) included.
-
-  A push reads both loose objects and packfiles (including delta-compressed blobs, whichever
-  pack their base lives in). It uploads only what GitHub lacks: the walk back from head_sha
-  stops at the first commit GitHub already has, so history already there (a signed merge
-  GitHub made included) is never re-sent. A shallow clone pushes as long as GitHub already
-  has the history behind its shallow boundary. A signed commit GitHub does not have yet, or a
-  tree with a gitlink, is refused with invalid_input, naming the object, before anything is
-  uploaded; a repository this tool cannot fully account for (a git-alternates repo, a pack
-  file with no matching index, an object in neither store, or a pack set too large to read
-  into memory) is refused with repo_unreadable, before any of it is read. A non-fast-forward
-  push is refused with conflict unless force: true is given and this entry's config: sets
-  allow_force_push: true. Pushing the repo's default branch is refused with
-  operation_not_allowed unless config: sets allow_push_default_branch: true.
-
-  fetch is git fetch for one branch (the repo's default branch when branch is omitted): it
-  writes the commits the branch gained and their new trees and blobs as loose objects, then
-  points refs/remotes/<remote>/<branch> (remote defaults to origin) at its tip. The walk back
-  from the tip follows every parent of a merge and stops at any commit the repository holds
-  and at a shallow clone's boundary; a fetched commit whose parents all lie below that
-  boundary is added to .git/shallow, and a merge with one parent below it fetches that parent
-  too. It never touches a local branch, the index or the working tree.
-  Each object is rebuilt from GitHub's API and written only if it hashes to the sha GitHub
-  named (response_invalid otherwise); the ref moves only after every object is written. A
-  blob over about 6 MB exceeds the response size this tool reads.
-
-  pr_create's draft: true opens the pull request as a draft; false or omitted opens it ready
-  for review. head is a branch of the pinned repo; a head naming another owner's fork is
-  refused with repo_not_allowed. The body is sent as given unless config: sets pr_footer.
-
-  state is GitHub's own open or closed, in pr_view and in every pr_list item: a merged pull
-  request is state closed with merged true and merged_at its merge time, one closed without
-  merging is closed with merged false and merged_at null. pr_list sends one request however
-  many pull requests it returns; GitHub has no merged filter, so list state closed and read
-  merged. pr_view's summary says "PR #<n> is merged" for a merged pull request.
-
-  pr_view reads the pull request, then five optional parts, each with its own permission:
-  reviews ([{user, state}]; Pull requests: read); the head commit's check runs (Checks: read,
-  which a fine-grained token cannot hold, so never read on a private repo with one) and its
-  commit statuses (Commit statuses: read), together in checks as [{name, kind, status,
-  conclusion}] with kind check_run first, then kind status (a pending status is status pending
-  with conclusion null, any other is status completed with its state as the conclusion);
-  comments, the conversation comments oldest first as [{user, body, created_at}], at most
-  1000 (Pull requests: read); and unverified_commits, how many of the pull request's commits
-  (at most 250) have no verified signature (Pull requests: read). A part whose request is
-  refused or fails adds {field, error_kind, message, http_status?, needs} to missing (always
-  present, [] when complete) instead of failing the call: reviews, comments and
-  unverified_commits are then null, and checks holds whichever of its two parts was read,
-  null only when neither was. missing, not checks: null, says whether checks is complete; with
-  a fine-grained token and Commit statuses: read, checks holds the statuses and missing names
-  the check runs. A failure reading the pull request itself still fails the call.
-  mergeable_state (clean, unstable, blocked, dirty, behind, draft, has_hooks, unknown) needs no
-  extra permission and summarises the checks.
-
-  pr_edit changes an existing pull request's title, body or both with one PATCH carrying only
-  the fields given; it needs number and at least one of title, body, body_file, and the same
-  token permission as pr_create (Pull requests: write). A PR that does not exist is not_found.
-
-  body_file (pr_create and pr_edit) names a file in this tool's folder (the work folder, or the
-  entry's capabilities.filesystem.scope) whose bytes are sent as the body, so a long body never
-  passes through the model: a BOM, CRLF, trailing spaces and the final newline (present or
-  absent) are all kept, and only pr_footer is ever added. It is refused with invalid_input,
-  before anything is sent, when it is an absolute path, has a ".." component anywhere, comes
-  with a non-empty body, does not exist or is not a regular file, is over 1 MiB (1048576
-  bytes), is empty, or is not valid UTF-8. GitHub's own 65536-character limit comes back as
-  upstream_error with its errors list. When the body came from body_file, the body in GitHub's
-  reply is compared byte for byte with the body sent: a match adds body_file, body_bytes (the
-  length sent) and body_verified: true; any difference is body_mismatch, with number, url,
-  body_file, sent_bytes, stored_bytes and first_difference (the first differing byte offset).
-  The PR exists then, but its body is not the file: retry with pr_edit, and do not merge it. An
-  inline body is never verified.
-
-  pr_merge is refused with operation_not_allowed unless config: sets allow_merge: true and
-  lists the method under merge_methods; method defaults to the first one listed.
-  expected_head_sha is the PR head the caller last saw (from pr_view): if the PR has moved
-  since, GitHub refuses the merge and the tool returns head_moved. A PR GitHub cannot merge
-  is not_mergeable. The commit message is the caller's message, else GitHub's own, unless
-  config: sets merge_trailer; rebase never carries a message or a trailer.
-
-  pr_close is refused with operation_not_allowed, before anything is sent, unless config: sets
-  allow_close_pr: true. It reads the pull request first: one already closed without merging
-  returns already_closed: true and writes nothing, and a merged one is conflict. Otherwise it
-  posts comment, when given, as a conversation comment (sent as given; pr_footer is never
-  added), then closes the pull request; comment_url is the comment's URL, or null. A comment
-  GitHub refuses stops the call before the close; a close GitHub refuses after the comment
-  posted adds comment_url to the failure. It needs Pull requests: read and write.
-
-  branch_delete is refused with operation_not_allowed, before anything is sent, unless config:
-  sets allow_delete_branch: true. It never deletes the repo's default branch, whatever config:
-  says (allow_push_default_branch included): it reads the repo, and a branch equal to the
-  default branch ignoring case is refused with operation_not_allowed before anything else is
-  sent. It then reads the branch and deletes it, returning the SHA it held as head_sha. A branch
-  that does not exist is deleted: false with head_sha: null, not an error. It needs Contents:
-  read and write.
-
-  pr_enqueue adds a pull request to its base branch's merge queue. It is gated by allow_merge:
-  true alone, the same key as pr_merge, and merge_methods is not consulted: the queue's own
-  ruleset picks the method. It reads the pull request: a closed or merged one is conflict, and a
-  head other than expected_head_sha (the head the caller last saw in pr_view) is head_moved,
-  naming both SHAs; neither sends the mutation. It then sends GraphQL's enqueuePullRequest with
-  that head as expectedHeadOid. GitHub's errors type FORBIDDEN is upstream_forbidden, NOT_FOUND
-  is not_found, and any other is not_mergeable with GitHub's text: a base branch with no merge
-  queue refuses it, and pr_merge merges such a pull request directly. position, queue_state
-  (QUEUED, AWAITING_CHECKS, MERGEABLE, LOCKED or UNMERGEABLE) and enqueued_at are GitHub's. It
-  needs Pull requests: read and write.
-
-  With config: commit_identity set, a merge or squash commit is built by the tool itself
-  through GitHub's Git Data API from the merge GitHub computed for the PR, authored and
-  committed by that identity and carrying the merge_trailer, and the base branch is
-  fast-forwarded to it; a squash first points the PR's head branch at the squashed commit, so
-  GitHub records the PR as merged. That commit is unsigned, and a protected base branch
-  (required reviews, required signed commits) refuses it. The PR opener, who merged the PR
-  and every pushed ref update stay the token owner's, and rebase and push never apply the
-  identity. The output's identity is {name, email} on a commit built that way and null on a
-  rebase; without commit_identity there is no identity key. A squash that fails after its
-  head branch was rewritten adds head_sha, the squashed commit the head now holds.
-
-  run_list returns the workflow runs for one commit, newest first, at most 100 (total_count is
-  GitHub's count of all of them); conclusion is null until a run completes. run_jobs returns
-  the jobs of a run's latest attempt, at most 100; failed_steps lists the steps that ended
-  failure, timed_out or cancelled, [] when none did. run_rerun_failed asks GitHub to rerun a
-  run's failed jobs (and the jobs that depend on them); it is refused with
-  operation_not_allowed, before anything is sent, unless config: sets allow_rerun: true.
-  run_list, run_jobs and job_log need the token permission Actions: read; run_rerun_failed
-  needs Actions: read and write.
-
-  job_log returns a job's log as text, cut to its last tail_lines lines (default 500, at most
-  5000) and to at most 65536 bytes, always keeping the end: whole lines are dropped from the
-  front, and one line alone over the cap keeps its last bytes. A cut log starts with a marker
-  line, "[tool-github: <cut> lines cut, showing the last <M> of <T> lines]", and truncated is
-  true. lines_total and bytes_total count the whole log. Colour codes and other terminal escape
-  sequences (CSI, OSC, other ESC sequences) and a leading byte order mark are removed, a CR
-  before an LF is dropped, and bytes that are not valid UTF-8 read as U+FFFD.
-
-  GitHub answers the log request with a redirect to a signed URL on its results storage
-  (https://productionresultssa<N>.blob.core.windows.net on 2026-12-17, N varying per run). The
-  tool follows that one redirect itself, outside the gateway, sending only user-agent:
-  tool-github: never the token or a GitHub header. It follows an absolute https:// Location, or
-  http:// to loopback; a missing or relative Location, plain http to any other host, userinfo or
-  another scheme is response_invalid, and a second redirect is never followed. Only log_host,
-  the scheme and host (and a non-default port), appears in a result; the signed URL's path and
-  query never do. murmur checks the download against the entry's capabilities.network.allow,
-  and matches hosts exactly, so the operator lists each storage host
-  (https://productionresultssa0.blob.core.windows.net and so on) in the tool-github entry's
-  capabilities.network.allow and in the capsule's. A host that is not listed fails with
-  log_host_not_allowed, naming the host to add. The gateway calls are unchanged, and the storage
-  host receives no token.
-
-  The operator binds the token on this tool's entry, never in config:
-
-      artifacts:
-        - name: murmur/tool-github
-          runtime: tool
-          gateway:
-            endpoint: https://api.github.com
-            api_key: ${GITHUB_TOKEN}
-          capabilities:
-            network:
-              allow: []
-          config:
-            config_version: 1
-            repo: owner/name
-            allow_merge: true
-            merge_methods: [squash]
-            allow_rerun: false
-            allow_close_pr: false
-            allow_delete_branch: false
-            allow_force_push: false
-            allow_push_default_branch: false
-
-  and stores it with `mur config set -g credentials.GITHUB_TOKEN <token>`. The calls are
-  brokered but not metered by murmur. The config: block (config_version: 1) requires repo
-  ("owner/name") and additionally sets allow_merge (pr_merge and pr_enqueue are refused unless
-  true), merge_methods, allow_rerun (run_rerun_failed is refused unless true), allow_close_pr
-  (pr_close is refused unless true), allow_delete_branch (branch_delete is refused unless true;
-  never the default branch), allow_force_push,
-  allow_push_default_branch, pr_footer (a line appended to every PR body this tool opens or
-  edits; unset or false appends nothing) and merge_trailer (a "Key: value" trailer appended to
-  every merge or squash commit message; unset or false appends nothing) and commit_identity
-  ({name, email}: the author and committer of every merge or squash commit pr_merge makes;
-  unset or false leaves those commits to GitHub's merge endpoint). A credential-shaped key in
-  it is refused. Instead of repo, repos: [owner/name, ...] pins several repos; owners: {owner:
-  VARIABLE} sends that owner's calls directly to api_url (default the GitHub API) with the
-  token in that environment variable, which the capsule's capabilities.env.allow must list.
-
-  A failure returns {ok: false, error_kind, message, ...} where error_kind is one of
-  invalid_input, config_invalid, gateway_missing, credential_missing, repo_not_allowed,
-  repo_unreadable, repo_unwritable, operation_not_allowed, conflict, not_mergeable, head_moved,
-  upstream_unauthorized, upstream_forbidden, not_found, rate_limited, upstream_error,
-  transport_error, response_invalid, body_mismatch, log_host_not_allowed.
-  A refusal GitHub explains with an errors list names each entry in message and adds errors:
-  [{resource, field, code, message}] (at most 10; errors_omitted counts the rest).
-  credential_missing means the call's repo owner has no token: its mapped variable is unset, or
-  it has no mapping and the entry binds no gateway; nothing is sent, and the operator must fix it.
-  Every failure caused by a GitHub answer of HTTP 400 or more adds request: {method, path,
-  credential, status, github_message, errors?, body, body_bytes, body_truncated}, the request
-  it answers, with its body cut at 4096 bytes; it never holds a header or a token. A token
-  value never appears in any result: it is replaced by [redacted].
+  GitHub, through its API, for the repos this entry's config pins; the tool never holds the token.
+  push: land a local commit on a remote branch with the same SHA. fetch: download a branch into
+  refs/remotes/<remote>/<branch>, never touching a local branch, the index or the work tree.
+  branch_delete.
+  pr_create, pr_edit: body_file sends a work-folder file as the body byte for byte, so a long body
+  never passes through you. pr_view: head SHA, mergeability, checks, reviews, comments. pr_list.
+  pr_close. pr_merge, pr_enqueue: only at the head SHA pr_view returned.
+  run_list (a commit's Actions runs), run_jobs, job_log (the log's tail), run_rerun_failed.
+  Read a refusal's message before retrying: it says what to change.
 
 upstream_auth:
   header: Authorization
@@ -258,73 +32,74 @@ input_schema:
   properties:
     op:
       type: string
-      description: "Which operation to run: push, fetch, pr_create, pr_edit, pr_view, pr_list, pr_merge, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete or pr_enqueue."
+      enum: [push, fetch, pr_create, pr_view, pr_list, pr_merge, pr_edit, run_list, run_jobs, job_log, run_rerun_failed, pr_close, branch_delete, pr_enqueue]
+      description: "The operation to run."
     repo:
       type: string
-      description: "Every op. The pinned repo this call is for, as owner/name. Required when config pins more than one."
+      description: "Any op: a pinned repo as owner/name; required when config pins more than one."
     repo_path:
       type: string
-      description: "push, fetch only. Where the local git repository is, relative to the workdir. Defaults to \".\"."
+      description: "push, fetch: the local repository's directory, relative to the work folder; default \".\"."
     head_sha:
       type: string
-      description: "push, run_list. As a 40-character hex SHA: for push, the local commit this push must land on the remote ref; for run_list, the commit whose workflow runs to list."
+      description: "push: the local commit to land, a 40-hex SHA, not a branch name; run_list: the commit."
     remote_branch:
       type: string
-      description: "push only. The branch on the pinned repo to update."
+      description: "push: the branch on the pinned repo to point at head_sha."
     force:
       type: boolean
-      description: "push only. Force a non-fast-forward push. Requires config.allow_force_push: true."
+      description: "push: allow a non-fast-forward update."
     branch:
       type: string
-      description: "fetch, branch_delete only. For fetch, the branch on the pinned repo to fetch (defaults to the repo's default branch); for branch_delete, the branch to delete (required; never the default branch)."
+      description: "fetch: the branch to download, default the repo's default; branch_delete: the branch."
     remote:
       type: string
-      description: "fetch only. The remote name to record the branch under, as refs/remotes/<remote>/<branch>. Defaults to \"origin\"."
+      description: "fetch: the remote name to record the branch under; default origin."
     title:
       type: string
-      description: "pr_create, pr_edit only. The pull request's title (required for pr_create; on pr_edit, the new title)."
+      description: "pr_create (required), pr_edit: the pull request's title."
     body:
       type: string
-      description: "pr_create, pr_edit only. The pull request's body, as text. Never together with body_file."
+      description: "pr_create, pr_edit: the body as text, for a short one; never with body_file."
     body_file:
       type: string
-      description: "pr_create, pr_edit only. A file in the work folder (a relative path, no \"..\") whose bytes are sent byte for byte as the pull request's body, so a long body need not be typed out; the result reports body_verified: true once GitHub's stored body matches. Never together with body."
+      description: "pr_create, pr_edit: a path relative to the work folder, with no \"..\"; never with body."
     head:
       type: string
-      description: "pr_create only. The branch carrying the change: a bare branch name, or owner:branch for a fork of the pinned repo."
+      description: "pr_create: the branch with the change; pr_list: a filter, as owner:branch."
     base:
       type: string
-      description: "pr_create only. The branch to merge into."
+      description: "pr_create: the branch to merge into; pr_list: a filter."
     draft:
       type: boolean
-      description: "pr_create only. Open the pull request as a draft. Defaults to false."
+      description: "pr_create: true opens the pull request as a draft."
     number:
       type: integer
-      description: "pr_view, pr_merge, pr_edit, pr_close, pr_enqueue only. The pull request number."
+      description: "The pull request number, for pr_view, pr_edit, pr_merge, pr_close and pr_enqueue."
     state:
       type: string
-      description: "pr_list only. Filter by state: open, closed or all. A merged pull request is closed; there is no merged filter, so read each item's merged."
+      description: "pr_list: open, closed or all; a merged pull request is closed, with merged true."
     method:
       type: string
-      description: "pr_merge only. One of merge, squash, rebase. Must be listed under config.merge_methods; defaults to the first one listed."
+      description: "pr_merge: merge, squash or rebase; default the first of config merge_methods."
     expected_head_sha:
       type: string
-      description: "pr_merge, pr_enqueue only. The PR's head SHA as you last saw it in pr_view (40 hex characters). The merge or the queueing is refused with head_moved if the PR has changed since."
+      description: "pr_merge, pr_enqueue: the head_sha pr_view last returned for this pull request."
     message:
       type: string
-      description: "pr_merge only. The merge commit message; defaults to the PR body for squash and the PR title for merge."
+      description: "pr_merge: the merge or squash commit message; a rebase ignores it."
     comment:
       type: string
-      description: "pr_close only. A comment posted on the pull request, as given, before it is closed."
+      description: "pr_close: a comment posted, as given, before the close."
     run_id:
       type: integer
-      description: "run_jobs, run_rerun_failed only. The workflow run's id, as run_list returns it."
+      description: "run_jobs, run_rerun_failed: a run's id, from run_list."
     job_id:
       type: integer
-      description: "job_log only. The job's id, as run_jobs returns it."
+      description: "job_log: a job's id, from run_jobs."
     tail_lines:
       type: integer
-      description: "job_log only. Lines to keep from the end, 1–5000, default 500."
+      description: "job_log: how many lines to keep from the end, 1 to 5000; default 500."
   required: [op]
   additionalProperties: false
 

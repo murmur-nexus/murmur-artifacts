@@ -51,3 +51,6 @@ tool-github = { path = ".", features = ["test-support"] }
 # serde_norway parses murmur.yaml in tests/manifest_auth.rs, as `mur` does. A
 # `[dev-dependencies]` entry is excluded from the cdylib the component is built from.
 serde_norway = "0.9.42"
+# tiktoken-rs counts tests/definition_budget.rs's description and schema with cl100k_base, the
+# encoding murmur counts tool definitions with.
+tiktoken-rs = "0.5"
