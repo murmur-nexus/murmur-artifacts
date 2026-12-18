@@ -314,8 +314,9 @@ refusal names the object.
 ## Fetch
 
 `fetch` is `git fetch` for one branch, the repo's default branch when `branch` is omitted, into
-the repository at `repo_path`, found as `push` finds it. It writes the commits the branch gained since the local history, and the trees and blobs under them
-that the local repository lacks, as loose objects. Each object is verified to hash to the SHA
+the repository at `repo_path`, found as `push` finds it. It writes the commits the branch gained
+since the local history, and the trees and blobs under them that the local repository lacks, as
+loose objects. Each object is verified to hash to the SHA
 GitHub named. A mismatch is `response_invalid`, and nothing is written. It then points
 `refs/remotes/<remote>/<branch>` (`remote` defaults to `origin`) at the branch tip, only after
 every object is written. It never touches a local branch, the index or the work tree: merge or
