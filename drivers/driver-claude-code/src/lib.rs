@@ -30,7 +30,7 @@ const VERSION_ARGS: &[&str] = &["--version"];
 /// warning at run time, never a refusal, so this list documents what was measured rather than
 /// gating anything.
 const TESTED_VERSIONS: &[&str] = &[
-    "2.1.277", "2.1.278", "2.1.314", "2.1.316", "2.1.319", "2.1.346",
+    "2.1.277", "2.1.278", "2.1.314", "2.1.316", "2.1.319", "2.1.346", "2.1.347", "2.1.353",
 ];
 
 /// The words `claude` uses when it refuses to bypass its permission prompts as root or under
@@ -2186,7 +2186,9 @@ mod tests {
                 "2.1.314".to_string(),
                 "2.1.316".to_string(),
                 "2.1.319".to_string(),
-                "2.1.346".to_string()
+                "2.1.346".to_string(),
+                "2.1.347".to_string(),
+                "2.1.353".to_string()
             ]
         );
         assert_eq!(description.interrupt, InterruptMethod::StdinMessage);

@@ -74,7 +74,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-claude-code
     runtime: driver
-    version: "0.15.0"
+    version: "0.16.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables
@@ -797,6 +797,8 @@ The driver reports these `claude` versions as tested, each on this evidence:
 | 2.1.316 | recording `12`, and a live subscription turn |
 | 2.1.319 | a smoke test of capsules run as a normal user on 2026-11-07, and a re-recording of the image mock, not committed, whose line shapes match recording `12` and which parses with no `note` |
 | 2.1.346 | the effort and thinking probes in [`drivers/HARNESS_SETTINGS.md`](../HARNESS_SETTINGS.md), and three `mur run` turns under this release against a loopback mock with `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_DISABLE_THINKING` and `CLAUDE_CODE_EXTRA_BODY` allowed and set to other values: `effort: low` with `thinking: disabled` sent `output_config.effort: low` and `thinking: {type: disabled}`, and `effort: xhigh` sent `xhigh` |
+| 2.1.347 | on 2026-12-20: a re-recording of the image mock, not committed, whose 19 lines have recording `12`'s types and subtypes in the same order, add top-level keys such as `written_at` and remove none, and parse with no `note`; the effort and thinking probes, every case of which sent the same `model`, `output_config` and `thinking` and exited the same way as the 2.1.346 captures; the same three `mur run` turns as 2.1.346, which sent the same requests; and `mur doctor`, which reports the version tested |
+| 2.1.353 | on 2026-12-20, the same four checks as 2.1.347, with the same results |
 
 A `claude` not in this list still runs: murmur prints `W-RUN-002` naming the version and the
 tested list, and refuses nothing.
