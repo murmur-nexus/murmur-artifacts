@@ -2557,3 +2557,117 @@ fn the_wasm_component_refuses_a_stale_lease_sending_no_post() {
     );
     assert_eq!(fake.ref_of("feature-x"), Some(c2));
 }
+
+// ── pr_upstream: calls on the repo the pinned one was forked from ───────────────────────────
+
+const FORK_CONFIG: &str =
+    r#"{"config_version":1,"repo":"forker/widgets","pr_upstream":"acme/widgets"}"#;
+
+fn upstream_pr(head_repo: &str) -> Value {
+    let mut pr = created_pr();
+    pr["head"]["repo"] = json!({"full_name": head_repo});
+    pr
+}
+
+fn request_lines(requests: &[Recorded]) -> Vec<&str> {
+    requests
+        .iter()
+        .map(|request| request.request_line.trim_end_matches(" HTTP/1.1"))
+        .collect()
+}
+
+#[test]
+fn the_wasm_component_keeps_the_upstream_to_the_allowed_ops() {
+    let call = |github: &ScriptedGithub, input: Value| {
+        run_component(
+            Some(&github.endpoint),
+            Some(FORK_CONFIG),
+            &input.to_string(),
+        )
+    };
+    let error_kind = |result: &ToolResult| {
+        let data: Value = serde_json::from_str(result.data.as_deref().unwrap()).unwrap();
+        data["error_kind"].clone()
+    };
+
+    let github = ScriptedGithub::start(vec![(
+        "HTTP/1.1 201 Created",
+        upstream_pr("forker/widgets"),
+    )]);
+    let created = call(
+        &github,
+        json!({"op": "pr_create", "repo": "acme/widgets", "title": "t", "head": "topic",
+            "base": "main"}),
+    );
+    assert!(
+        matches!(created.status, Status::Passed),
+        "{}",
+        result_text(&created)
+    );
+    let sent = github.requests();
+    assert_eq!(request_lines(&sent), ["POST /repos/acme/widgets/pulls"]);
+    assert_eq!(sent[0].body["head"], json!("forker:topic"));
+
+    let github = ScriptedGithub::start(vec![("HTTP/1.1 200 OK", upstream_pr("stranger/widgets"))]);
+    let edited = call(
+        &github,
+        json!({"op": "pr_edit", "repo": "acme/widgets", "number": 9, "title": "t"}),
+    );
+    assert_eq!(error_kind(&edited), json!("repo_not_allowed"));
+    assert_eq!(
+        request_lines(&github.requests()),
+        ["GET /repos/acme/widgets/pulls/9"]
+    );
+
+    let github = ScriptedGithub::start(vec![]);
+    let pushed = call(
+        &github,
+        json!({"op": "push", "repo": "acme/widgets", "head_sha": "a".repeat(40),
+            "remote_branch": "topic"}),
+    );
+    assert_eq!(error_kind(&pushed), json!("operation_not_allowed"));
+    assert!(github.requests().is_empty());
+
+    let storage = ScriptedGithub::start_raw(vec![(
+        "HTTP/1.1 200 OK",
+        "content-type: text/plain\r\n".to_string(),
+        b"one\ntwo\n".to_vec(),
+    )]);
+    let location = format!("{}/blob/job-logs.txt?sig=SIGNED", storage.endpoint);
+    let json_reply = |body: Value| {
+        (
+            "HTTP/1.1 200 OK",
+            "content-type: application/json\r\n".to_string(),
+            body.to_string().into_bytes(),
+        )
+    };
+    let github = ScriptedGithub::start_raw(vec![
+        json_reply(json!({"id": 70, "run_id": 7})),
+        json_reply(json!({"id": 7, "head_repository": {"full_name": "forker/widgets"}})),
+        (
+            "HTTP/1.1 302 Found",
+            format!("location: {location}\r\n"),
+            Vec::new(),
+        ),
+    ]);
+    let logged = call(
+        &github,
+        json!({"op": "job_log", "repo": "acme/widgets", "job_id": 70}),
+    );
+    assert!(
+        matches!(logged.status, Status::Passed),
+        "{}",
+        result_text(&logged)
+    );
+    assert_eq!(
+        request_lines(&github.requests()),
+        [
+            "GET /repos/acme/widgets/actions/jobs/70",
+            "GET /repos/acme/widgets/actions/runs/7",
+            "GET /repos/acme/widgets/actions/jobs/70/logs",
+        ]
+    );
+    let fetched = storage.requests();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(authorization(&fetched[0]), None);
+}

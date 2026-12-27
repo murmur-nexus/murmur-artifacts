@@ -20,7 +20,7 @@ supports per-entry credential gateways: the first murmur release after v0.3.0 (m
 ## Install
 
 ```bash
-mur install -g murmur/tool-github@0.18.0
+mur install -g murmur/tool-github@0.19.0
 ```
 
 ## Binding the token
@@ -31,7 +31,7 @@ repo in `config:`:
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.18.0
+    version: 0.19.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -91,6 +91,11 @@ These are the permissions GitHub lists for each endpoint the op calls in
 A classic token needs no scope to read a public repo, and `public_repo` instead of `repo` to
 write to one.
 
+A fine-grained token is not always enough for `pr_upstream`. One covers the repos of a single
+owner, and GitHub does not support one for contributing to a public repo whose owner or
+organization you are not a member of. See
+[The token for an upstream](#the-token-for-an-upstream).
+
 ## Who holds the token
 
 The tool never holds, reads or builds the gateway token, the one `gateway.api_key` binds. Its
@@ -133,6 +138,10 @@ replaces any `Authorization` header the tool sets on a gateway request. A second
 therefore cannot go through the gateway. The tool reads it from an environment variable instead,
 and sends that owner's calls directly to GitHub.
 
+A call on `pr_upstream` uses the credential of the pinned repo's owner, not the upstream's: that
+owner's `owners` variable, or else the gateway. `owners` does not accept the upstream's owner
+unless it also owns the pinned repo.
+
 | Call's repo owner | Credential | Where the request goes |
 |---|---|---|
 | Listed under `owners` | The token in that variable | Directly to `api_url`, with one `Authorization: Bearer <token>` header the tool builds |
@@ -142,7 +151,7 @@ and sends that owner's calls directly to GitHub.
 ```yaml
 artifacts:
   - name: murmur/tool-github
-    version: 0.18.0
+    version: 0.19.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -211,6 +220,9 @@ repo the call names, and only a pinned repo can be named. With several pinned, e
 its repo in `repo`. A `pr_create` whose `head` names another owner's fork (`someone:branch`) is
 refused with `repo_not_allowed` before anything is sent.
 
+`pr_upstream` adds one repo that a call may name without its being pinned, for a few ops only:
+see [Pull requests on an upstream](#pull-requests-on-an-upstream).
+
 ## Configuration
 
 `config:` is required, because `repo` or `repos` has no default. An entry with no `config:` block
@@ -221,6 +233,7 @@ is refused with `config_invalid`.
 | `config_version` | integer | required | Must be `1` |
 | `repo` | string | required, unless `repos` is set | The one repo this entry may touch, as `owner/name`. Never together with `repos` |
 | `repos` | non-empty list of `owner/name` | required, unless `repo` is set | The repos this entry may touch. No two may differ only in case. Never together with `repo` |
+| `pr_upstream` | string | unset | The repo the pinned fork was forked from, as `owner/name`. A call that names it may open, edit and read pull requests from the pinned repo and their runs (see [Pull requests on an upstream](#pull-requests-on-an-upstream)). Needs `repo`, not `repos`, and may not name the pinned repo in any case |
 | `owners` | mapping of owner → variable name | unset | The environment variable holding each listed owner's token (see [One token per owner](#one-token-per-owner)). Each owner must own a pinned repo; two owners that differ only in case are refused. Each value is a variable name matching `^[A-Z_][A-Z0-9_]*$`, never a token. A name murmur refuses with `E-CAP-016` is refused. Unset sends every call through the gateway |
 | `api_url` | string | `https://api.github.com` | Where an owner-mapped call goes: `https://` with a host and optional port and path, or `http://` to `localhost`, `127.0.0.1` or `[::1]`. Userinfo, a query and a fragment are refused. Only allowed with `owners` |
 | `allow_merge` | boolean | `false` | `pr_merge` and `pr_enqueue` are refused with `operation_not_allowed`, before anything is sent, unless `true`. `pr_enqueue` needs only this key: it does not read `merge_methods` |
@@ -451,6 +464,9 @@ is refused with `invalid_input`.
 | `pr_close` | Closes one pull request without merging it, after posting `comment` on it when given, if `allow_close_pr` allows it |
 | `pr_enqueue` | Adds one pull request to its base branch's merge queue, pinned to the head the caller last saw, if `allow_merge` allows it |
 
+With `pr_upstream` set, `pr_create`, `pr_view`, `pr_edit` and `pr_list` also work on the repo the
+pinned one was forked from: see [Pull requests on an upstream](#pull-requests-on-an-upstream).
+
 ### Body from a file
 
 `body_file` on `pr_create` or `pr_edit` names a file in the tool's folder (the work folder, or the
@@ -612,6 +628,104 @@ something other than a list counts as an empty page.
 | `has_hooks` | Mergeable, its checks pass, and the repo has pre-receive hooks |
 | `unknown` | GitHub has not determined it yet; ask again shortly |
 
+## Pull requests on an upstream
+
+A capsule that works on a fork can open a pull request on the repository it forked from, and
+follow it. Pin the fork as `repo` and name the other repository in `pr_upstream`:
+
+```yaml
+config:
+  config_version: 1
+  repo: forker/widgets           # the fork: every op, as the other config: keys allow
+  pr_upstream: acme/widgets      # the upstream: the ops below, and nothing else
+```
+
+A call targets the upstream with `repo: "acme/widgets"`, in any case. A call without `repo` is for
+the pinned repo.
+
+A pull request or workflow run is **ours** when its head repo is the pinned repo, ignoring case.
+One with no head repo, as from a deleted fork, is not ours.
+
+| Op with `repo` = upstream | Behaviour |
+|---|---|
+| `pr_create` | Allowed, only from a branch of the pinned repo |
+| `pr_view` | Allowed for ours, check results included |
+| `pr_edit` | Allowed for ours |
+| `pr_list` | Allowed, returns only ours |
+| `run_list` | Allowed, returns only runs that are ours |
+| `run_jobs`, `job_log` | Allowed only for a run that is ours |
+| Every other op | Refused with `operation_not_allowed` before anything is sent |
+
+`allow_merge`, `allow_close_pr`, `allow_delete_branch` and `allow_rerun` apply to the pinned repo
+only. No `config:` key and no input field changes what the upstream allows. The tool sends two
+kinds of write there: `POST /pulls`, and `PATCH /pulls/{n}` after it read that pull request and
+found it ours. It never merges, closes or comments on a pull request of the upstream. It does not
+bring the fork up to date with the upstream: `fetch` is refused there.
+
+### Publishing to the upstream
+
+`title`, `body` and `body_file` publish text to a repository you may not own, and `body_file`
+publishes a file from the work folder byte for byte. `pr_footer` applies there too.
+
+### The head branch
+
+`head` is a branch of the pinned repo, as `<branch>` or `<pinned owner>:<branch>`. Anything else
+is refused before anything is sent: another owner or `owner/name` before the colon is
+`repo_not_allowed`, and a branch name git would refuse is `invalid_input`. The `head` filter of
+`pr_list` takes the same two forms.
+
+The tool sends `head` as `<pinned owner>:<branch>`. When one owner holds both repos it also sends
+`head_repo`, as `owner/name`: without it GitHub takes the upstream's own branch of that name, and
+a bare repo name, as GitHub's documentation describes, is answered with HTTP 422 (checked against
+GitHub on 2026-12-27). The tool then checks the head repo of the pull request GitHub opened. If it
+is not the pinned repo, the call fails with `head_mismatch`, naming the pull request: it exists,
+and a person has to close it.
+
+When one owner holds both repos, GitHub's `head` filter does not find the pinned repo's branches,
+so `pr_list` sends no `head` there and matches the branch name itself, case included, within the
+pages it reads.
+
+### What the upstream ops send and return
+
+| Op | Requests, under `/repos/{upstream}` | Difference from a pinned-repo call |
+|---|---|---|
+| `pr_create` | `POST /pulls` | `head_mismatch` when the pull request's head is elsewhere |
+| `pr_view` | `GET /pulls/{n}`, then the same five kinds of request | A pull request that is not ours is refused after the first |
+| `pr_edit` | `GET /pulls/{n}`, then `PATCH /pulls/{n}` | One more read; a `body_file` is read before it |
+| `pr_list` | `GET /pulls?…&per_page=100&page={page}`, with no `head` when one owner holds both repos | Reads until a page is not full, at most 10 pages. `complete` is `false` when page 10 was full. A failed page fails the call |
+| `run_list` | `GET /actions/runs?head_sha={sha}&per_page=100` | `total_count` counts our runs only, and the summary says how many others were left out. `complete` is `false` when GitHub holds more runs for the commit than it sent |
+| `run_jobs` | `GET /actions/runs/{run_id}`, then `GET /actions/runs/{run_id}/jobs?filter=latest&per_page=100` | One more read |
+| `job_log` | `GET /actions/jobs/{job_id}`, `GET /actions/runs/{run_id}`, `GET /actions/jobs/{job_id}/logs`, then the log download | Two more reads |
+
+A refusal of a pull request or run that is not ours holds only the number or id the call gave and
+the two repo names. Nothing read from it reaches a result, except the count `run_list` gives.
+
+### Runs of a pull request
+
+`run_list` shows a run only when GitHub reports the pinned repo as its head repo. A `pull_request`
+run and a `pull_request_target` run of a fork's pull request both report the fork (checked on
+2026-12-27, where GitHub had blocked the `pull_request_target` run before it started a job). A run
+GitHub reports with another head repo is not listed: an `issue_comment` run reports the upstream
+itself. `pr_view`'s `checks` is read from the head
+commit and is not filtered by head repo.
+
+A run with `status: completed` and `conclusion: action_required` is waiting for a maintainer of
+the upstream to approve it. It has no jobs until then.
+
+### The token for an upstream
+
+The credential is the pinned owner's (see [One token per owner](#one-token-per-owner)), and it has
+to work on both repos.
+
+| Upstream | Token |
+|---|---|
+| Owned by the pinned repo's owner | A fine-grained token that covers both repos |
+| A public repo of an owner or organization you are not a member of | GitHub does not support a fine-grained token for this. A classic token with `public_repo` is likely to be needed |
+| A private repo of another owner | A fine-grained token covers one owner only. A classic token with `repo` is likely to be needed |
+
+A classic token reaches every repo its account can write to, so the tool's own checks are the main
+limit on what a capsule can do with it.
+
 ## Branches
 
 | Op | Does |
@@ -717,6 +831,11 @@ GitHub's log storage.
 | `job_log` | `GET /repos/{repo}/actions/jobs/{job_id}/logs`, then one `GET` of the log host GitHub redirects to | `job_id`, `log`, `truncated`, `lines_total`, `lines_returned`, `bytes_total`, `log_host` |
 | `run_rerun_failed` | `POST /repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs` with the body `{}` | `run_id`, `rerun_requested: true`. GitHub reruns the run's failed jobs and the jobs that depend on them, as a new attempt of the same run. Refused with `operation_not_allowed`, before anything is sent, unless `config:` sets `allow_rerun: true` |
 
+On [`pr_upstream`](#pull-requests-on-an-upstream), `run_list` lists only our runs, `run_jobs`
+first reads `GET /repos/{repo}/actions/runs/{run_id}`, `job_log` first reads
+`GET /repos/{repo}/actions/jobs/{job_id}` and then that job's run, and `run_rerun_failed` is
+refused.
+
 A typical loop: `run_list` with the pushed commit's SHA until every run's `status` is
 `completed`, `run_jobs` on a run whose `conclusion` is `failure`, `job_log` on a job with
 `failed_steps`, then `run_rerun_failed` once the cause is fixed or found to be a flake.
@@ -798,7 +917,7 @@ capabilities:
       # … one line for each account number
 artifacts:
   - name: murmur/tool-github
-    version: 0.18.0
+    version: 0.19.0
     runtime: tool
     gateway:
       endpoint: https://api.github.com
@@ -847,8 +966,9 @@ What the grant widens, and what it does not:
 `{"op": …, …}`. Every op also takes `repo`, the pinned repo the call is for, as `owner/name`. It
 matches a pinned repo in any case and resolves to the pinned spelling. It is required when
 `config:` pins more than one repo, and optional with one, where a call without it works as in
-0.11.0. A `repo` that is not pinned is `repo_not_allowed`, and a missing one with several pinned
-is `invalid_input`; neither sends anything.
+0.11.0. It also names [`pr_upstream`](#pull-requests-on-an-upstream), in any case, for the ops
+allowed there. A `repo` that is neither pinned nor `pr_upstream` is `repo_not_allowed`, and a
+missing one with several pinned is `invalid_input`; neither sends anything.
 
 A field set to `""`, `0`, `false` or `null` counts as absent, so a model that
 fills every schema property on every call, as OpenAI's strict function calling does, sends the
@@ -906,6 +1026,13 @@ A success returns `data` as compact JSON with `"ok": true`:
 | `branch_delete` | `branch`, `deleted` (`false` when there was no such branch), `head_sha` (the SHA the branch held, or `null` when there was none) |
 | `pr_enqueue` | `number`, `url`, `head_sha`, `queued: true`, `position`, `queue_state` (GitHub's `MergeQueueEntryState`: `QUEUED`, `AWAITING_CHECKS`, `MERGEABLE`, `LOCKED` or `UNMERGEABLE`), `enqueued_at` |
 
+On [`pr_upstream`](#pull-requests-on-an-upstream), two outputs differ:
+
+- `pr_list` adds `complete`: `true` when every page of the upstream's pull requests was read, and
+  `false` when the tenth page was full.
+- `run_list` adds `complete`: `false` when GitHub's count for the commit is above the number of
+  runs in its reply. Its `total_count` is the number of runs listed, ours only, not GitHub's count.
+
 ## Errors
 
 A failure returns `data` as compact JSON, `{"ok": false, "error_kind": …, "message": …}`.
@@ -932,6 +1059,8 @@ its message gives the [clone recipe](#cloning-without-a-clone-op).
 
 A `squash` with `commit_identity` set that fails after it rewrote the PR's head branch adds
 `head_sha`: the squashed commit the head branch now holds.
+
+`head_mismatch` (`pr_create` on `pr_upstream`) adds `number` and `url`.
 
 `body_mismatch` adds `number`, `url`, `body_file`, `sent_bytes`, `stored_bytes` and
 `first_difference`.
@@ -986,10 +1115,10 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `config_invalid` | `config:` is missing or breaks a rule above |
 | `gateway_missing` | The entry has no `gateway:`, and `config:` sets no `owners` |
 | `credential_missing` | The call's repo owner has no token: `owners` maps it to a variable that is unset, empty or blank in the tool's environment, or `owners` is set, does not list it, and the entry has no `gateway:`. The message names the owner, and the variable when there is one. Nothing is sent |
-| `repo_not_allowed` | The call's `repo` is not pinned, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it |
+| `repo_not_allowed` | The call's `repo` is neither pinned nor `pr_upstream`, `pr_create`'s `head` names a fork outside the call's repo, or a `commit_identity` merge's head branch is outside it. On `pr_upstream`: a `head` that is not a branch of the pinned repo, or a pull request, run or job that is not ours |
 | `repo_unreadable` | The local repository has no objects directory, uses alternates, has an unpaired pack, a pack set over 256 MiB, or lacks or cannot decode an object the operation needs |
 | `repo_unwritable` | `fetch` could not write an object or `.git/shallow`, or update the remote-tracking ref |
-| `operation_not_allowed` | A `config:` gate refuses the call, and the message names the key to set: merging or queueing, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, closing a pull request, or deleting a branch. Also deleting the default branch, whatever `config:` says, and a fetch over 10,000 commits |
+| `operation_not_allowed` | A `config:` gate refuses the call, and the message names the key to set: merging or queueing, a merge method, force-pushing, pushing the default branch, rerunning failed jobs, closing a pull request, or deleting a branch. Also deleting the default branch, whatever `config:` says, a fetch over 10,000 commits, and an op `pr_upstream` does not allow, which no `config:` key changes |
 | `conflict` | A non-fast-forward push without `force`, GitHub refused the ref update, or a `commit_identity` merge found GitHub's test merge out of date or the base moved |
 | `not_mergeable` | GitHub answered the merge with HTTP 405, or a `commit_identity` merge found the PR not open or not (yet) mergeable |
 | `head_moved` | GitHub answered the merge with HTTP 409, a `commit_identity` merge found the PR head or head branch no longer at `expected_head_sha`, or `pr_enqueue` found a head other than `expected_head_sha`. The message says to read the current head with `pr_view` and pass it as `expected_head_sha` |
@@ -1002,6 +1131,7 @@ carry the method, host, status and body hashes, but never a path or a body.
 | `response_invalid` | A body that is not JSON or lacks a field, an object whose SHA differs from the one expected, or a job-log redirect whose `Location` the tool does not follow |
 | `log_host_not_allowed` | murmur refused `job_log`'s download because the log host is not in the entry's effective `capabilities.network.allow`. `log_host` names the host; add it to the entry's list and the capsule's (see [Granting the log host](#granting-the-log-host)) |
 | `body_mismatch` | The pull request was opened or edited from `body_file`, but the body GitHub's reply holds is not byte for byte the body sent. The PR exists; retry with `pr_edit`, and do not merge it until a retry returns `body_verified: true` |
+| `head_mismatch` | `pr_create` on `pr_upstream` opened a pull request whose head is not in the pinned repo. It exists; a person has to close it, because the tool cannot |
 | `remote_moved` | A push's `expected_remote_sha` is not what the branch holds, at the tool's read or at GitHub's compare-and-swap. Adds `remote_sha` and `expected_remote_sha`; the branch did not move. Read it again with `branch_view` before retrying |
 
 Configuration, input, the call's repo and its credential (the gateway, or the owner's variable)
@@ -1049,12 +1179,13 @@ Not changed:
 | `tests/definition_budget.rs` | what the model is sent: the `murmur.yaml` description stays within 200 cl100k tokens and names every op in `input::OPS`, the `op` enum is `OPS`, and each property description is one line of at most 100 characters sharing no run of five words with the description. `-- --nocapture` prints the measured chars and tokens |
 | `tests/ci_runs.rs` | `run_list`, `run_jobs`, `job_log` and `run_rerun_failed` against a fake that records every request and download: the redirect rules, the cut, `log_host_not_allowed`, and the `allow_rerun` gate |
 | `tests/owner_credentials.rs` | per-owner routing and credentials, `credential_missing`, redaction, the `request` record, and repo choice, against a fake that records each request's route |
+| `tests/pr_upstream.rs` | `pr_upstream`: its config rules, which ops the upstream allows, the head branch, `head_mismatch`, pull requests and runs that are not ours, the paged `pr_list`, the pinned owner's credential, and pinned-repo calls unchanged, against a fake that records every request and download |
 | `tests/fetch.rs` | fetch writes verified loose objects and the remote-tracking ref |
 | `tests/fetch_shallow.rs` | fetch into a `git clone --depth` a few commits behind takes exactly what `git rev-list --objects` names, merges, side branches forking below the boundary, a tip below the boundary and a retry after a failed write included, and leaves `git fsck --connectivity-only` clean. Builds its repositories with the system `git` at test time |
 | `tests/board_git_calls.rs` | each host git call's replacement against a fake GitHub serving a `git`-built repository: `branch_view` and the exact branch read, `fetch` by `number` (a fork's included), the push lease (`remote_moved` at the read and from GitHub's compare-and-swap, forty zeros, the force and default-branch guards), and `depth` compared against a real `git clone --depth`, with `git fsck` clean |
 | `tests/pack_reading.rs` | push reads checked-in, `git`-built packs, including a cross-pack `REF_DELTA` |
 | `tests/shallow_clone.rs` | a commit on a `git clone --depth 1` lands the identical SHA, as from a full clone; a shallow tip whose parent GitHub lacks is `repo_unreadable`. Builds its repositories with the system `git` at test time |
-| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, per-owner routing with the request record, a fetch with several requests in flight through a slow fake, `branch_view`, and a push lease that holds and one that is stale. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |
+| `tests/wasm_component.rs` | the compiled component under Wasmtime: headers, no credential header on gateway requests, `job_log` following a redirect to a second server with no token and streaming a 3 MiB log, a refused log host, `gateway_missing`, the footer, packs read through WASI, `body_file` read through WASI for `pr_create` and `pr_edit`, a `commit_identity` squash's six requests, the upstream's allowed and refused calls, per-owner routing with the request record, a fetch with several requests in flight through a slow fake, `branch_view`, and a push lease that holds and one that is stale. Two `#[ignore]`d tests time a fetch: through the slow fake, and from GitHub itself into a clone named by `TOOL_GITHUB_LIVE_CLONE` with a token in `TOOL_GITHUB_LIVE_TOKEN` |
 | `tests/mur_run_gateway.rs` (`#[ignore]`d) | under a real `mur run`, the runtime attaches the token to the tool's requests and it appears nowhere in the session; with `owners`, the env token goes directly to `api_url`, the other owner's through the gateway, and a refusal's record reaches the trace; a granted log host serves `job_log` without the token, and an ungranted one is `log_host_not_allowed` with no connection made |
 
 ```bash

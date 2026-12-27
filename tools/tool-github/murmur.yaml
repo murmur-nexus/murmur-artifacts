@@ -1,18 +1,18 @@
 name: tool-github
-version: 0.18.0
+version: 0.19.0
 runtime: tool
 implementation: wasm
 description: |
-  GitHub, through its API, for the repos this entry's config pins; the tool never holds the token.
+  GitHub, for the repos config pins. If config sets pr_upstream, repo may name it, only to open,
+  edit and read pull requests from the pinned repo and their runs.
   push: land a local commit on a remote branch with the same SHA; expected_remote_sha is a lease.
   fetch: download a branch or a pull request's head (number) into refs/remotes/, never touching
-  a local branch, the index or the work tree; depth: shallow. branch_view: a branch's SHA.
-  branch_delete.
+  a local branch, the index or the work tree. branch_view: a branch's SHA. branch_delete.
   pr_create, pr_edit: body_file sends a work-folder file as the body byte for byte, so a long body
   never passes through you. pr_view: head SHA, mergeability, checks, reviews, comments. pr_list.
   pr_close. pr_merge, pr_enqueue: only at the head SHA pr_view returned.
-  run_list (a commit's Actions runs), run_jobs, job_log (the log's tail), run_rerun_failed.
-  Read a refusal's message before retrying: it says what to change.
+  run_list (a commit's Actions runs), run_jobs, job_log (its tail), run_rerun_failed.
+  A refusal says what to change.
 
 upstream_auth:
   header: Authorization
@@ -37,7 +37,7 @@ input_schema:
       description: "The operation to run."
     repo:
       type: string
-      description: "Any op: a pinned repo as owner/name; required when config pins more than one."
+      description: "Any op: a pinned repo or the pr_upstream, as owner/name; required when several are pinned."
     repo_path:
       type: string
       description: "push, fetch: the local repository's directory, relative to the work folder; default \".\"."
