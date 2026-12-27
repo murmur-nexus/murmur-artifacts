@@ -705,7 +705,8 @@ the two repo names. Nothing read from it reaches a result, except the count `run
 `run_list` shows a run only when GitHub reports the pinned repo as its head repo. A `pull_request`
 run and a `pull_request_target` run of a fork's pull request both report the fork (checked on
 2026-12-27, where GitHub had blocked the `pull_request_target` run before it started a job). A run
-GitHub reports with another head repo is not listed. `pr_view`'s `checks` is read from the head
+GitHub reports with another head repo is not listed: an `issue_comment` run reports the upstream
+itself. `pr_view`'s `checks` is read from the head
 commit and is not filtered by head repo.
 
 A run with `status: completed` and `conclusion: action_required` is waiting for a maintainer of
