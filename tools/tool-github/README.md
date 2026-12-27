@@ -681,6 +681,10 @@ GitHub on 2026-12-27). The tool then checks the head repo of the pull request Gi
 is not the pinned repo, the call fails with `head_mismatch`, naming the pull request: it exists,
 and a person has to close it.
 
+When one owner holds both repos, GitHub's `head` filter does not find the pinned repo's branches,
+so `pr_list` sends no `head` there and matches the branch name itself, case included, within the
+pages it reads.
+
 ### What the upstream ops send and return
 
 | Op | Requests, under `/repos/{upstream}` | Difference from a pinned-repo call |
@@ -688,7 +692,7 @@ and a person has to close it.
 | `pr_create` | `POST /pulls` | `head_mismatch` when the pull request's head is elsewhere |
 | `pr_view` | `GET /pulls/{n}`, then the same five kinds of request | A pull request that is not ours is refused after the first |
 | `pr_edit` | `GET /pulls/{n}`, then `PATCH /pulls/{n}` | One more read; a `body_file` is read before it |
-| `pr_list` | `GET /pulls?…&per_page=100&page={page}` | Reads until a page is not full, at most 10 pages. `complete` is `false` when page 10 was full. A failed page fails the call |
+| `pr_list` | `GET /pulls?…&per_page=100&page={page}`, with no `head` when one owner holds both repos | Reads until a page is not full, at most 10 pages. `complete` is `false` when page 10 was full. A failed page fails the call |
 | `run_list` | `GET /actions/runs?head_sha={sha}&per_page=100` | `total_count` counts our runs only, and the summary says how many others were left out. `complete` is `false` when GitHub holds more runs for the commit than it sent |
 | `run_jobs` | `GET /actions/runs/{run_id}`, then `GET /actions/runs/{run_id}/jobs?filter=latest&per_page=100` | One more read |
 | `job_log` | `GET /actions/jobs/{job_id}`, `GET /actions/runs/{run_id}`, `GET /actions/jobs/{job_id}/logs`, then the log download | Two more reads |
@@ -701,8 +705,8 @@ the two repo names. Nothing read from it reaches a result, except the count `run
 `run_list` shows a run only when GitHub reports the pinned repo as its head repo. A `pull_request`
 run and a `pull_request_target` run of a fork's pull request both report the fork (checked on
 2026-12-27, where GitHub had blocked the `pull_request_target` run before it started a job). A run
-GitHub reports with another head repo is not listed: an `issue_comment` run reports the upstream
-itself. `pr_view`'s `checks` still shows that run's checks.
+GitHub reports with another head repo is not listed. `pr_view`'s `checks` is read from the head
+commit and is not filtered by head repo.
 
 A run with `status: completed` and `conclusion: action_required` is waiting for a maintainer of
 the upstream to approve it. It has no jobs until then.

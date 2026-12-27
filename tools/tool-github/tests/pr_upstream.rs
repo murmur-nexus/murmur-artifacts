@@ -845,6 +845,35 @@ fn s10_pr_list_returns_only_ours() {
     }
 }
 
+/// GitHub answers `head=<owner>:<branch>` with nothing for a branch of a second repo of the base
+/// repo's owner, so the tool sends no filter there and matches the branch itself.
+#[test]
+fn s10_two_repos_of_one_owner_match_the_head_branch_in_the_tool() {
+    let config = r#"{"config_version":1,"repo":"acme/widgets-fork","pr_upstream":"acme/widgets"}"#;
+    for head in ["topic", "Acme:topic"] {
+        let mut other_branch = pr(6, "acme/widgets-fork");
+        other_branch["head"]["ref"] = json!("Topic");
+        let items = json!([pr(5, "acme/widgets-fork"), other_branch, pr(7, UP)]);
+        let mut fake = Fake::new(vec![ok(items)]);
+        let value = passed(&run(
+            config,
+            &up(json!({"op": "pr_list", "head": head})),
+            &mut fake,
+        ));
+        assert_eq!(
+            fake.paths(),
+            ["GET /repos/acme/widgets/pulls?per_page=100&page=1"]
+        );
+        let numbers: Vec<&Value> = value["prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| &item["number"])
+            .collect();
+        assert_eq!(numbers, [&json!(5)], "{head}");
+    }
+}
+
 #[test]
 fn s10_a_foreign_head_filter_is_refused_with_nothing_sent() {
     let mut fake = Fake::default();

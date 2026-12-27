@@ -564,6 +564,11 @@ fn upstream_operation<'a>(
     })
 }
 
+/// Whether one owner holds both repos, where GitHub's `owner:branch` names the branch of only one.
+fn same_owner(a: &str, b: &str) -> bool {
+    config::same_name(repo_owner(a), repo_owner(b))
+}
+
 /// Whether a pull request or workflow run on the upstream is ours: its head repo is the pinned
 /// repo. One with no head repo, as from a deleted fork, is not.
 fn is_ours(head_repo: Option<&str>, pinned: &str) -> bool {
@@ -2435,7 +2440,7 @@ fn open_pr(
     // Between two repos of one owner, `owner:branch` does not say which repo the branch is in,
     // and GitHub takes the base repo's.
     if let Some(from) = from {
-        if config::same_name(repo_owner(from), repo_owner(repo)) {
+        if same_owner(from, repo) {
             github::set_head_repo(&mut request_body, from);
         }
     }
@@ -2931,21 +2936,28 @@ fn pr_list_item(pr: &github::PullRequest) -> Value {
 const MAX_UPSTREAM_PR_PAGES: usize = 10;
 
 /// `pr_list` on the upstream: our pull requests, out of the upstream's read page by page.
-/// GitHub's `head` filter cannot tell two repos of one owner apart, so every item's head repo is
-/// checked. `complete` is whether the last page read was short.
+/// Every item's head repo is checked, whatever GitHub filtered by. Between two repos of one
+/// owner its `head` filter matches the upstream's own branch and never the pinned repo's, so
+/// there the branch is matched here instead. `complete` is whether the last page read was short.
 fn upstream_pr_list(
     upstream: &str,
     pinned: &str,
     input: PrListInput,
     transport: &mut Link<'_>,
 ) -> Result<Response, Response> {
+    let (head_filter, branch) = match input.head.as_deref() {
+        Some(head) if same_owner(pinned, upstream) => {
+            (None, head.split_once(':').map(|(_, branch)| branch))
+        }
+        head => (head, None),
+    };
     let mut prs = Vec::new();
     let mut complete = false;
     for page in 1..=MAX_UPSTREAM_PR_PAGES {
         let path = github::list_prs_page_path(
             upstream,
             input.state.as_deref(),
-            input.head.as_deref(),
+            head_filter,
             input.base.as_deref(),
             PAGE_SIZE,
             page,
@@ -2962,6 +2974,7 @@ fn upstream_pr_list(
                 .iter()
                 .filter_map(|item| github::parse_pull_request(item).ok())
                 .filter(|pr| is_ours(pr.head_repo.as_deref(), pinned))
+                .filter(|pr| branch.is_none_or(|branch| pr.head_ref == branch))
                 .map(|pr| pr_list_item(&pr)),
         );
         if items.len() < PAGE_SIZE {
