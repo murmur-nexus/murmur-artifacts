@@ -18,6 +18,11 @@ pub const BLANK_HTML: &str = "<!doctype html><title></title>";
 
 /// Chrome's arguments, every path relative to the work folder. `sandbox_off` adds
 /// `--no-sandbox`, for the second attempt after Chrome could not start its own sandbox.
+///
+/// `--use-gl=swiftshader` follows `--disable-gpu` on every start. A capsule that grants the system
+/// library folder lets Chrome's GPU process load `libpci`, which ends the process when
+/// `/sys/bus/pci` is refused, and Chrome stops when the process keeps dying. The flag prevents
+/// that, at the cost of WebGL: a page gets no context.
 pub fn browser_args(state_rel: &str, sandbox_off: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--headless".into(),
@@ -30,6 +35,7 @@ pub fn browser_args(state_rel: &str, sandbox_off: bool) -> Vec<String> {
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
+            "--use-gl=swiftshader",
             "--disable-extensions",
             "--disable-background-networking",
             "--disable-sync",
@@ -274,6 +280,7 @@ mod tests {
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
+            "--use-gl=swiftshader",
             "--disable-extensions",
             "--disable-background-networking",
             "--disable-sync",

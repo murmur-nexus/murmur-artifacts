@@ -13,7 +13,7 @@ and it runs until `close` or the session's end, when murmur kills it with its pr
 Nothing runs at capsule launch.
 
 ```bash
-mur install -g murmur/tool-browser@0.8.0
+mur install -g murmur/tool-browser@0.9.0
 ```
 
 `mur install` also fetches the pinned `chrome-headless-shell` for `chromium`, about 128 MB, once
@@ -238,7 +238,7 @@ instead`. `chrome-headless-shell` has no ProcessSingleton, so it is the browser 
 ```yaml
 artifacts:
   - name: murmur/tool-browser
-    version: 0.8.0
+    version: 0.9.0
     runtime: tool
 capabilities:
   containment: sealed  # or scoped
@@ -285,10 +285,40 @@ pinned copy, the needs resolve against the copy, so `program_folder .` is its fo
 | `memory_bytes` | The browser dies at start; see [Resources](#resources) |
 | `network.allow` | `open https://<host>/ failed: net::ERR_NAME_NOT_RESOLVED; if <host> is outside the capsule, add it to capabilities.network.allow`. Every `https` host a page loads from must be listed |
 
-The tool adds no launch flag for the capsule. Each of `--disable-software-rasterizer`,
-`--use-gl=disabled`, `--use-angle=swiftshader`, `--in-process-gpu` and `--disable-features=Vulkan`
-was tried and none was needed: Chrome's GPU process starts and stays up on both tiers with what
-tool-browser declares.
+The tool starts Chrome with `--disable-gpu --use-gl=swiftshader`, in a capsule and outside one.
+
+The second flag is for a capsule that grants the system library folder,
+`/usr/lib/x86_64-linux-gnu`, as one that runs `cc` or `rustc` does. A session has one set of file
+rules for all its programs, so Chrome can read the folder too, and Chrome's GPU process loads
+`libpci.so.3` from it. `libpci` ends the process when `/sys/bus/pci` is refused, and after repeated
+exits Chrome stops with `GPU process isn't usable. Goodbye.` With the flag the GPU process stays
+up, and the capsule needs no `/sys` path. See
+[A library a grant brings in reach](https://docs.murmur.nexus/murmur/reference/containment/#library-grant-reach).
+
+The flag costs WebGL: a page gets none, and `canvas.getContext('webgl')` returns `null`, in every
+capsule, with or without the grant. The last version whose pinned build gives a page software WebGL
+is 0.8.0.
+
+Each row adds flags to Chrome's arguments with `--disable-gpu` among them, under the library folder
+grant on `scoped`. Measured through tool-browser in `mur run` on Ubuntu 24.04.5, Linux
+7.0.0-28-generic, x86_64, `mur` 0.19.0-dev at murmur `607adb7f`, with the pinned
+`chrome-headless-shell` 157.0.8103.38:
+
+| Extra flags | Chrome under the grant | GPU process exits | WebGL |
+|---|---|---|---|
+| none | stops | 18 to 24 | software WebGL without the grant |
+| `--use-gl=swiftshader` | runs | 0 | none |
+| `--use-gl=disabled` | runs | 0 | none |
+| `--use-gl=swiftshader`, with `--disable-gpu` removed | runs | 3 | not measured |
+| `--use-gl=swiftshader --enable-unsafe-swiftshader` | runs | 3 | none |
+| none, with `--disable-gpu` removed | stops | 18 | not measured |
+| `--use-angle=swiftshader` | stops | 14 | not measured |
+| `--use-gl=angle --use-angle=swiftshader` | stops | 17 | not measured |
+| `--use-gl=angle --use-angle=swiftshader-webgl` | stops | 14 | not measured |
+| `--override-use-software-gl-for-tests` | stops | 16 | software WebGL without the grant |
+| `--gpu-vendor-id=0xffff --gpu-device-id=0xffff` | stops | 17 | not measured |
+| `--disable-software-rasterizer` | stops | 8 | not measured |
+| `--in-process-gpu` | exits with 1 while starting: `pcilib: Cannot open /sys/bus/pci/devices` | no GPU process | not measured |
 
 ### Preparing a host
 
@@ -477,6 +507,14 @@ A start has 30 s to bring Chrome up, through the sandbox retry, and record it in
 | The starting call runs out of the 30 s | `tool-browser: chromium did not finish starting within 30 s, so it was stopped; see .tool-browser/<id>/browser.log` |
 | A waiting call finds a running browser that no `state.json` records for 35 s, because the call starting it died | `tool-browser: the running browser (<handle>) has no state.json under .tool-browser/, so it was stopped; the next call starts a new one` |
 | Chrome exits while starting, and other calls are waiting on that start | Each waiting call makes its own attempt about 1 s after the last one failed, and answers its own `tool-browser: chromium exited with <code> while starting: …` if that fails too |
+
+## Changes in 0.9.0
+
+- Chrome starts with `--use-gl=swiftshader`. A capsule that grants the system library folder and
+  names no `/sys` path opens pages on `scoped`, where Chrome stopped with
+  `GPU process isn't usable. Goodbye.`
+- **Breaking:** a page gets no WebGL. `canvas.getContext('webgl')` returns `null`, where the pinned
+  build gave software WebGL with 0.8.0.
 
 ## Changes in 0.5.0
 
