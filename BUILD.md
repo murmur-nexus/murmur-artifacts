@@ -459,6 +459,10 @@ from `PATH`. It packs the workspace `driver-openai` and
 `tool-browser` with `scripts/package-artifact.sh`, so a level-4 `mur` needs neither a released
 driver zip nor a manifest with `vision:` stripped.
 
+Run `mur_run_browser` with `TMPDIR` set to a folder outside `/tmp`. The test puts its scratch `HOME`,
+and so the pinned browser, under `TMPDIR`, and a `sealed` capsule cannot reach a pinned copy under
+`/tmp`: that phase answers `no chromium is on PATH and no pinned copy is in place`.
+
 The default run of `tool-browser` (its `browser` suite) runs the compiled component in Wasmtime,
 with the test host for `murmur:process` in `libs/murmur-process-test-host`, which starts the browser
 outside any capsule. It needs Chrome or

@@ -632,6 +632,31 @@ fn browser_events<'t>(trace: &'t [Value], event: &str) -> Vec<&'t Value> {
         .collect()
 }
 
+/// One browser ran until the session's end. The only start that may have ended earlier is the
+/// one that could not use Chrome's own sandbox, so no browser died during a call.
+fn assert_one_browser_until_session_end(trace: &[Value], tier: &str) {
+    let starts = browser_events(trace, "process_start");
+    let exits = browser_events(trace, "process_exit");
+    for exit in exits.iter().filter(|l| l["reason"] != "session_end") {
+        let start = starts
+            .iter()
+            .find(|s| s["process_id"] == exit["process_id"])
+            .unwrap_or_else(|| panic!("a start for {exit}"));
+        assert!(
+            !start.to_string().contains("--no-sandbox"),
+            "only the sandboxed first start exits early on {tier}: {exit}"
+        );
+    }
+    assert_eq!(
+        exits
+            .iter()
+            .filter(|l| l["reason"] == "session_end")
+            .count(),
+        1,
+        "one browser runs until the session's end on {tier}: {exits:?}"
+    );
+}
+
 /// Every `browser.log` in the work folder, joined.
 fn browser_logs(workdir: &Path) -> String {
     fs::read_dir(workdir.join(".tool-browser"))
@@ -1035,33 +1060,10 @@ fn granted_session(staging: &Staging, tier: &str, https: bool, path: &str, copy:
         println!("process_start: {start}");
     }
     let exits = browser_events(&trace, "process_exit");
-    // Only the start that could not use Chrome's own sandbox ends before the session: no browser
-    // died during a call, the https page's included.
-    for exit in exits.iter().filter(|l| l["reason"] != "session_end") {
-        let start = starts
-            .iter()
-            .find(|s| s["process_id"] == exit["process_id"])
-            .unwrap_or_else(|| panic!("a start for {exit}"));
-        assert!(
-            !start.to_string().contains("--no-sandbox"),
-            "only the sandboxed first start exits early on {tier}: {exit}"
-        );
-    }
-    assert!(
-        exits.iter().any(|l| l["reason"] == "session_end"),
-        "process_exit with reason session_end on {tier}: {exits:?}"
-    );
+    assert_one_browser_until_session_end(&trace, tier);
     for exit in &exits {
         println!("process_exit: {exit}");
     }
-    assert_eq!(
-        exits
-            .iter()
-            .filter(|l| l["reason"] == "session_end")
-            .count(),
-        1,
-        "exactly one browser ran until the session's end on {tier}"
-    );
     let refused: Vec<&Value> = trace
         .iter()
         .filter(|l| l["event_type"] == "process_refused")
@@ -1332,6 +1334,22 @@ fn without_download(manifest: &str) -> String {
     out
 }
 
+/// Stages `manifest`, edited from tool-browser's own, as a copy of the tool in its own `HOME`
+/// and project.
+fn stage_copy(manifest: &str) -> Staging {
+    let copy = tempfile::tempdir().unwrap();
+    let tool_dir = copy.path().join("tool-browser");
+    fs::create_dir_all(&tool_dir).unwrap();
+    fs::write(tool_dir.join("murmur.yaml"), manifest).unwrap();
+    let (staging, install) = stage(&tool_dir);
+    assert!(
+        install.status.success(),
+        "installing the copy of tool-browser:\n{}",
+        combined(&install)
+    );
+    staging
+}
+
 /// A copy of tool-browser whose `programs:` withholds NSS's modules and pins no download, same
 /// name and version, in its own `HOME` and project: the host's Chrome starts and renders a file,
 /// and the first `https` page kills it in NSS's start-up check.
@@ -1343,22 +1361,9 @@ fn https_page_kills_chrome_when_the_nss_needs_are_withheld() {
         println!("skipping the NSS-withheld https run: {why}");
         return;
     }
-    let copy = tempfile::tempdir().unwrap();
-    let tool_dir = copy.path().join("tool-browser");
-    fs::create_dir_all(&tool_dir).unwrap();
     let manifest =
         fs::read_to_string(workspace_root().join("tools/tool-browser/murmur.yaml")).unwrap();
-    fs::write(
-        tool_dir.join("murmur.yaml"),
-        without_download(&without_nss_needs(&manifest)),
-    )
-    .unwrap();
-    let (staging, install) = stage(&tool_dir);
-    assert!(
-        install.status.success(),
-        "installing the NSS-withheld copy:\n{}",
-        combined(&install)
-    );
+    let staging = stage_copy(&without_download(&without_nss_needs(&manifest)));
 
     let name = "nss-withheld";
     let provider = Provider::start(vec![json!({"action": "open", "url": HTTPS_PAGE})]);
@@ -1444,18 +1449,9 @@ fn a_system_library_folder_grant_does_not_stop_the_browser() {
             "this host has no {needed}, so Chrome would run here with or without the fix"
         );
     }
-    let copy = tempfile::tempdir().unwrap();
-    let tool_dir = copy.path().join("tool-browser");
-    fs::create_dir_all(&tool_dir).unwrap();
     let manifest =
         fs::read_to_string(workspace_root().join("tools/tool-browser/murmur.yaml")).unwrap();
-    fs::write(tool_dir.join("murmur.yaml"), without_download(&manifest)).unwrap();
-    let (staging, install) = stage(&tool_dir);
-    assert!(
-        install.status.success(),
-        "installing the copy without a download:\n{}",
-        combined(&install)
-    );
+    let staging = stage_copy(&without_download(&manifest));
 
     for tier in ["scoped", "sealed"] {
         let name = format!("system-libraries-{tier}");
@@ -1514,15 +1510,7 @@ fn a_system_library_folder_grant_does_not_stop_the_browser() {
             shot.contains("saved .tool-browser/") && shot.contains("(1280x800, "),
             "the screenshot is saved on {tier}: {shot}"
         );
-        let exits = browser_events(&trace, "process_exit");
-        assert_eq!(
-            exits
-                .iter()
-                .filter(|l| l["reason"] == "session_end")
-                .count(),
-            1,
-            "one browser runs until the session's end on {tier}: {exits:?}"
-        );
+        assert_one_browser_until_session_end(&trace, tier);
         assert!(output.status.success(), "the session on {tier} succeeds");
     }
 }
