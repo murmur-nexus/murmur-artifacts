@@ -177,6 +177,29 @@ pub enum Input {
     PrEnqueue(PrEnqueueInput),
 }
 
+impl Input {
+    /// The op's name, as [`OPS`] lists it.
+    pub fn op(&self) -> &'static str {
+        match self {
+            Input::Push(_) => "push",
+            Input::Fetch(_) => "fetch",
+            Input::BranchView(_) => "branch_view",
+            Input::PrCreate(_) => "pr_create",
+            Input::PrView(_) => "pr_view",
+            Input::PrList(_) => "pr_list",
+            Input::PrMerge(_) => "pr_merge",
+            Input::PrEdit(_) => "pr_edit",
+            Input::RunList(_) => "run_list",
+            Input::RunJobs(_) => "run_jobs",
+            Input::JobLog(_) => "job_log",
+            Input::RunRerunFailed(_) => "run_rerun_failed",
+            Input::PrClose(_) => "pr_close",
+            Input::BranchDelete(_) => "branch_delete",
+            Input::PrEnqueue(_) => "pr_enqueue",
+        }
+    }
+}
+
 /// One call: the repo it names, if any, and the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {

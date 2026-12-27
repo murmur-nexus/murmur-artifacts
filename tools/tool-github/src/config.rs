@@ -99,6 +99,11 @@ pub struct Config {
     /// The repos this tool's entry may touch, as `owner/name`, in the operator's spelling:
     /// `repo:` gives one entry, `repos:` one per item. Never empty, unique case-insensitively.
     pub repos: Vec<String>,
+    /// `pr_upstream:`, the repo the one pinned repo was forked from, as `owner/name` in the
+    /// operator's spelling. Calls that name it may open, edit and read pull requests from the
+    /// pinned repo and their runs, and nothing else. `Some` only when `repos` holds the one
+    /// repo given as `repo:`.
+    pub pr_upstream: Option<String>,
     /// `owners:`, sorted by owner. Empty when unset, in which case every call goes through the
     /// gateway exactly as with `repo:` alone.
     pub owners: Vec<OwnerCredential>,
@@ -211,6 +216,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                     .to_string(),
             ),
         };
+    let pr_upstream = pr_upstream_field(&raw, &repos)?;
     let owners = owners_field(&raw, &repos)?;
     let api_url = api_url_field(&raw, !owners.is_empty())?;
 
@@ -242,6 +248,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         "config_version",
         "repo",
         "repos",
+        "pr_upstream",
         "owners",
         "api_url",
         "allow_merge",
@@ -262,6 +269,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
     Ok(Config {
         config_version: SUPPORTED_CONFIG_VERSION,
         repos,
+        pr_upstream,
         owners,
         api_url,
         allow_merge,
@@ -305,6 +313,38 @@ fn repos_field(value: &Value) -> Result<Vec<String>, String> {
         repos.push(repo);
     }
     Ok(repos)
+}
+
+/// `pr_upstream`: one `owner/name` other than the pinned repo. It needs that repo to be pinned
+/// with `repo:`, so there is one repo whose branches its pull requests can come from.
+fn pr_upstream_field(
+    raw: &serde_json::Map<String, Value>,
+    repos: &[String],
+) -> Result<Option<String>, String> {
+    let upstream = match raw.get("pr_upstream") {
+        None => return Ok(None),
+        Some(Value::String(text)) => {
+            parse_repo(text).map_err(|e| e.replacen("repo ", "pr_upstream ", 1))?
+        }
+        Some(other) => {
+            return Err(format!(
+                "pr_upstream must be a string \"owner/name\", got {other}"
+            ))
+        }
+    };
+    if raw.contains_key("repos") {
+        return Err(
+            "pr_upstream needs a single repo: pin the fork with repo: owner/name, not with repos"
+                .to_string(),
+        );
+    }
+    if let Some(pinned) = repos.iter().find(|pinned| same_name(pinned, &upstream)) {
+        return Err(format!(
+            "pr_upstream names the pinned repo {pinned} itself; name the repository it was \
+             forked from, or remove pr_upstream"
+        ));
+    }
+    Ok(Some(upstream))
 }
 
 /// `owners`: owner → environment variable name. Each owner must own a pinned repo, no two may

@@ -8,6 +8,10 @@
 //! `config:` must open (`pr_merge`, `pr_enqueue`, `run_rerun_failed`, `pr_close`,
 //! `branch_delete`) is checked before its first request.
 //!
+//! A call on `config.pr_upstream` goes through its own allow list ([`upstream_operation`]). There,
+//! `pr_edit`, `run_jobs` and `job_log` read what they are about to touch, and go no further when
+//! it is not from the pinned repo.
+//!
 //! A call goes one of two ways ([`Route`]): through the credential gateway, which attaches the
 //! entry's token itself, or — for a repo whose owner `config.owners` maps to an environment
 //! variable — directly to `config.api_url` with that variable's token. A token read that way
@@ -65,6 +69,7 @@ pub mod kind {
     pub const CREDENTIAL_MISSING: &str = "credential_missing";
     pub const LOG_HOST_NOT_ALLOWED: &str = "log_host_not_allowed";
     pub const REMOTE_MOVED: &str = "remote_moved";
+    pub const HEAD_MISMATCH: &str = "head_mismatch";
 }
 
 /// The longest request body a refusal record keeps, in bytes; a longer one is cut on a UTF-8
@@ -318,12 +323,24 @@ pub fn run_with_env(
         Ok(request) => request,
         Err(message) => return failure(kind::INVALID_INPUT, message, Map::new()),
     };
-    let repo = match resolve_repo(&config, request.repo.as_deref()) {
-        Ok(repo) => repo,
+    let target = match resolve_target(&config, request.repo.as_deref()) {
+        Ok(target) => target,
         Err(response) => return response,
     };
-
-    let owner = repo_owner(repo);
+    let owner = repo_owner(target.pinned());
+    // Built before the credential lookup, so a call the upstream refuses reads no variable.
+    let operation: Operation<'_> = match target {
+        Target::Pinned(repo) => {
+            let config = &config;
+            Box::new(move |link| run_inner(config, repo, request.input, link, repo_root))
+        }
+        Target::Upstream { upstream, pinned } => {
+            match upstream_operation(&config, upstream, pinned, request.input, repo_root) {
+                Ok(operation) => operation,
+                Err(response) => return response,
+            }
+        }
+    };
     let gateway_bound = matches!(gateway_endpoint.map(str::trim), Some(endpoint) if endpoint.starts_with("http://") || endpoint.starts_with("https://"));
     let direct = match config.owner_credential(owner) {
         Some(mapping) => match env(&mapping.variable) {
@@ -366,7 +383,7 @@ pub fn run_with_env(
         route,
         credential,
     };
-    let response = match run_inner(&config, repo, request.input, &mut link, repo_root) {
+    let response = match operation(&mut link) {
         Ok(response) => response,
         Err(response) => response,
     };
@@ -376,12 +393,30 @@ pub fn run_with_env(
     }
 }
 
-/// The pinned repo a call is for, in the pinned spelling: the one named by `asked`
-/// (case-insensitively), or the only one pinned when `asked` is `None`.
-fn resolve_repo<'c>(config: &'c Config, asked: Option<&str>) -> Result<&'c str, Response> {
+/// Which repo a call is for, each name in the operator's spelling.
+#[derive(Debug, Clone, Copy)]
+enum Target<'c> {
+    /// A pinned repo.
+    Pinned(&'c str),
+    /// `config.pr_upstream`, with the one pinned repo whose pull requests and runs it is for.
+    Upstream { upstream: &'c str, pinned: &'c str },
+}
+
+impl<'c> Target<'c> {
+    /// The pinned repo behind the call, whose owner's credential it uses.
+    fn pinned(self) -> &'c str {
+        match self {
+            Target::Pinned(pinned) | Target::Upstream { pinned, .. } => pinned,
+        }
+    }
+}
+
+/// The repo a call is for: the one named by `asked` (case-insensitively), a pinned repo before
+/// `pr_upstream`, or the only one pinned when `asked` is `None`.
+fn resolve_target<'c>(config: &'c Config, asked: Option<&str>) -> Result<Target<'c>, Response> {
     let pinned = || config.repos.join(", ");
     match (asked, config.repos.as_slice()) {
-        (None, [only]) => Ok(only),
+        (None, [only]) => Ok(Target::Pinned(only)),
         (None, many) => Err(failure(
             kind::INVALID_INPUT,
             format!(
@@ -392,17 +427,32 @@ fn resolve_repo<'c>(config: &'c Config, asked: Option<&str>) -> Result<&'c str, 
             ),
             Map::new(),
         )),
-        (Some(asked), _) => config.pinned_repo(asked).ok_or_else(|| {
-            failure(
+        (Some(asked), repos) => {
+            if let Some(repo) = config.pinned_repo(asked) {
+                return Ok(Target::Pinned(repo));
+            }
+            let mut also = String::new();
+            if let (Some(upstream), [only]) = (config.pr_upstream.as_deref(), repos) {
+                if config::same_name(upstream, asked) {
+                    return Ok(Target::Upstream {
+                        upstream,
+                        pinned: only,
+                    });
+                }
+                also = format!(
+                    ", and open, edit and read pull requests on its pr_upstream {upstream}"
+                );
+            }
+            Err(failure(
                 kind::REPO_NOT_ALLOWED,
                 format!(
                     "repo '{asked}' is not pinned by this tool's config:; this tool's entry may \
-                     only touch {}",
+                     only touch {}{also}",
                     pinned()
                 ),
                 Map::new(),
-            )
-        }),
+            ))
+        }
     }
 }
 
@@ -437,11 +487,11 @@ fn run_inner(
         Input::Fetch(input) => fetch(repo, input, transport, repo_root),
         Input::BranchView(input) => branch_view(repo, input, transport),
         Input::PrCreate(input) => pr_create(config, repo, input, transport, repo_root),
-        Input::PrEdit(input) => pr_edit(config, repo, input, transport, repo_root),
-        Input::PrView(input) => pr_view(repo, input, transport),
+        Input::PrEdit(input) => pr_edit(config, repo, None, input, transport, repo_root),
+        Input::PrView(input) => pr_view(repo, None, input, transport),
         Input::PrList(input) => pr_list(repo, input, transport),
         Input::PrMerge(input) => pr_merge(config, repo, input, transport),
-        Input::RunList(input) => run_list(repo, input, transport),
+        Input::RunList(input) => run_list(repo, None, input, transport),
         Input::RunJobs(input) => run_jobs(repo, input, transport),
         Input::JobLog(input) => job_log(repo, input, transport),
         Input::RunRerunFailed(input) => run_rerun_failed(config, repo, input, transport),
@@ -449,6 +499,155 @@ fn run_inner(
         Input::BranchDelete(input) => branch_delete(config, repo, input, transport),
         Input::PrEnqueue(input) => pr_enqueue(config, repo, input, transport),
     }
+}
+
+/// One call's operation, ready for the [`Link`] its credential gives.
+type Operation<'a> = Box<dyn FnOnce(&mut Link<'_>) -> Result<Response, Response> + 'a>;
+
+// ── the upstream ─────────────────────────────────────────────────────────────
+
+/// The ops [`upstream_operation`] allows, as its refusal lists them.
+const UPSTREAM_OPS: &str = "pr_create, pr_view, pr_edit, pr_list, run_list, run_jobs and job_log";
+
+/// `op` on `upstream`: an allow list, so an op is refused there until it is named here. Every
+/// refusal it returns, a disallowed op or an unusable head branch, comes before the credential
+/// is looked up. No `allow_*` key of `config` is read for the upstream.
+///
+/// The only writes an allowed op makes are `POST /pulls` and, after the pull request was read and
+/// found ours, `PATCH /pulls/{n}`.
+fn upstream_operation<'a>(
+    config: &'a Config,
+    upstream: &'a str,
+    pinned: &'a str,
+    op: Input,
+    repo_root: &'a Path,
+) -> Result<Operation<'a>, Response> {
+    Ok(match op {
+        Input::PrCreate(mut input) => {
+            input.head = upstream_head(&input.head, upstream, pinned)?;
+            Box::new(move |link| open_pr(config, upstream, Some(pinned), input, link, repo_root))
+        }
+        Input::PrView(input) => Box::new(move |link| pr_view(upstream, Some(pinned), input, link)),
+        Input::PrEdit(input) => {
+            Box::new(move |link| pr_edit(config, upstream, Some(pinned), input, link, repo_root))
+        }
+        Input::PrList(mut input) => {
+            if let Some(head) = input.head.as_deref() {
+                input.head = Some(upstream_head(head, upstream, pinned)?);
+            }
+            Box::new(move |link| upstream_pr_list(upstream, pinned, input, link))
+        }
+        Input::RunList(input) => {
+            Box::new(move |link| run_list(upstream, Some(pinned), input, link))
+        }
+        Input::RunJobs(input) => Box::new(move |link| {
+            let refused = format!("run {}", input.run_id);
+            require_our_run(upstream, pinned, input.run_id, &refused, link)?;
+            run_jobs(upstream, input, link)
+        }),
+        Input::JobLog(input) => Box::new(move |link| {
+            require_our_job(upstream, pinned, input.job_id, link)?;
+            job_log(upstream, input, link)
+        }),
+        refused => {
+            return Err(failure(
+                kind::OPERATION_NOT_ALLOWED,
+                format!(
+                    "{} is not allowed on the upstream {upstream}: this tool runs only \
+                     {UPSTREAM_OPS} there, and no config: key changes this; leave \"repo\" out to \
+                     use the pinned repo {pinned}",
+                    refused.op()
+                ),
+                Map::new(),
+            ))
+        }
+    })
+}
+
+/// Whether a pull request or workflow run on the upstream is ours: its head repo is the pinned
+/// repo. One with no head repo, as from a deleted fork, is not.
+fn is_ours(head_repo: Option<&str>, pinned: &str) -> bool {
+    head_repo.is_some_and(|head_repo| config::same_name(head_repo, pinned))
+}
+
+/// The refusal of a pull request or run that is not ours. `subject` names it by the number or id
+/// the caller gave, so nothing read from it reaches the result.
+fn not_ours(subject: &str, upstream: &str, pinned: &str) -> Response {
+    failure(
+        kind::REPO_NOT_ALLOWED,
+        format!(
+            "{subject} on the upstream {upstream} is not from the pinned repo {pinned}; this tool \
+             reads and edits on the upstream only what comes from {pinned}"
+        ),
+        Map::new(),
+    )
+}
+
+/// `head` as the `<pinned owner>:<branch>` GitHub takes for a branch of `pinned`. The caller
+/// gives `<branch>` or `<pinned owner>:<branch>`, the owner in any case.
+fn upstream_head(head: &str, upstream: &str, pinned: &str) -> Result<String, Response> {
+    let owner = repo_owner(pinned);
+    let branch = match head.split_once(':') {
+        Some((named, branch)) if config::same_name(named, owner) => branch,
+        Some(_) => {
+            return Err(failure(
+                kind::REPO_NOT_ALLOWED,
+                format!(
+                    "head '{head}' is not a branch of the pinned repo {pinned}; on the upstream \
+                     {upstream}, give head as <branch> or {owner}:<branch>"
+                ),
+                Map::new(),
+            ))
+        }
+        None => head,
+    };
+    if !input::is_valid_ref_name(branch) {
+        return Err(failure(
+            kind::INVALID_INPUT,
+            format!(
+                "\"head\" must name a branch of {pinned} as <branch> or {owner}:<branch>, got \
+                 {head:?}"
+            ),
+            Map::new(),
+        ));
+    }
+    Ok(format!("{owner}:{branch}"))
+}
+
+/// `Ok` when the upstream's run `run_id` is ours, read with one `GET`. `subject` is what the
+/// refusal names.
+fn require_our_run(
+    upstream: &str,
+    pinned: &str,
+    run_id: u64,
+    subject: &str,
+    link: &mut Link<'_>,
+) -> Result<(), Response> {
+    let reply = send(link, "GET", &github::get_run_path(upstream, run_id), None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    if !is_ours(github::run_head_repo(&reply.body), pinned) {
+        return Err(not_ours(subject, upstream, pinned));
+    }
+    Ok(())
+}
+
+/// [`require_our_run`] for the run of job `job_id`: GitHub's job holds no head repo, only the id
+/// of its run.
+fn require_our_job(
+    upstream: &str,
+    pinned: &str,
+    job_id: u64,
+    link: &mut Link<'_>,
+) -> Result<(), Response> {
+    let reply = send(link, "GET", &github::get_job_path(upstream, job_id), None)?;
+    if reply.status != 200 {
+        return Err(refusal(&reply));
+    }
+    let run_id = github::job_run_id(&reply.body)
+        .ok_or_else(|| response_invalid("GitHub's job response has no run_id".to_string()))?;
+    require_our_run(upstream, pinned, run_id, &format!("job {job_id}"), link)
 }
 
 /// The transport and the route every request of one call takes, with the credential name its
@@ -2209,16 +2408,37 @@ fn pr_create(
         }
     }
 
+    open_pr(config, repo, None, input, transport, repo_root)
+}
+
+/// The `POST` of `pr_create`, its `head` already checked. `from` is the pinned repo when `repo`
+/// is the upstream: the pull request GitHub opened must then have its head in `from`, and is
+/// reported as `head_mismatch` when it does not.
+fn open_pr(
+    config: &Config,
+    repo: &str,
+    from: Option<&str>,
+    input: PrCreateInput,
+    transport: &mut Link<'_>,
+    repo_root: &Path,
+) -> Result<Response, Response> {
     let (text, body_file) = resolve_body(input.body, repo_root)?;
     let body = crate::footer::apply(text.as_deref(), config.pr_footer.as_deref());
 
-    let request_body = github::create_pr_body(
+    let mut request_body = github::create_pr_body(
         &input.title,
         body.as_deref(),
         &input.head,
         &input.base,
         input.draft,
     );
+    // Between two repos of one owner, `owner:branch` does not say which repo the branch is in,
+    // and GitHub takes the base repo's.
+    if let Some(from) = from {
+        if config::same_name(repo_owner(from), repo_owner(repo)) {
+            github::set_head_repo(&mut request_body, from);
+        }
+    }
     let reply = send(
         transport,
         "POST",
@@ -2231,6 +2451,11 @@ fn pr_create(
     }
     let pr = github::parse_pull_request(response)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
+    if let Some(from) = from {
+        if !is_ours(pr.head_repo.as_deref(), from) {
+            return Err(head_mismatch(&pr, repo, from));
+        }
+    }
 
     let mut data = Map::new();
     data.insert("ok".to_string(), json!(true));
@@ -2257,10 +2482,31 @@ fn pr_create(
     })
 }
 
-/// Change an open or closed PR's title, body or both with one `PATCH`.
+/// The failure for a pull request `pr_create` opened on the upstream whose head is not in the
+/// pinned repo. It is left open: this tool closes nothing on the upstream.
+fn head_mismatch(pr: &github::PullRequest, upstream: &str, pinned: &str) -> Response {
+    let extra = Map::from_iter([
+        ("number".to_string(), json!(pr.number)),
+        ("url".to_string(), json!(pr.url)),
+    ]);
+    failure(
+        kind::HEAD_MISMATCH,
+        format!(
+            "PR #{} exists at {}, but its head is not a branch of the pinned repo {pinned}; a \
+             person has to close it, because this tool cannot close a pull request on the \
+             upstream {upstream}",
+            pr.number, pr.url
+        ),
+        extra,
+    )
+}
+
+/// Change an open or closed PR's title, body or both with one `PATCH`. With `owned_by`, the
+/// pull request is read first and must be ours.
 fn pr_edit(
     config: &Config,
     repo: &str,
+    owned_by: Option<&str>,
     input: PrEditInput,
     transport: &mut Link<'_>,
     repo_root: &Path,
@@ -2269,6 +2515,13 @@ fn pr_edit(
     let body = text
         .as_deref()
         .and_then(|text| crate::footer::apply(Some(text), config.pr_footer.as_deref()));
+
+    if let Some(pinned) = owned_by {
+        let pr = read_pr(repo, input.number, transport)?;
+        if !is_ours(pr.head_repo.as_deref(), pinned) {
+            return Err(not_ours(&format!("PR #{}", input.number), repo, pinned));
+        }
+    }
 
     let request_body = github::edit_pr_body(input.title.as_deref(), body.as_deref());
     let reply = send(
@@ -2346,8 +2599,14 @@ const MAX_COMMIT_PAGES: usize = 3;
 /// essential; any other request that fails for any reason leaves its part out and adds an
 /// entry to `missing` (see [`optional_get`] and [`optional_get_pages`]). `checks` is built
 /// from two requests, so it is `null` only when both failed: a `checks` entry in `missing`
-/// means the list holds only the part that was read.
-fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<Response, Response> {
+/// means the list holds only the part that was read. With `owned_by`, a pull request that is not
+/// ours is refused after that first request.
+fn pr_view(
+    repo: &str,
+    owned_by: Option<&str>,
+    input: PrViewInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
     let reply = send(
         transport,
         "GET",
@@ -2360,6 +2619,11 @@ fn pr_view(repo: &str, input: PrViewInput, transport: &mut Link<'_>) -> Result<R
     }
     let pr = github::parse_pull_request(response)
         .map_err(|e| failure(kind::RESPONSE_INVALID, e, Map::new()))?;
+    if let Some(pinned) = owned_by {
+        if !is_ours(pr.head_repo.as_deref(), pinned) {
+            return Err(not_ours(&format!("PR #{}", input.number), repo, pinned));
+        }
+    }
 
     let mut missing = Vec::new();
     let reviews = optional_get(
@@ -2631,19 +2895,7 @@ fn pr_list(repo: &str, input: PrListInput, transport: &mut Link<'_>) -> Result<R
         .unwrap_or_default()
         .iter()
         .filter_map(|item| github::parse_pull_request(item).ok())
-        .map(|pr| {
-            json!({
-                "number": pr.number,
-                "state": pr.state,
-                "title": pr.title,
-                "head_ref": pr.head_ref,
-                "base_ref": pr.base_ref,
-                "head_sha": pr.head_sha,
-                "merged": pr.merged_at.is_some(),
-                "merged_at": pr.merged_at,
-                "url": pr.url,
-            })
-        })
+        .map(|pr| pr_list_item(&pr))
         .collect();
 
     let mut data = Map::new();
@@ -2657,6 +2909,83 @@ fn pr_list(repo: &str, input: PrListInput, transport: &mut Link<'_>) -> Result<R
             ("state_effect".to_string(), "read".to_string()),
             ("resource_id".to_string(), format!("github:{}:pulls", repo)),
         ],
+    })
+}
+
+/// One entry of `pr_list`'s `prs`.
+fn pr_list_item(pr: &github::PullRequest) -> Value {
+    json!({
+        "number": pr.number,
+        "state": pr.state,
+        "title": pr.title,
+        "head_ref": pr.head_ref,
+        "base_ref": pr.base_ref,
+        "head_sha": pr.head_sha,
+        "merged": pr.merged_at.is_some(),
+        "merged_at": pr.merged_at,
+        "url": pr.url,
+    })
+}
+
+/// Most pages of the upstream's pull requests `pr_list` reads: 1,000 pull requests.
+const MAX_UPSTREAM_PR_PAGES: usize = 10;
+
+/// `pr_list` on the upstream: our pull requests, out of the upstream's read page by page.
+/// GitHub's `head` filter cannot tell two repos of one owner apart, so every item's head repo is
+/// checked. `complete` is whether the last page read was short.
+fn upstream_pr_list(
+    upstream: &str,
+    pinned: &str,
+    input: PrListInput,
+    transport: &mut Link<'_>,
+) -> Result<Response, Response> {
+    let mut prs = Vec::new();
+    let mut complete = false;
+    for page in 1..=MAX_UPSTREAM_PR_PAGES {
+        let path = github::list_prs_page_path(
+            upstream,
+            input.state.as_deref(),
+            input.head.as_deref(),
+            input.base.as_deref(),
+            PAGE_SIZE,
+            page,
+        );
+        let reply = send(transport, "GET", &path, None)?;
+        if reply.status != 200 {
+            return Err(refusal(&reply));
+        }
+        let items = reply.body.as_array().ok_or_else(|| {
+            response_invalid("GitHub's pull request list is not an array".to_string())
+        })?;
+        prs.extend(
+            items
+                .iter()
+                .filter_map(|item| github::parse_pull_request(item).ok())
+                .filter(|pr| is_ours(pr.head_repo.as_deref(), pinned))
+                .map(|pr| pr_list_item(&pr)),
+        );
+        if items.len() < PAGE_SIZE {
+            complete = true;
+            break;
+        }
+    }
+
+    let mut summary = format!("{} pull request(s) on {upstream} from {pinned}", prs.len());
+    if !complete {
+        summary.push_str(&format!(
+            "; this list is incomplete: only {MAX_UPSTREAM_PR_PAGES} pages of {PAGE_SIZE} were \
+             read"
+        ));
+    }
+    let mut data = Map::new();
+    data.insert("ok".to_string(), json!(true));
+    data.insert("prs".to_string(), json!(prs));
+    data.insert("complete".to_string(), json!(complete));
+    Ok(Response {
+        status: OpStatus::Passed,
+        summary,
+        data: Value::Object(data).to_string(),
+        metadata: read_metadata(format!("github:{upstream}:pulls")),
     })
 }
 
@@ -3106,9 +3435,11 @@ fn read_metadata(resource_id: String) -> Vec<(String, String)> {
     ]
 }
 
-/// `run_list`: one GET of the workflow runs for a commit, newest first.
+/// `run_list`: one GET of the workflow runs for a commit, newest first. With `owned_by`, only
+/// our runs are listed and counted, and `complete` says whether GitHub's reply held every run.
 fn run_list(
     repo: &str,
+    owned_by: Option<&str>,
     input: RunListInput,
     transport: &mut Link<'_>,
 ) -> Result<Response, Response> {
@@ -3126,6 +3457,7 @@ fn run_list(
         })?;
     let runs: Vec<Value> = items
         .iter()
+        .filter(|run| owned_by.is_none_or(|pinned| is_ours(github::run_head_repo(run), pinned)))
         .map(|run| {
             json!({
                 "id": field(run, "id"),
@@ -3143,11 +3475,13 @@ fn run_list(
             })
         })
         .collect();
-    let total_count = reply
-        .body
-        .get("total_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(runs.len() as u64);
+    let github_total = reply.body.get("total_count").and_then(Value::as_u64);
+    // Our own count on the upstream: GitHub's counts other repositories' runs too.
+    let total_count = match owned_by {
+        Some(_) => runs.len() as u64,
+        None => github_total.unwrap_or(runs.len() as u64),
+    };
+    let complete = owned_by.map(|_| github_total.is_none_or(|total| total <= items.len() as u64));
 
     let unfinished = runs
         .iter()
@@ -3165,12 +3499,26 @@ fn run_list(
             " ({total_count} in all; the newest 100 are listed)"
         ));
     }
+    if let Some(complete) = complete {
+        summary.push_str(&format!(
+            "; {} run(s) of other repositories left out",
+            items.len() - runs.len()
+        ));
+        if !complete {
+            summary.push_str(
+                "; this list is incomplete: GitHub holds more runs for this commit than it sent",
+            );
+        }
+    }
 
     let mut data = Map::new();
     data.insert("ok".to_string(), json!(true));
     data.insert("head_sha".to_string(), json!(input.head_sha));
     data.insert("runs".to_string(), json!(runs));
     data.insert("total_count".to_string(), json!(total_count));
+    if let Some(complete) = complete {
+        data.insert("complete".to_string(), json!(complete));
+    }
     Ok(Response {
         status: OpStatus::Passed,
         summary,

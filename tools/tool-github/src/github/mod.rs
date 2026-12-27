@@ -488,6 +488,13 @@ pub fn create_pr_body(
     value
 }
 
+/// `head_repo` names the repo a cross-repository pull request's head branch is in, which GitHub
+/// needs when both repos have one owner. It takes `owner/name`: a bare repo name, as its
+/// documentation describes, is answered with HTTP 422.
+pub fn set_head_repo(body: &mut Value, head_repo: &str) {
+    body["head_repo"] = json!(head_repo);
+}
+
 pub fn get_pr_path(repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}", repo_base(repo))
 }
@@ -544,6 +551,20 @@ pub fn list_prs_path(
     }
 }
 
+/// One page of [`list_prs_path`].
+pub fn list_prs_page_path(
+    repo: &str,
+    state: Option<&str>,
+    head: Option<&str>,
+    base: Option<&str>,
+    per_page: usize,
+    page: usize,
+) -> String {
+    let path = list_prs_path(repo, state, head, base);
+    let join = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{join}per_page={per_page}&page={page}")
+}
+
 pub fn reviews_path(repo: &str, number: u64) -> String {
     format!("{}/pulls/{number}/reviews", repo_base(repo))
 }
@@ -583,6 +604,29 @@ pub fn list_runs_path(repo: &str, head_sha: &str) -> String {
         repo_base(repo),
         url_encode(head_sha)
     )
+}
+
+/// One workflow run.
+pub fn get_run_path(repo: &str, run_id: u64) -> String {
+    format!("{}/actions/runs/{run_id}", repo_base(repo))
+}
+
+/// One job of a workflow run.
+pub fn get_job_path(repo: &str, job_id: u64) -> String {
+    format!("{}/actions/jobs/{job_id}", repo_base(repo))
+}
+
+/// The repository a workflow run's head is in (`head_repository.full_name`).
+pub fn run_head_repo(run: &Value) -> Option<&str> {
+    run.pointer("/head_repository/full_name")
+        .and_then(Value::as_str)
+}
+
+/// The run a job belongs to (`run_id`), `None` unless it is a positive integer.
+pub fn job_run_id(job: &Value) -> Option<u64> {
+    job.get("run_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
 }
 
 /// The jobs of a run's latest attempt, at most 100.
