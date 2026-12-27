@@ -49,6 +49,11 @@
 //! its `https` page with the line a model gets: Chrome's exit during `Page.navigate` and the NSS
 //! hint. That copy pins no download, so it runs the host browser and fetches nothing.
 //!
+//! The third test grants the system library folder, as a capsule that runs `cc` does, and names no
+//! `/sys` path: on `scoped` and `sealed` the page opens and Chrome does not stop because its GPU
+//! process keeps dying. It runs the host browser and fetches nothing, and needs `libpci.so.3` in
+//! that folder and `/sys/bus/pci/devices` on the host.
+//!
 //! `#[ignore]`d because the default `cargo test --workspace` has no `mur` to launch.
 //! `MUR_BIN=<mur at murmur b0d4c42e or later> TOOL_BROWSER_TEST_CHROME=<chrome-headless-shell>
 //! cargo test -p tool-browser --test mur_run_browser -- --ignored --nocapture` runs it.
@@ -104,7 +109,13 @@ const NSS_NEEDS: [&str; 11] = [
     "library: libnssutil3.so",
 ];
 
-/// Both tests start Chrome and check that no browser is left afterwards, which is a host-wide
+/// The system library folder, which a capsule that runs `cc` or `rustc` grants.
+const SYSTEM_LIBRARIES: &str = "/usr/lib/x86_64-linux-gnu";
+
+/// Chrome's last line when its GPU process keeps dying.
+const GPU_FATAL: &str = "GPU process isn't usable";
+
+/// The tests start Chrome and check that no browser is left afterwards, which is a host-wide
 /// look, so they take turns.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
@@ -1396,4 +1407,122 @@ fn https_page_kills_chrome_when_the_nss_needs_are_withheld() {
         logs.contains("FATAL:crypto/nss_util.cc") && logs.contains("nss_error="),
         "browser.log names NSS's failed start-up"
     );
+}
+
+/// `capabilities` with `cat` granted too, and [`SYSTEM_LIBRARIES`] in its `interpreter_runtime`
+/// entry. A session has one Landlock ruleset, so Chrome reads the folder as well.
+fn with_system_libraries(capabilities: &str) -> String {
+    let allow = "    allow: [chromium]\n";
+    assert_eq!(
+        capabilities.matches(allow).count(),
+        1,
+        "the README's manifest grants only chromium: {capabilities}"
+    );
+    capabilities.replace(
+        allow,
+        &format!(
+            "    allow: [chromium, cat]\n    interpreter_runtime:\n      - binary: cat\n        \
+             dirs:\n          - path: {SYSTEM_LIBRARIES}\n            list_dir: true\n"
+        ),
+    )
+}
+
+/// A capsule that grants the system library folder and names no `/sys` path. Chrome's GPU
+/// process then finds `libpci.so.3`, which ends the process when `/sys/bus/pci` is refused, and
+/// Chrome stops with [`GPU_FATAL`] within seconds of its start. The page must open, and the same
+/// browser must still answer after a 5 s wait and run until the session's end.
+#[test]
+#[ignore = "launches the real mur binary; run with --ignored"]
+fn a_system_library_folder_grant_does_not_stop_the_browser() {
+    let _turn = one_at_a_time();
+    for needed in [
+        format!("{SYSTEM_LIBRARIES}/libpci.so.3"),
+        "/sys/bus/pci/devices".to_string(),
+    ] {
+        assert!(
+            Path::new(&needed).exists(),
+            "this host has no {needed}, so Chrome would run here with or without the fix"
+        );
+    }
+    let copy = tempfile::tempdir().unwrap();
+    let tool_dir = copy.path().join("tool-browser");
+    fs::create_dir_all(&tool_dir).unwrap();
+    let manifest =
+        fs::read_to_string(workspace_root().join("tools/tool-browser/murmur.yaml")).unwrap();
+    fs::write(tool_dir.join("murmur.yaml"), without_download(&manifest)).unwrap();
+    let (staging, install) = stage(&tool_dir);
+    assert!(
+        install.status.success(),
+        "installing the copy without a download:\n{}",
+        combined(&install)
+    );
+
+    for tier in ["scoped", "sealed"] {
+        let name = format!("system-libraries-{tier}");
+        let provider = Provider::start(vec![
+            json!({"action": "open", "url": "page.html"}),
+            json!({"action": "wait", "ms": 5000}),
+            json!({"action": "screenshot"}),
+        ]);
+        staging.write_manifest(
+            &name,
+            &provider.endpoint,
+            &with_system_libraries(&granted_capabilities(tier)),
+        );
+        let workdir = staging.workdir(&name);
+        fs::create_dir_all(&workdir).unwrap();
+        fs::write(workdir.join("page.html"), common::FIXTURE_PAGE).unwrap();
+
+        let output = staging.run(&name, &[]);
+        println!(
+            "--- {tier}: system libraries granted ---\n{}",
+            combined(&output)
+        );
+        let results = tool_results(&provider.last_request());
+        for (id, content) in &results {
+            println!("{id}: {content}");
+        }
+        print_browser_logs(&workdir);
+
+        let trace = staging.trace(&workdir);
+        let start = trace
+            .iter()
+            .find(|l| l["event_type"] == "session_start")
+            .expect("a session_start line");
+        assert_eq!(
+            start["effective_grants"]["interpreter_runtime_grants"],
+            json!([format!("cat: {SYSTEM_LIBRARIES} (list_dir)")]),
+            "the capsule grants the library folder and nothing else on {tier}"
+        );
+        let logs = browser_logs(&workdir);
+        println!(
+            "{tier}: GPU process exits: {}",
+            logs.matches("GPU process exited unexpectedly").count()
+        );
+        assert!(
+            !logs.contains(GPU_FATAL),
+            "Chrome stopped on {tier} with `{GPU_FATAL}`; the open call answered: {}",
+            result_of(&results, "call_1")
+        );
+        let opened = result_of(&results, "call_1");
+        assert!(
+            opened.contains("page: Fixture Page — file://"),
+            "open returns the page on {tier}: {opened}"
+        );
+        let shot = result_of(&results, "call_3");
+        assert!(
+            shot.contains("saved .tool-browser/") && shot.contains("(1280x800, "),
+            "the screenshot is saved on {tier}: {shot}"
+        );
+        let exits = browser_events(&trace, "process_exit");
+        assert_eq!(
+            exits
+                .iter()
+                .filter(|l| l["reason"] == "session_end")
+                .count(),
+            1,
+            "one browser runs until the session's end on {tier}: {exits:?}"
+        );
+        assert!(output.status.success(), "the session on {tier} succeeds");
+    }
 }
