@@ -74,7 +74,7 @@ capabilities:
 artifacts:
   - name: murmur/driver-claude-code
     runtime: driver
-    version: "0.16.0"
+    version: "0.17.0"
 ```
 
 The harness starts from an **empty** environment and sees exactly the variables
@@ -82,8 +82,15 @@ The harness starts from an **empty** environment and sees exactly the variables
 API key sitting in the operator's shell reaches `claude` only if the operator writes it down
 here.
 
-The driver itself sets `CLAUDE_CODE_DISABLE_CRON=1` on every turn. See
-[Waiting goes through Nexus](#waiting-goes-through-nexus). When the manifest sets
+The driver itself sets three variables on every turn, overwriting any value the capsule allows:
+
+| Variable | What it does |
+|---|---|
+| `CLAUDE_CODE_DISABLE_CRON=1` | turns off Claude Code's session scheduler: see [Waiting goes through Nexus](#waiting-goes-through-nexus) |
+| `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` | keeps `claude` from moving a long tool call to the background: see [How long `claude` waits for a tool call](#how-long-claude-waits-for-a-tool-call) |
+| `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0` | turns off the separate limit on a tool call that sends neither a response nor progress |
+
+When the manifest sets
 `inference.effort` or `inference.thinking` it sets up to three more, overwriting any value the
 capsule allows: see [Effort and thinking](#effort-and-thinking).
 
@@ -169,7 +176,7 @@ What a declared value turns into:
 | `effort: <E>` | `--effort <E>` | `CLAUDE_CODE_EFFORT_LEVEL=<E>` |
 | `thinking: <T>` | `--thinking <T>` | `CLAUDE_CODE_DISABLE_THINKING=0` |
 | either one | none | `CLAUDE_CODE_EXTRA_BODY={}` |
-| neither | none | none: the plan is the same as 0.14.0's |
+| neither | none | only the [three every plan sets](#the-manifest-an-operator-writes); the arguments are 0.14.0's |
 
 `claude` ranks three variables above the flags: `CLAUDE_CODE_EXTRA_BODY` above everything,
 `CLAUDE_CODE_EFFORT_LEVEL` above `--effort`, and `CLAUDE_CODE_DISABLE_THINKING=1` above
@@ -444,6 +451,49 @@ on the host through `/proc/<pid>/cmdline`. The runtime already creates a private
 for driver files, so the token goes there. `{files_dir}` is the token the runtime replaces with
 that directory's path.
 
+### How long `claude` waits for a tool call
+
+`claude` waits 660 seconds for one bridged tool call. The driver writes that as the `timeout`, in
+milliseconds, of the bridge's entry in the MCP config:
+
+```json
+{
+  "mcpServers": {
+    "claude_bridge": {
+      "type": "http",
+      "url": "http://127.0.0.1:8931/mcp",
+      "headers": { "Authorization": "Bearer <token>" },
+      "timeout": 660000
+    }
+  }
+}
+```
+
+Without it `claude` gives a call up after 60 seconds. Every plan also sets
+`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`, so nothing else
+moves the call to the background or ends it.
+
+`murmur.yaml` declares the same limit as `tool_call_limit_secs: 660`. The first murmur release
+after v0.18.0 reads the key (murmur `main` at `521889a9`): it lets one `background-command` `wait`
+block for up to 540 seconds and answers every bridged call by 655 seconds. v0.18.0 and earlier
+ignore the key and keep the longest `wait` at 45 seconds; `claude` still waits 660 seconds for any
+other bridged call.
+
+While a call runs, `claude` prints a `tool_progress` line about every 30 seconds. `parse` gives no
+event for it. murmur's inactivity clock is reset by every stdout line, before the driver reads it.
+
+Measured limits, each against loopback mocks with
+[`tests/live/slow_call.py`](./tests/live/README.md#how-long-claude-waits-for-a-tool-call):
+
+| `claude` | `timeout` | Answer sent after | Result |
+|---|---|---|---|
+| 2.1.277, 2.1.358 | none | 75 s | given up at 60.0 s: `The operation timed out.` |
+| 2.1.358 | `660000` | 200 s | reaches the model |
+| 2.1.277, 2.1.358 | `660000` | 645 s | reaches the model |
+| 2.1.358 | `660000` | 900 s | given up at 660.0 s: `MCP server "claude_bridge" tool "slow_tool" timed out after 660s` |
+| 2.1.277, 2.1.358 | `660000`, with `MCP_TOOL_TIMEOUT=20000` in the environment | 62 s | reaches the model: the server entry's `timeout` wins |
+| 2.1.277, 2.1.358 | `5000` | 12 s | given up at 5.0 s: `timed out after 5s` |
+
 ## Reading what the harness prints
 
 `parse` takes a batch of complete stdout lines and returns the events they carry. Two things
@@ -461,6 +511,7 @@ boundary, the same lines split into different batches still produce the same eve
 | `system` `api_retry` | `retry` |
 | `system` anything else (`status`, `thinking_tokens`, …) | none |
 | `control_response` | none |
+| `tool_progress` | none |
 | `stream_event` whose `event.delta.type` is `text_delta` | `text-delta` when its `text` is non-empty; none when it is empty |
 | `stream_event` whose `event.delta.type` is `thinking_delta` | `thinking-delta` when its `thinking` is non-empty; none when it is empty |
 | `stream_event` `message_start` | none; forgets the previous message's tool calls |
@@ -791,7 +842,7 @@ The driver reports these `claude` versions as tested, each on this evidence:
 
 | claude | Evidence |
 |---|---|
-| 2.1.277 | run when the driver was built |
+| 2.1.277 | run when the driver was built; on 2026-12-31, a bridged tool call answered after 645 s reached the model, see [How long `claude` waits for a tool call](#how-long-claude-waits-for-a-tool-call) |
 | 2.1.278 | recordings `01` to `10` |
 | 2.1.314 | recording `11` |
 | 2.1.316 | recording `12`, and a live subscription turn |

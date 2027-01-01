@@ -2,7 +2,7 @@
 name: skill-create-manifest
 description: "Write, review or fix a murmur.yaml for a Murmur capsule or for a Murmur tool, driver or hook artifact, from a plain-language description: the complete manifest schema (artifacts, capabilities, lifecycle, context, inference, observability, deploy), the auth: block that declares the credential an artifact needs and the build lints that check it, worked examples, least-privilege guidance, and how to find published artifacts in MAP with what each entry needs beyond it. Use when creating or editing a murmur.yaml, declaring how an artifact authenticates, choosing artifacts or capability grants for a capsule, or fixing a manifest that mur refuses."
 metadata:
-  version: "0.29.0"
+  version: "0.30.0"
 ---
 # Murmur Manifest (`murmur.yaml`) — Complete Schema Reference
 
@@ -334,7 +334,7 @@ artifacts:
         records: true          # hook-debug.jsonl goes in the records directory (§4.3a)
 
   - name: murmur/skill-create-manifest
-    version: "0.29.0"
+    version: "0.30.0"
     runtime: skill
 ```
 
@@ -768,7 +768,7 @@ are the top-level `effort` / `thinking` beside `model` in each driver request.
 ```yaml
 artifacts:
   - name: murmur/driver-claude-code
-    version: "0.16.0"
+    version: "0.17.0"
     runtime: driver
 
 capabilities:
@@ -791,7 +791,7 @@ inference:
 With no `inference.model`, only `driver-claude-code`'s `inference_settings` applies: effort `low`,
 `medium`, `high`, `xhigh`, `max`, and thinking `enabled` only. Adding `thinking: disabled` is
 refused at launch, before `claude` starts:
-`error[E-RUN-070]: inference.thinking is 'disabled', which driver murmur/driver-claude-code@0.16.0 does not take for the harness's default model; it takes: enabled`.
+`error[E-RUN-070]: inference.thinking is 'disabled', which driver murmur/driver-claude-code@0.17.0 does not take for the harness's default model; it takes: enabled`.
 Name a model whose `models:` entry lists `disabled`, such as `claude-opus-4-8`, to send it.
 
 **Old keys.** `reasoning_effort` and `thinking` never go under `inference.driver.config`. `mur`

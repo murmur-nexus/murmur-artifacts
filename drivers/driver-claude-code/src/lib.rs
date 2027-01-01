@@ -75,6 +75,19 @@ const API_HOST: &str = "api.anthropic.com";
 /// `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` is not set: it would also remove background subagents.
 const SCHEDULER_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_CRON", "1");
 
+/// The variable that keeps `claude` from moving a long MCP tool call to the background. `0` turns
+/// the move off, so a bridged call's result reaches the model as that call's own result.
+const AUTO_BACKGROUND_OFF: (&str, &str) = ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0");
+
+/// The variable that turns off `claude`'s separate limit on an MCP tool call that sends neither a
+/// response nor progress, which leaves the server entry's `timeout` as the one limit.
+const IDLE_TIMEOUT_OFF: (&str, &str) = ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0");
+
+/// How long `claude` waits for one bridged tool call, in seconds: the `timeout` of the bridge's
+/// entry in the MCP config. `murmur.yaml`'s `tool_call_limit_secs` tells murmur the same limit
+/// and must never be larger, or murmur lets a call run that `claude` has given up on.
+const TOOL_CALL_LIMIT_SECS: u64 = 660;
+
 /// The variable that sets `output_config.effort`, set to the manifest's `inference.effort`
 /// whenever the request carries one. `claude` ranks it above `--effort`, and the runtime applies
 /// a plan's `env_set` after the capsule's `env.allow` values, so setting it to the same word as
@@ -808,13 +821,18 @@ pub fn launch(request: LaunchRequest) -> Result<Launched, String> {
     })
 }
 
-/// The variables the plan sets, in order: the scheduler switch on every plan, then
-/// [`EFFORT_LEVEL_VAR`] when effort is set, [`THINKING_NEUTRAL`] when thinking is set and
-/// [`EXTRA_BODY_NEUTRAL`] when either is. Everything else in the harness's environment comes
+/// The variables the plan sets, in order: [`SCHEDULER_OFF`], [`AUTO_BACKGROUND_OFF`] and
+/// [`IDLE_TIMEOUT_OFF`] on every plan, then [`EFFORT_LEVEL_VAR`] when effort is set,
+/// [`THINKING_NEUTRAL`] when thinking is set and [`EXTRA_BODY_NEUTRAL`] when either is.
+/// Everything else in the harness's environment comes
 /// from `capabilities.env.allow`, so with neither set the operator decides every other value.
 fn env_set(settings: Settings) -> Vec<(String, String)> {
     let pair = |(name, value): (&str, &str)| (name.to_string(), value.to_string());
-    let mut env = vec![pair(SCHEDULER_OFF)];
+    let mut env = vec![
+        pair(SCHEDULER_OFF),
+        pair(AUTO_BACKGROUND_OFF),
+        pair(IDLE_TIMEOUT_OFF),
+    ];
     if let Some(effort) = settings.effort {
         env.push(pair((EFFORT_LEVEL_VAR, effort)));
     }
@@ -977,6 +995,7 @@ fn mcp_config(bridge: &Bridge) -> String {
                 "type": "http",
                 "url": &bridge.url,
                 "headers": { "Authorization": format!("Bearer {}", bridge.bearer_token) },
+                "timeout": TOOL_CALL_LIMIT_SECS * 1000,
             }
         }
     })
@@ -1151,6 +1170,10 @@ pub fn parse_line(line: &str, context: &ParseContext, state: &mut ParseState) ->
         // A control response answers the driver's own interrupt request; the `result` line that
         // follows is what says the turn ended.
         Some("control_response") => Vec::new(),
+        // Printed about every 30 seconds while a tool call runs, saying only that it still
+        // does: the call is already reported and its result comes on a `user` line. murmur's
+        // inactivity clock is reset by the raw line, so no event is needed to keep the turn alive.
+        Some("tool_progress") => Vec::new(),
         Some("rate_limit_event") => vec![quota_event(&value).unwrap_or_else(|| note_for(line))],
         Some("prompt_suggestion") => {
             vec![suggestion_event(&value, context).unwrap_or_else(|| note_for(line))]
@@ -2313,6 +2336,7 @@ mod tests {
                         "type": "http",
                         "url": "http://127.0.0.1:8931/mcp",
                         "headers": { "Authorization": "Bearer tok-123" },
+                        "timeout": 660000,
                     }
                 }
             })
@@ -2473,7 +2497,7 @@ mod tests {
     }
 
     #[test]
-    fn the_driver_sets_only_the_scheduler_switch() {
+    fn with_no_setting_the_plan_sets_only_the_three_fixed_variables() {
         let bridged = LaunchRequest {
             bridge: Some(bridge()),
             ..request()
@@ -2492,7 +2516,11 @@ mod tests {
             let plan = launch(request).expect("launch plans every request").plan;
             assert_eq!(
                 plan.env_set,
-                vec![("CLAUDE_CODE_DISABLE_CRON".to_string(), "1".to_string())]
+                pairs(&[
+                    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                    ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0"),
+                    ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+                ])
             );
         }
     }
@@ -2761,6 +2789,19 @@ mod tests {
             r#"{"type":"control_response","response":{"subtype":"success"}}"#,
         ] {
             assert_eq!(events(ignored), Vec::new(), "{ignored} carries no event");
+        }
+    }
+
+    #[test]
+    fn a_tool_progress_line_carries_nothing() {
+        for progress in [
+            // claude 2.1.358
+            r#"{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-1","tool_name":"mcp__claude_bridge__slow_tool","parent_tool_use_id":"toolu_1","elapsed_time_seconds":60,"heartbeat":true,"session_id":"d4f5d201-1c2d-4a32-9a50-af32259401fc","uuid":"286b9fa2-1a85-437c-90ab-5e96d8873e91","written_at":"2026-12-31T15:45:42.380Z"}"#,
+            // claude 2.1.277
+            r#"{"type":"tool_progress","tool_use_id":"toolu_1-heartbeat-1","tool_name":"mcp__claude_bridge__slow_tool","parent_tool_use_id":"toolu_1","elapsed_time_seconds":60,"heartbeat":true,"session_id":"c78ecf9b-f5a1-4503-8ce9-be30f2da9428","uuid":"741cae4a-c83d-42c5-90a3-554d0d88e318"}"#,
+            r#"{"type":"tool_progress"}"#,
+        ] {
+            assert_eq!(events(progress), Vec::new(), "{progress} carries no event");
         }
     }
 
@@ -5107,6 +5148,17 @@ mod tests {
             .collect()
     }
 
+    /// The variables every plan sets, followed by `rest`.
+    fn fixed_then(rest: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut env = pairs(&[
+            ("CLAUDE_CODE_DISABLE_CRON", "1"),
+            ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0"),
+            ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+        ]);
+        env.extend(pairs(rest));
+        env
+    }
+
     fn strs(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| arg.to_string()).collect()
     }
@@ -5142,11 +5194,11 @@ mod tests {
     const AFTER_SETTING_SOURCES: usize = 9;
 
     #[test]
-    fn neither_setting_plans_exactly_what_0_14_0_planned() {
+    fn neither_setting_plans_0_14_0s_arguments_and_the_fixed_variables() {
         for model in [Some("claude-sonnet-5"), None] {
             let plan = plan_of(with_settings(model, None, None));
             assert_eq!(plan.args, release_0_14_0_args(model), "{model:?}");
-            assert_eq!(plan.env_set, pairs(&[("CLAUDE_CODE_DISABLE_CRON", "1")]));
+            assert_eq!(plan.env_set, fixed_then(&[]));
             assert_eq!(plan.files, Vec::new());
             assert_eq!(plan.stdin, Some(stdin_line("Do the thing.")));
             assert!(plan.keep_stdin_open);
@@ -5166,8 +5218,7 @@ mod tests {
             assert_eq!(plan.args, expected, "{effort}");
             assert_eq!(
                 plan.env_set,
-                pairs(&[
-                    ("CLAUDE_CODE_DISABLE_CRON", "1"),
+                fixed_then(&[
                     ("CLAUDE_CODE_EFFORT_LEVEL", effort),
                     ("CLAUDE_CODE_EXTRA_BODY", "{}"),
                 ]),
@@ -5191,8 +5242,7 @@ mod tests {
         assert_eq!(plan.args, expected);
         assert_eq!(
             plan.env_set,
-            pairs(&[
-                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+            fixed_then(&[
                 ("CLAUDE_CODE_EFFORT_LEVEL", "low"),
                 ("CLAUDE_CODE_DISABLE_THINKING", "0"),
                 ("CLAUDE_CODE_EXTRA_BODY", "{}"),
@@ -5215,8 +5265,7 @@ mod tests {
         assert_eq!(plan.args, expected);
         assert_eq!(
             plan.env_set,
-            pairs(&[
-                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+            fixed_then(&[
                 ("CLAUDE_CODE_DISABLE_THINKING", "0"),
                 ("CLAUDE_CODE_EXTRA_BODY", "{}"),
             ])
@@ -5234,8 +5283,7 @@ mod tests {
         assert_eq!(plan.args, expected);
         assert_eq!(
             plan.env_set,
-            pairs(&[
-                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+            fixed_then(&[
                 ("CLAUDE_CODE_EFFORT_LEVEL", "max"),
                 ("CLAUDE_CODE_EXTRA_BODY", "{}"),
             ])
@@ -5255,8 +5303,7 @@ mod tests {
         assert_eq!(plan.args, expected);
         assert_eq!(
             plan.env_set,
-            pairs(&[
-                ("CLAUDE_CODE_DISABLE_CRON", "1"),
+            fixed_then(&[
                 ("CLAUDE_CODE_EFFORT_LEVEL", "high"),
                 ("CLAUDE_CODE_EXTRA_BODY", "{}"),
             ])
@@ -5367,6 +5414,31 @@ mod tests {
                 Some("disabled")
             )),
             "driver: effort none is not available on claude-haiku-5-5; driver-claude-code takes effort low, medium, high, xhigh, max there"
+        );
+    }
+
+    #[test]
+    fn the_declared_tool_call_limit_is_within_the_timeout_claude_is_given() {
+        let manifest: serde_norway::Value =
+            serde_norway::from_str(include_str!("../murmur.yaml")).expect("murmur.yaml parses");
+        let declared = manifest["tool_call_limit_secs"]
+            .as_u64()
+            .expect("murmur.yaml declares tool_call_limit_secs as a whole number");
+
+        let plan = plan_of(LaunchRequest {
+            bridge: Some(bridge()),
+            ..request()
+        });
+        let config: Value =
+            serde_json::from_str(&plan.files[0].contents).expect("the MCP config must be JSON");
+        let timeout_ms = config["mcpServers"]["claude_bridge"]["timeout"]
+            .as_u64()
+            .expect("the bridge's server entry carries a timeout");
+
+        assert_eq!(declared, 660);
+        assert!(
+            declared * 1000 <= timeout_ms,
+            "tool_call_limit_secs {declared} is longer than the {timeout_ms} ms claude waits"
         );
     }
 
