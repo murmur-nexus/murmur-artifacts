@@ -473,9 +473,11 @@ Without it `claude` gives a call up after 60 seconds. Every plan also sets
 `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`, so nothing else
 moves the call to the background or ends it.
 
-`murmur.yaml` declares the same limit as `tool_call_limit_secs: 660`. A murmur that reads the key
-lets one `background-command` `wait` block for up to 540 seconds and answers every bridged call by
-655 seconds. A murmur that does not read it ignores it and keeps 45 seconds.
+`murmur.yaml` declares the same limit as `tool_call_limit_secs: 660`. The first murmur release
+after v0.18.0 reads the key (murmur `main` at `521889a9`): it lets one `background-command` `wait`
+block for up to 540 seconds and answers every bridged call by 655 seconds. v0.18.0 and earlier
+ignore the key and keep the longest `wait` at 45 seconds; `claude` still waits 660 seconds for any
+other bridged call.
 
 While a call runs, `claude` prints a `tool_progress` line about every 30 seconds. `parse` gives no
 event for it. murmur's inactivity clock is reset by every stdout line, before the driver reads it.
