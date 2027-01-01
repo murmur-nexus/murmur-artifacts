@@ -22,7 +22,7 @@ like any other artifact:
 ```yaml
 artifacts:
   - name: murmur/skill-create-manifest
-    version: "0.29.0"
+    version: "0.30.0"
     runtime: skill
 ```
 
@@ -59,7 +59,7 @@ same checks before anything is listed or packed. A folder is refused when:
 Complete `murmur.yaml` schema reference — enables an agent to generate valid
 capsule manifests from plain-language task descriptions.
 
-0.29.0 pins `driver-claude-code` 0.16.0 in its examples. 0.28.0 teaches where `effort` and
+0.30.0 pins `driver-claude-code` 0.17.0 in its examples. 0.28.0 teaches where `effort` and
 `thinking` go in a capsule manifest, how a driver declares the values it takes, and how to read
 them, across all twelve drivers, `driver-claude-code` 0.15.0, `driver-codex-cli` 0.3.0 and
 `driver-grok-build` 0.3.0 included:

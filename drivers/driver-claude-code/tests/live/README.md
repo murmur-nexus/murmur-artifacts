@@ -10,6 +10,7 @@ manifest into a scratch directory.
 | `image_bridge.py` | A mock MCP server whose one tool, `picture_tool`, answers the way murmur's bridge does: a text item, then an MCP `image` item |
 | `record_image_mock.py` | Records real `claude` against `mock.py` and `image_bridge.py`, and reads what `claude` sent its model |
 | `image-check.sh` | The live check: a real capsule on a real subscription |
+| `slow_call.py` | Measures [how long `claude` waits for a tool call](#how-long-claude-waits-for-a-tool-call) |
 
 All of them use only the Python standard library and need `python3`.
 
@@ -101,3 +102,57 @@ The script:
 
 The expected values are written only to `expected.txt`. The capsule, its work folder, the task
 and the tool never hold them.
+
+# How long `claude` waits for a tool call
+
+`slow_call.py` measures how long a given `claude` waits for one bridged tool call. It needs no
+subscription, no murmur and no login: `claude` runs with the driver's bridged argv, MCP config and
+fixed variables against `mock.py` and a mock MCP server whose one tool answers late. `HOME` and the
+working directory are fresh folders inside `--out`, and the API key is a dummy.
+
+    python3 -I drivers/driver-claude-code/tests/live/slow_call.py \
+        --mock <path to mock.py> --answer-after 645 --out /tmp/slow-call
+
+| Option | Default | What it is |
+|---|---|---|
+| `--mock` | required | `mock.py`, as in the mock recording above |
+| `--answer-after` | required | seconds the tool takes to answer |
+| `--out` | required | a folder that does not exist yet: `stdout.jsonl`, `stderr.txt` and the mock's request log go into it |
+| `--claude` | `claude` | the binary to measure |
+| `--timeout-ms` | `660000` | the server entry's `timeout`; `0` leaves it out |
+| `--env NAME=VALUE` | none | one more variable for `claude`; repeatable |
+
+It prints one JSON line:
+
+| Field | What it is |
+|---|---|
+| `claude` | what `claude --version` prints |
+| `timeout_ms`, `answer_after` | the run's settings |
+| `exit` | `claude`'s exit code |
+| `result_after_secs` | seconds from the tool call to its `tool_result` |
+| `reached_model` | whether the late answer is in the `tool_result` |
+| `tool_progress_lines` | how many `tool_progress` lines `claude` printed |
+| `tool_result` | the content of the `user` line carrying the result |
+
+| Exit | Meaning |
+|---|---|
+| 0 | the answer reached the model |
+| 1 | it did not, or the script could not start; a run that started prints the JSON line |
+| 2 | a usage error |
+
+A run takes as long as its delay. Runs with separate `--out` folders can go at the same time.
+
+Measured on 2026-12-31:
+
+| `claude` | `timeout` | Answer sent after | Result |
+|---|---|---|---|
+| 2.1.277, 2.1.358 | none | 75 s | given up at 60.0 s: `The operation timed out.` |
+| 2.1.358 | `660000` | 200 s | reaches the model |
+| 2.1.277, 2.1.358 | `660000` | 645 s | reaches the model |
+| 2.1.358 | `660000` | 900 s | given up at 660.0 s: `MCP server "claude_bridge" tool "slow_tool" timed out after 660s` |
+| 2.1.277, 2.1.358 | `660000`, with `MCP_TOOL_TIMEOUT=20000` in the environment | 62 s | reaches the model: the server entry's `timeout` wins |
+| 2.1.277, 2.1.358 | `5000` | 12 s | given up at 5.0 s: `timed out after 5s` |
+
+An npm release of an older `claude` is fetched into a new, empty folder with
+`npm pack @anthropic-ai/claude-code-linux-x64@<version>` and `tar -xzf`; the binary is
+`package/claude`.

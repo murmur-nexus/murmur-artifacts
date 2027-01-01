@@ -1,5 +1,5 @@
 name: driver-claude-code
-version: 0.16.0
+version: 0.17.0
 runtime: driver
 description: |
   Process driver for Claude Code. It tells a `transport: process` capsule how to drive the
@@ -59,6 +59,11 @@ description: |
   does the driver. `thinking: disabled` is declared only on the nine listed models, where
   `claude` sends it; on every other model it would still send adaptive thinking.
 
+  `claude` waits 660 seconds for one bridged tool call: the MCP config carries that `timeout`,
+  and `tool_call_limit_secs` tells murmur the same. The driver always sets
+  `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, so a long call is never moved to the background, and
+  `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0`, which turns off the separate limit on a silent call.
+
   The driver always sets `CLAUDE_CODE_DISABLE_CRON=1` in `claude`'s environment, which turns off
   its session scheduler: a scheduled task belongs to one `claude` process, the runtime runs one
   per turn, and Nexus never sees it. With `inference.effort` set it also sets
@@ -90,6 +95,10 @@ inference_settings:
 # This driver serves any model id claude takes; models: declares only the settings of the ones it
 # lists, so mur does not refuse a capsule on another model (E-RUN-068).
 serves_only_listed_models: false
+
+# How long claude waits for one bridged tool call: the MCP config's timeout, which src/lib.rs's
+# TOOL_CALL_LIMIT_SECS sets. Never larger than that timeout.
+tool_call_limit_secs: 660
 
 # Each entry carries the limits mur requires of a models: entry, copied from
 # driver-anthropic's murmur.yaml. Under transport: process mur does not resolve them.
